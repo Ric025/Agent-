@@ -301,7 +301,10 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.y.count("contents: write"), 1)                # 只有发布那一步能写
         release = self.y.split("\n  release:")[1]
         self.assertIn("contents: write", release)
-        self.assertIn("startsWith(github.ref, 'refs/tags/v')", release)     # 打了标签才发布
+        self.assertIn("if: github.ref == 'refs/heads/main' && github.event_name == 'push'", release)   # 只有推到 main 才发布
+        self.assertIn('gh release view "$TAG"', release)                    # 这个版本号发布过就不再发
+        self.assertIn("TAG: v${{ needs.package.outputs.version }}", release)
+        self.assertNotIn("tags:", self.y)
         self.assertNotIn("secrets.", self.y.replace("secrets.GITHUB_TOKEN", ""))
         self.assertNotIn("pull_request", self.y)                            # 别人提的改动不触发构建
 

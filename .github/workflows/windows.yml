@@ -1,17 +1,17 @@
 # 做 Windows 安装包，并在一台真的 Windows 上验证（版本 32，docs/安装到公司电脑.md）。
 #
-# 什么时候跑：推到 main、打 v 开头的标签、或者在 GitHub 网页的 Actions 里手工点"Run workflow"（可以改图标上显示的名字）。
+# 什么时候跑：推到 main，或者在 GitHub 网页的 Actions 里手工点"Run workflow"（可以改图标上显示的名字）。
 # 做三件事：
 #   package  做安装包（setup/windows/build.py），然后装一遍、点图标、聊一句、升级、卸载（setup/windows/verify.py），留下截图；
 #   tests    在 Windows 上跑全部测试；
-#   release  打了标签时，把安装包发到这个仓库的 Releases 页（公开可下载）。
+#   release  main 上的版本号（agent/__init__.py 里的 __version__）还没有发布过时，把安装包发到这个仓库的 Releases 页
+#            （公开可下载），标签是 v 加版本号。同一个版本号只发一次：要发新的安装包，先把版本号加上去。
 # 安装包里没有任何单位自己的东西：模型地址写在 site.json 里，和安装包放在一起，安装时才带进去。
 name: Windows 安装包
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       app_name:
@@ -36,11 +36,16 @@ jobs:
     env:
       APP_NAME: ${{ inputs.app_name || 'CompanyAgent' }}
       PYTHONUTF8: '1'
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: 版本号
+        id: ver
+        run: python -c "import re; print('version=' + re.search(r'__version__\s*=\s*.([0-9.]+)', open('agent/__init__.py', encoding='utf-8').read()).group(1))" >> $env:GITHUB_OUTPUT
       - name: 做安装包
         run: python setup\windows\build.py --name "$env:APP_NAME"
       - name: 装、点图标、聊一句、升级、卸载
@@ -105,7 +110,7 @@ jobs:
   release:
     name: 发布安装包
     needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,8 +122,12 @@ jobs:
       - name: 发到 Releases
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.package.outputs.version }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG 已经发布过，这次不重复发布。要发新的安装包，先把 agent/__init__.py 里的版本号加上去。"
+            exit 0
+          fi
           cat > notes.md <<'NOTES'
           Windows 10 / 11（64 位）安装包。自带运行环境，不用另装 Python，不用管理员权限。
 
@@ -129,4 +138,4 @@ jobs:
 
           怎么发给同事、常见问题：仓库里的 `docs/安装到公司电脑.md`。
           NOTES
-          gh release create "$TAG" dist/*.exe dist/SHA256.txt --repo "$GITHUB_REPOSITORY" --title "CompanyAgent ${TAG#v}（Windows）" --notes-file notes.md
+          gh release create "$TAG" dist/*.exe dist/SHA256.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CompanyAgent ${TAG#v}（Windows）" --notes-file notes.md
