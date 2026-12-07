@@ -15,7 +15,13 @@ Make local things and works simple
 | [`CompanyAgent/docs/`](CompanyAgent/docs/) | 各部分的规格和实现记录 |
 | `Windows本机Agent技术架构.md`、`Windows本机办公Agent设计方案.md` | 最早的两份设计文档，只作背景；和上面冲突的地方以《Agent架构与选型.md》为准 |
 
-## 启动
+## 装到公司电脑（Windows）
+
+在 [Releases](https://github.com/Ric025/Agent-/releases) 页下载 `CompanyAgent-Setup-版本号.exe`：自带运行环境，双击安装，不用管理员权限。
+本单位的模型地址写在 `site.json` 里，和安装包放在同一个文件夹，安装时自动带进去。
+说明见 [`CompanyAgent/docs/安装到公司电脑.md`](CompanyAgent/docs/安装到公司电脑.md)。
+
+## 启动（开发、自己用）
 
 ```bash
 cd CompanyAgent
