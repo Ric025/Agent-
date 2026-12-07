@@ -1,0 +1,30 @@
+name: probe
+on:
+  push:
+    branches: [ci-probe]
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - name: facts
+        shell: pwsh
+        run: |
+          $f = @()
+          $os = (Get-CimInstance Win32_OperatingSystem)
+          $f += "os=" + $os.Caption + " " + $os.Version
+          $f += "interactive=" + [Environment]::UserInteractive
+          $f += "user=" + $env:USERNAME
+          $f += "session=" + (Get-Process -Id $PID).SessionId
+          foreach ($p in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Google\Chrome\Application\chrome.exe")) { $f += "exists " + $p + "=" + (Test-Path $p) }
+          $f += "iscc_cmd=" + ((Get-Command iscc -ErrorAction SilentlyContinue).Source)
+          $f += "choco=" + ((Get-Command choco -ErrorAction SilentlyContinue).Source)
+          $f += "python=" + (python --version 2>&1)
+          $f += "py_list=" + ((py -0p 2>&1) -join ' | ')
+          $f += "dotnet=" + ((dotnet --list-sdks 2>&1) -join ' | ')
+          $f += "node=" + (node --version 2>&1)
+          $f += "localappdata=" + $env:LOCALAPPDATA
+          $f += "langs=" + ((Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup 6\Languages" -ErrorAction SilentlyContinue | ForEach-Object Name) -join ',')
+          $f += "webview2=" + ((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue).pv)
+          $f | ForEach-Object { Write-Host $_ }
+          $i = 0
+          foreach ($l in $f) { $i++; Write-Host ("::notice title=fact{0:d2}::{1}" -f $i, $l) }
