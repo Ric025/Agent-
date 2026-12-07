@@ -28,7 +28,8 @@ class LGCaps(Case):
         def cap(m, t):
             seen.append((m, t))
             return {"content": "好"}
-        e = self.lg_env([cap], model={"caps": {"tools": True}})
+        # 工具按需加载时"你好"不会带上浏览器那一组：这里看的是能力开关，把按需加载关掉
+        e = self.lg_env([cap], model={"caps": {"tools": True}}, tools={"lazy": "off"})
         sid = e.start("你好")
         self.assertTrue(e.rt.wait_idle(sid, 20))
         msgs, tools = seen[0]
@@ -102,6 +103,72 @@ class LGBrowser(Case):
         self.assertIn("提交成功", e.results(sid)[-1]["content"])
         self.assertTrue(all("display" in x["payload"] for x in e.events(sid, ("tool_started",))
                             if x["payload"]["tool"].startswith("browser_")))
+        e.rt.close_browser()
+
+    BROWSER = {"allow_local": True, "headless": True, "allowed_domains": ["127.0.0.1"]}
+
+    def test_route_form_like_google_maps(self):
+        """2026-12-01 用户截图里的那一串（新内核）：名字带冒号和 # 的输入框能填，一直在重画的"您是不是要找"能点，最后读到时间。
+        旧内核的同一条在 test_browser.py。"""
+        long_name = "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18, Ottawa"
+        script = [call("browser_open", {"url": self.site.url("/route")}),
+                  lambda m, t: call("browser_do", {"action": "type", "ref": ref(m, "选择起点"), "text": "19 allstate"}),
+                  lambda m, t: call("browser_do", {"action": "key", "ref": ref(m, "选择起点"), "text": "Enter"}),
+                  lambda m, t: dict(call("browser_do", {"action": "type", "text": "19 allstate", "ref": ref(m, long_name)}), delay=0.9),
+                  lambda m, t: call("browser_do", {"action": "key", "text": "Enter", "ref": ref(m, long_name)}),
+                  lambda m, t: dict(call("browser_do", {"action": "click", "ref": ref(m, "19 Allstate Pkwy, Markham, ON L3R 5A4")}), delay=0.9),
+                  lambda m, t: call("browser_do", {"action": "type", "ref": ref(m, "选择终点"), "text": "ottawa huawei"}),
+                  lambda m, t: call("browser_do", {"action": "key", "ref": ref(m, "选择终点"), "text": "Enter"}),
+                  {"content": "4 小时 3 分钟"}]
+        e = self.lg_env(script, mode="full", browser=self.BROWSER)
+        sid = e.start("从 19 allstate 去 ottawa 的华为要多久")
+        self.assertTrue(e.wait_status(sid, "done", "paused", "failed", timeout=90))
+        res = e.results(sid)
+        self.assertEqual(len(res), 8, [r["content"][:80] for r in res])
+        for i, r in enumerate(res):
+            self.assertTrue(r["ok"], "第 %d 步：%s" % (i, r["content"][:300]))
+            self.assertNotIn("页面已经变了", r["content"])
+        self.assertIn("4 小时 3 分钟，362 公里", res[7]["content"])
+        self.assertEqual(e.status(sid), "done")
+        self.assertFalse(e.events(sid, ("loop_guard",)))
+        e.rt.close_browser()
+
+    def test_directions_address_answers_in_one_step(self):
+        """直接打开带起点终点的路线网址：一份页面概况里就有答案（标题里是认出来的两个地点，正文里是时间），32K 的预算装得下。"""
+        seen = []
+
+        def answer(m, t):
+            seen.append(m)
+            return {"content": "开车约 4 小时 3 分钟"}
+        e = self.lg_env([call("browser_open", {"url": self.site.url("/mapsdir")}), answer], mode="full", browser=self.BROWSER)
+        sid = e.start("从 19 allstate 去 ottawa 的华为要多久")
+        self.assertTrue(e.wait_status(sid, "done", "paused", "failed", timeout=60))
+        r = e.results(sid)[0]
+        self.assertTrue(r["ok"], r["content"][:300])
+        self.assertIn("页面：19 Allstate Pkwy, Markham, ON L3R 5A4至Huawei Ottawa Research & Development Centre", r["content"])
+        self.assertIn("4 小时 3 分钟", r["content"])
+        self.assertIn("362 公里", r["content"])
+        self.assertIn("途经Trans-Canada Hwy/ON-7", r["content"])
+        self.assertNotIn("后面还有", r["content"])                        # 没有被截断
+        self.assertLess(pageview.tokens(r["content"]), pageview.budget(32768, after_action=True))
+        self.assertFalse(e.events(sid, ("summary",)))
+        e.rt.close_browser()
+
+    def test_twenty_looks_no_compaction(self):
+        """在一个大页面上连着看 20 次、每次都不一样（32K 的窗口）：不压缩，最后一次请求里用户的问题还在。
+        原来数 token 时把 20 份页面全文都算上，看到第八九次就开始"整理成摘要"。"""
+        url = self.site.url("/mapsdir")
+        script = [call("browser_open", {"url": url})] + [call("browser_look", {"find": "第%d次" % i}) if i % 2 else call("browser_open", {"url": url + "?n=%d" % i})
+                                                         for i in range(1, 20)] + [{"content": "看完了"}]
+        e = self.lg_env(script, mode="full", browser=self.BROWSER, tools={"loop_guard": 0})
+        sid = e.start("从 19 allstate 去 ottawa 的华为要多久（暗号：蓝鲸）")
+        self.assertTrue(e.wait_status(sid, "done", "paused", "failed", timeout=120))
+        self.assertEqual(e.status(sid), "done", [x["payload"] for x in e.events(sid, ("notice",))])
+        self.assertEqual(len(e.results(sid)), 20)
+        self.assertFalse(e.events(sid, ("summary",)))
+        last = e.mock.calls[-1]
+        self.assertTrue(any("暗号：蓝鲸" in str(m.get("content")) for m in last))
+        self.assertLess(context.estimate(last), 12000)
         e.rt.close_browser()
 
 

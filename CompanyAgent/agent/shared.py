@@ -220,12 +220,16 @@ DICT_LEAVES = {
 WHITELIST = {("endpoints",), ("embedding",), ("rerank",), ("asr",), ("web",),
              ("browser", "allowed_domains"), ("browser", "blocked_domains"),
              ("kb", "top_k"), ("kb", "min_cover"), ("kb", "min_sim"), ("kb", "cards"),
-             ("tools", "lazy"), ("ui", "theme"), ("approval_mode",)}
+             ("tools", "lazy"), ("ui", "theme"), ("approval_mode",), ("instructions",),
+             # 安装别人写的技能包（docs/技能安装.md）：公司可以统一关掉，或者加上自己的镜像网站
+             ("skills", "install"), ("skills", "sources"), ("skills", "directory")}
 FORBIDDEN = {
     "mcp_servers": "不能由公司下发：里面是要在这台电脑上执行的命令",
+    "hooks": "不能由公司下发：里面是要在这台电脑上执行的命令（要统一配置，写在程序目录的 site.json 里）",
     "default_folder": "不能由公司下发：默认文件夹只能在本机设置",
     "shared": "不能由公司下发：共享目录只能在本机设置",
     "model.caps": "不能由公司下发：模型能力只能写在本机的配置文件里",
+    "gateway": "不能由公司下发：聊天平台的凭据等于谁能指挥这台电脑上的助手，只能在本机设置",
 }
 
 
@@ -257,6 +261,16 @@ def _check_leaf(cfg, section, path, v):
                     if not _url_ok(v["search_url"]):
                         raise BadInput("web.search_url 应该是 http:// 或 https:// 开头的地址")
                     out["search_url"] = v["search_url"].strip()
+                if "github" in v:                       # 在 GitHub 上找开源项目（版本 21），公司可以统一关掉
+                    if not isinstance(v["github"], bool):
+                        raise BadInput("web.github 应该是 true 或 false")
+                    out["github"] = v["github"]
+                for sk in ("provider", "api_key"):      # 用哪家搜索、它的钥匙（版本 21）：和本机保存时同一套校验
+                    if sk in v:
+                        try:
+                            out.update(srv._web_patch(cfg, {sk: v[sk]}))
+                        except srv.HTTPError as e:
+                            raise BadInput(e.msg)
             if "base_url" in out and not _url_ok(out["base_url"]):
                 raise BadInput("%s.base_url 应该是 http:// 或 https:// 开头的地址" % key)
             for sk in ("api_key", "model", "query_prefix"):
@@ -271,6 +285,24 @@ def _check_leaf(cfg, section, path, v):
         if key == "kb":
             out = srv._kb_patch({path[1]: v})
             return [(path, out[path[1]])]
+        if path == ("skills", "install"):
+            if v not in ("ask", "off"):
+                raise BadInput("skills.install 只能是 ask 或 off")
+            return [(path, v)]
+        if path == ("skills", "sources"):
+            if not isinstance(v, list) or len(v) > 20 or not all(isinstance(x, str) and srv.DOMAIN_RE.match(x.strip().lower()) for x in v):
+                raise BadInput("skills.sources 应该是域名的列表（最多 20 个，只写域名）")
+            return [(path, [x.strip().lower() for x in v])]
+        if path == ("instructions",):               # 公司给所有人的要求（版本 21）；本机设置里写了就用本机的
+            try:
+                return [(path, srv.clean_instructions(v))]
+            except srv.HTTPError as e:
+                raise BadInput(e.msg)
+        if path == ("skills", "directory"):
+            # 找技能时查的目录网站；空 = 不查它（只查 GitHub）
+            if not isinstance(v, str) or (v.strip() and not re.match(r"^https://[A-Za-z0-9.-]+(/[\w./-]*)?$", v.strip())):
+                raise BadInput("skills.directory 应该是一个 https 网址，或者留空")
+            return [(path, v.strip())]
         if path == ("tools", "lazy"):
             fn = srv.SETTINGS_EXT.get("tools")
             if fn is not None:

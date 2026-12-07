@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Agent</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181A'/%3E%3Cpath d='M9 21.5 16 9l7 12.5M11.6 17h8.8' fill='none' stroke='%23FFFFFF' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<!--
+  启动页（装成 app 用时，agent/appwin.py）：点了图标马上出这个窗口，程序好了自动进界面。
+  这是数据目录里的一个本地网页，不停地读旁边的 ready.js；程序把状态写在那个文件里：
+    starting 还在启动 · ready 好了（带界面地址）· failed 没启动起来（带原因）· gone 已经用过了
+  颜色取自界面的"素白"和"墨夜"两个主题（ui/themes.css），这里写死是因为这个页面不经过程序、读不到主题文件。
+-->
+<style>
+  :root {
+    --bg: #FFFFFF; --text: #18181A; --text-2: #57575C; --text-3: #85858A; --line: #E8E8E6; --mark: #18181A; --on-mark: #FFFFFF; --err: #B3261E;
+    --font: -apple-system, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15171B; --text: #E6E8EC; --text-2: #A3AAB5; --text-3: #7A828F; --line: #2A2F37; --mark: #E6E8EC; --on-mark: #15171B; --err: #EE8A82; }
+  }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font-family: var(--font); font-size: 15px; line-height: 1.6;
+         display: flex; align-items: center; justify-content: center; -webkit-font-smoothing: antialiased; }
+  main { width: min(420px, calc(100vw - 64px)); text-align: center; }
+  .mark { width: 56px; height: 56px; border-radius: 14px; background: var(--mark); margin: 0 auto 28px; display: flex; align-items: center; justify-content: center; }
+  .mark svg { width: 56px; height: 56px; }
+  .mark path { fill: none; stroke: var(--on-mark); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0; color: var(--text-2); }
+  #hint { min-height: 1.6em; }
+  .bar { height: 2px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 22px auto 18px; width: 180px; }
+  .bar i { display: block; height: 100%; width: 40%; background: var(--text); border-radius: 2px; animation: run 1.4s ease-in-out infinite; }
+  @keyframes run { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+  @media (prefers-reduced-motion: reduce) { .bar i { animation: none; width: 100%; opacity: .35; } }
+  .failed h1 { color: var(--err); }
+  .failed .bar { display: none; }
+  #detail { margin-top: 14px; font-size: 13px; color: var(--text-3); word-break: break-all; white-space: pre-wrap; }
+  #detail:empty { display: none; }
+</style>
+</head>
+<body>
+<main id="box">
+  <div class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 21.5 16 9l7 12.5M11.6 17h8.8"/></svg></div>
+  <h1 id="title">正在启动</h1>
+  <div class="bar" aria-hidden="true"><i></i></div>
+  <p id="hint" role="status"></p>
+  <p id="detail"></p>
+</main>
+<script>
+(function () {
+  var began = Date.now(), done = false, log = '';
+  var title = document.getElementById('title'), hint = document.getElementById('hint'), detail = document.getElementById('detail'), box = document.getElementById('box');
+
+  function fail(head, text, more) {
+    done = true;
+    box.className = 'failed';
+    title.textContent = head;
+    hint.textContent = text;
+    detail.textContent = more || '';
+  }
+
+  // ready.js 里只有一句：window.__caState({...})
+  window.__caState = function (st) {
+    if (done || !st) return;
+    if (st.log) log = st.log;
+    if (st.s === 'ready' && st.url) { done = true; location.replace(st.url); return; }
+    if (st.s === 'failed') {
+      fail('没有启动起来', st.msg || '程序启动时出了问题。', log ? '把这个文件发给管理员，可以查出原因：\n' + log : '');
+      return;
+    }
+    if (st.s === 'gone') {       // 这个窗口是以前留下的：程序早就启动完了，或者已经退出了
+      fail('这个窗口已经过期', '请关掉它，再点一次桌面上的图标。');
+    }
+  };
+
+  function poll() {
+    if (done) return;
+    var old = document.getElementById('ready-js');
+    if (old) old.parentNode.removeChild(old);
+    var s = document.createElement('script');
+    s.id = 'ready-js';
+    s.src = 'ready.js?' + Date.now();
+    document.head.appendChild(s);
+    var sec = (Date.now() - began) / 1000;
+    if (sec > 180) {
+      fail('启动花的时间太长了', '请关掉这个窗口，再点一次桌面上的图标。', log ? '还是不行的话，把这个文件发给管理员：\n' + log : '');
+      return;
+    }
+    hint.textContent = sec > 20 ? '第一次启动会慢一些，请稍等。' : '';
+    setTimeout(poll, 400);
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

@@ -82,7 +82,7 @@ class Review(Case):
         e = self.make([{"content": "无"}])
         sid = self.session(e, ("u", "第一句" * 50), ("a", "回答" * 50), ("u", "第二句" * 50), ("a", "回答" * 50))
         text = context.compress(e.rt, sid, MockLLM([{"content": "摘要"}]), budget=50)
-        self.assertEqual(text, "摘要")
+        self.assertEqual(text, "摘要\n\n" + context.PIN_HEAD + "第二句" * 50)      # 被压进摘要的那句用户发言：原话附在后面
         self.wait(e)
         self.assertEqual(len(e.review.calls), 1)
 

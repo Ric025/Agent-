@@ -85,9 +85,9 @@ def backup(ctx, path):
     """覆盖或删除之前，把旧文件留一份在 .agent/versions/ 里。"""
     if not os.path.isfile(path):
         return None
+    from .. import versions
     rel = policy.relpath(ctx.root, path)
-    dst = os.path.join(ctx.root, policy.INTERNAL_DIR, "versions", "%s.%s" % (rel.replace("/", "__"), time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    dst = versions.slot(ctx.root, "versions", rel)
     shutil.copy2(path, dst)
     return policy.relpath(ctx.root, dst)
 
@@ -257,13 +257,34 @@ def move_file(ctx, src, dst):
     return {"moved": policy.relpath(ctx.root, a), "to": policy.relpath(ctx.root, b)}
 
 
+def _restore_risk(ctx, args):
+    return write_risk(ctx, args)
+
+
+@tool("restore_file", "把文件恢复成被覆盖或删除之前的样子（每次覆盖、删除前都留了旧的一份）",
+      {"path": S("文件路径"), "version": S("哪一份，如 20261201-153000；不填是最近一份")},
+      required=["path"], risk=_restore_risk)
+def restore_file(ctx, path, version=None):
+    from .. import versions
+    try:
+        r = versions.restore(ctx.root, path, version or None, backup=lambda p: backup(ctx, p))
+    except versions.NoVersion as e:
+        raise ToolError(str(e))
+    p = policy.resolve(ctx.root, r["path"], write=True)
+    publish(ctx, p, note="恢复成 %s 的那一份" % time.strftime("%m-%d %H:%M", time.localtime(r["at"])))
+    rest = [x["id"].rsplit(".", 1)[-1] for x in versions.list_versions(ctx.root, r["path"])]
+    return {"restored": r["path"], "from": r["from"].rsplit(".", 1)[-1], "was": "被删掉的那份" if r["kind"] == "deleted" else "被覆盖前的那份",
+            "current_saved_as": r["saved"], "versions": rest[:8],
+            "note": "恢复之前的那份也留着，想撤回这次恢复，再恢复一次就行。"}
+
+
 @tool("delete_file", "删除工作区内的一个文件（会先移入回收目录，仍然必须得到用户同意）", {"path": S("文件路径")}, risk="delete")
 def delete_file(ctx, path):
     p = policy.resolve(ctx.root, path, write=True)
     if not os.path.isfile(p):
         raise ToolError("找不到文件：%s" % path)
+    from .. import versions
     rel = policy.relpath(ctx.root, p)
-    dst = os.path.join(ctx.root, policy.INTERNAL_DIR, "trash", "%s.%s" % (rel.replace("/", "__"), time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    dst = versions.slot(ctx.root, "trash", rel)
     shutil.move(p, dst)
     return {"deleted": rel, "recoverable_from": policy.relpath(ctx.root, dst)}

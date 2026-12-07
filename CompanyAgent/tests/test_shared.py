@@ -467,7 +467,9 @@ class Libraries(Base):
         fake = FakeEmbedding()
         try:
             emb = {"engine": "openai", "base_url": fake.base_url, "model": "fake-embed"}
-            self.admin.cfg.update({"embedding": emb})
+            # 共享包复用的是 SQLite 里的向量；使用 Chroma 的员工在本机单独建向量索引。
+            self.admin.cfg.update({"embedding": emb, "kb": {"engine": "builtin"}})
+            self.e.cfg.update({"kb": {"engine": "builtin"}})
             self.admin.rt.kb.indexer.enqueue(self.lib["id"])
             self.assertTrue(self.admin.rt.kb.indexer.wait_idle(20))
             self.assertTrue(wait_until(lambda: self.admin.rt.store.one("SELECT COUNT(*) AS n FROM kb_vectors")["n"] > 0, 10))

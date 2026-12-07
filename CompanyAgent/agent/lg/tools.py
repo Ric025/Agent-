@@ -54,6 +54,12 @@ def run_async(coro, timeout=None):
 
 
 def _connection(conf):
+    if conf.get("url"):
+        # 远程的连接器（版本 21）：走网址。默认是 Streamable HTTP；老式的服务在配置里写 "transport": "sse"
+        conn = {"transport": "sse" if conf.get("transport") == "sse" else "streamable_http", "url": str(conf["url"]).strip()}
+        if conf.get("headers"):
+            conn["headers"] = {str(k): str(v) for k, v in conf["headers"].items()}
+        return conn
     cmd = conf.get("command") or []
     if isinstance(cmd, str):
         cmd = [cmd]

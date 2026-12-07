@@ -263,24 +263,24 @@ def api_session_new(h, qs):
         meta["tags"] = tags
     s = h.rt.store.add_session(ws["id"], mode=mode, meta=meta or None)
     if text.strip() or images or files or skill:
-        h.rt.send_message(s["id"], text, images, files, skill, srv._depth(b))
+        srv.send_first(h.rt, s["id"], text, images, files, skill, srv._depth(b))
     h.send_json(h.rt.store.session(s["id"]))
 
 
 @replace_route("PATCH", "/api/sessions/([\\w-]+)")
 def api_session_patch(h, qs, sid):
     """多收 docs、tags（空列表表示不限）；title、libraries 照原来的处理（server.api_session_patch）。"""
-    s0 = srv._session_or_404(h.rt, sid)
+    srv._session_or_404(h.rt, sid)
     b = h.body()
     if "docs" in b or "tags" in b:
         docs = check_docs(h.rt, b["docs"]) if "docs" in b else None
         tags = check_tags(b["tags"]) if "tags" in b else None
-        meta = dict(s0.get("meta") or {})
+        meta = {}
         if docs is not None:
             meta["docs"] = docs
         if tags is not None:
             meta["tags"] = tags
-        h.rt.store.set_session(sid, meta=meta)
+        h.rt.update_session_meta(sid, **meta)
         rest = {k: v for k, v in b.items() if k not in ("docs", "tags")}
         if "title" not in rest and "libraries" not in rest:
             return h.send_json(h.rt.store.session(sid))

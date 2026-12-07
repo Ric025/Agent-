@@ -37,20 +37,93 @@ class KernelMiddleware(AgentMiddleware):
         return self.k.after_model(state)
 
 
-class LedgerSummarization(SummarizationMiddleware):
-    """官方的压缩中间件，压缩后在账本里记一条 summary 事件（界面显示"较早的过程已整理成摘要"）。"""
+EMPTY_SUMMARIES = ("Previous conversation was too long to summarize.", "No previous conversation history.")
 
-    def __init__(self, kernel, **kwargs):
+
+class LedgerSummarization(SummarizationMiddleware):
+    """官方的压缩中间件，压缩后在账本里记一条 summary 事件（界面显示"上下文快满了，较早的过程已整理成摘要"）。
+
+    什么时候压、留多少、切在哪儿，用官方的；"给摘要模型看什么"用我们自己的（和旧内核同一套 _transcript）。原因（2026-12-01）：
+    官方只把最后 4000 token 给摘要模型，而且要从一条用户发言开始（trim_messages(start_on="human")）。一轮里工具结果很大时
+    （网页、长文件），那 4000 token 里没有用户发言，裁完是空的——摘要模型根本没被调用，摘要成了一句固定的
+    "Previous conversation was too long to summarize."，用户的问题也跟着没了，模型接下来不知道自己在干什么。"""
+
+    def __init__(self, kernel, limit_chars=4000, **kwargs):
         super().__init__(**kwargs)
         self._k = kernel
+        self._limit_chars = int(limit_chars)
+        self._kept = []
+        self._want = None               # 版本 26：用户在运行中打了 /compact（rt.compact_wanted），这一次不看装没装满
+
+    def _should_summarize(self, messages, total_tokens):
+        self._want = None if self._k.sub else self._k.rt.compact_wanted(self._k.sid)
+        if self._want is not None:
+            return True
+        return super()._should_summarize(messages, total_tokens)
+
+    def _determine_cutoff_index(self, messages):
+        if self._want is not None:
+            # 只留手上这一步：官方的 _find_safe_cutoff 会把最后的工具结果和发起它的那条调用留在一起
+            return self._find_safe_cutoff(messages, 1)
+        return super()._determine_cutoff_index(messages)
+
+    def _trim_messages_for_summary(self, messages):
+        return messages                 # 不用官方的裁法；多长由 _format_summary_prompt 里的字数上限管
+
+    def _prompt_with(self, transcript):
+        focus = ((self._want or {}).get("focus") or "").strip()
+        if focus:           # 用户写了要保留的重点：不走 format（重点里可能有花括号）
+            return (context.compress_prompt(focus) + "\n\n<messages>\n" + transcript + "\n</messages>").rstrip()
+        return self.summary_prompt.format(messages=transcript).rstrip()
+
+    def _format_summary_prompt(self, messages):
+        # 用户：… / 助手：… / 助手调用工具 …：… / 工具结果（…）：…（每条结果最多 1200 字）；超了留开头三分之一和结尾
+        return self._prompt_with(self._k.summary_transcript(messages, self._limit_chars))
+
+    def _overflow_retry_prompt(self, messages):
+        return self._prompt_with(self._k.summary_transcript(messages, max(2000, self._limit_chars // 2)))
+
+    def _partition_messages(self, conversation_messages, cutoff_index):
+        head, kept = super()._partition_messages(conversation_messages, cutoff_index)
+        self._kept = list(kept)
+        return head, kept
+
+    def _summary_text(self, messages_to_summarize):
+        from ..llm import Cancelled
+        text = ""
+        try:
+            text = (super()._create_summary(messages_to_summarize) or "").strip()
+        except Cancelled:
+            raise
+        except Exception as e:          # 摘要模型出错：不让整个任务停在这儿，用列清单的办法兜底
+            print("[lg] 摘要模型没有写出摘要，改用清单：%s: %s" % (type(e).__name__, str(e)[:200]), flush=True)
+        if not text or text in EMPTY_SUMMARIES:
+            text = self._k.fallback_summary(messages_to_summarize)
+        return self._k.pin_request(text, messages_to_summarize, self._kept)
+
+    def _create_summary(self, messages_to_summarize):
+        if self._want is not None:
+            self._k.rt.compact_begin(self._k.sid)      # 界面这时显示"正在整理上下文"
+        return self._summary_text(messages_to_summarize)
 
     def before_model(self, state, runtime):
-        out = super().before_model(state, runtime)
-        if out and isinstance(out, dict):
+        self._want = None
+        try:
+            out = super().before_model(state, runtime)
+        except BaseException:
+            if self._want is not None:
+                self._k.rt.compact_finish(self._k.sid, False, cancelled=True)
+            raise
+        want, self._want = self._want, None
+        did = bool(out and isinstance(out, dict))
+        if did:
             try:
-                self._k.on_summary(out.get("messages") or [])
+                self._k.on_summary(out.get("messages") or [], manual=want is not None, focus=(want or {}).get("focus"))
             except Exception as e:      # 记账失败不影响压缩本身
                 print("[lg] 记录摘要事件失败：%s" % e, flush=True)
+        if want is not None and did:
+            self._k.rt.compact_finish(self._k.sid, True)
+        # 没压成（这时还没有可压的，比如这一轮刚开始）：请求留着，下一次问模型之前或这一轮结束后再做
         return out
 
 
@@ -78,11 +151,15 @@ def build(kernel, main_model, fallbacks, summary_model):
     # 工具按需加载时只扣这时带上的工具；中途又加载的那部分由 kernel.summary_tokens 加进计数（docs/借鉴开源项目.md 3.7）
     fixed = kernel.fixed_tokens()
     kernel._fixed_at_build = fixed
-    budget = context.input_budget(cfg) - fixed
+    # 版本 22：窗口按实际识别到的算（探测到的、报错里学到的），不再只看设置里的数。
+    # 触发线是构造参数，建图以后窗口又变小了（服务端报"装不下"）的差额由 kernel.summary_tokens 加进计数
+    kernel._budget_at_build = context.input_budget(cfg, None, kernel.rt)
+    budget = kernel._budget_at_build - fixed
     budget = max(budget, 800)
-    mw.append(LedgerSummarization(kernel, model=summary_model, trigger=("tokens", int(budget)),
-                                  keep=("tokens", int(budget * 0.4)), token_counter=kernel.summary_tokens,
-                                  summary_prompt=SUMMARY_PROMPT))
+    # 给摘要模型看的过程最多这么多字：和旧内核一样（agent/context.py 的 compress）
+    mw.append(LedgerSummarization(kernel, limit_chars=max(4000, int(budget * 1.5)), model=summary_model,
+                                  trigger=("tokens", int(budget)), keep=("tokens", int(budget * 0.4)),
+                                  token_counter=kernel.summary_tokens, summary_prompt=SUMMARY_PROMPT))
     if fallbacks:
         mw.append(ModelFallbackMiddleware(*fallbacks))
     retries = cfg.get("model", "retries", default=2)

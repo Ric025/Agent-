@@ -10,15 +10,19 @@ LangGraph 负责流程（问模型 → 批准 → 执行工具 → 再问模型�
 from __future__ import annotations
 import contextvars, json, os, threading, time, traceback
 
+from langchain.agents.middleware import ModelResponse
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from .. import context, policy
+from .. import context, hooks, policy
+from ..loop import OVERFLOW_NOTE
 from ..loop import (UNKNOWN_TEXT, VOID_TEXT, DISABLED_TEXT, DENIED_TEXT, MISMATCH_TEXT, TERMINAL, Counters,
                     action_for, Shutdown, with_display)
 from .. import capability, pageview
 from ..llm import LLMError
 from ..store import digest_of, new_id
-from ..tools import ToolError, validate, available, to_text, REGISTRY
+from ..tools import ToolError, validate, available, to_text, REGISTRY, unknown_args_text
+from ..tools import fix_args as toolfix
 from .models import text_of
 
 TODO_TOOL = "write_todos"          # TodoListMiddleware 的工具名
@@ -48,6 +52,7 @@ class ModelUnavailable(Exception):
 
 
 LIMIT_ERRORS = ("ModelCallLimitExceededError", "ToolCallLimitExceededError", "GraphRecursionError")
+SQUEEZE_STUB = "[这一步的结果太长，模型的上下文装不下，没有带上。需要的话换个更小的范围重新取。]"
 
 
 def describe_model_error(e):
@@ -92,6 +97,8 @@ class TaskKernel:
         self.sid, self.sub = sid, sub
         self.ctl = ctl or sid            # 暂停、取消标志看哪个任务（子代理跟随主任务）
         s = self.store.session(sid)
+        self.legacy_fed = int(((s or {}).get("meta") or {}).get("lg_fed") or 0)
+        self.fed = self.legacy_fed  # 当次 invoke 的输入序号；Runner.step 从检查点恢复
         self.ws = self.store.workspace(s["workspace_id"]) if s else None
         if not self.ws:
             raise RuntimeError("任务所在的工作区不存在了")
@@ -118,6 +125,8 @@ class TaskKernel:
         if not sub and hasattr(self.counters, "toolset"):
             self.counters.toolset = self.toolset      # /状态 读运行中的那一份
         system = context.system_prompt(self.rt, self.ws, sub, mode=self.ctx.mode)
+        if not sub and self.session()["meta"].get("manual_handoff_note"):
+            system += "\n" + self.session()["meta"]["manual_handoff_note"]
         self.system = system.replace(TODO_LEDGER, TODO_TOOL) if not sub else system
         self.exec_lock = threading.Lock()
         self.worker = None               # 当前模型调用所在的线程：流式片段只认它
@@ -175,22 +184,11 @@ class TaskKernel:
                 raise Abort("stop", "paused", "超时")
 
     # ---- 账本查询 ----
-    def fed_seq(self):
-        s = self.session()
-        return int(((s or {}).get("meta") or {}).get("lg_fed") or 0)
-
-    def set_fed(self, seq):
-        with self.rt.cv:
-            s = self.session()
-            meta = s["meta"] or {}
-            meta["lg_fed"] = int(seq)
-            self.store.set_session(self.sid, meta=meta)
-
     def unfed(self):
         """还没交给图的用户消息（用户插话、改要求）。"""
         if self.sub:
             return []
-        return self.store.events(self.sid, since=self.fed_seq(), types=("user_message",))
+        return self.store.events(self.sid, since=self.fed, types=("user_message",))
 
     def call_info(self, cid):
         """在账本里找到这个调用：所在的 assistant_message、序号、调用顺序、修订号。"""
@@ -268,7 +266,7 @@ class TaskKernel:
         if tool.name in REGISTRY:
             extra = [k for k in args if k not in tool.props]
             if extra:
-                return "参数有误：不认识的参数 %s。" % "、".join(extra)
+                return unknown_args_text(tool, extra)
         try:
             err = validate(tool.schema(), args)
         except Exception:
@@ -277,7 +275,26 @@ class TaskKernel:
             return "参数有误：%s。请改正后重试。" % err
         # 资料库只读（docs/两种模式.md 2.1）：写工具指向资料库里的路径，不问用户，直接拒绝
         from .. import kb as kbm
-        return kbm.write_violation(self.ctx, tool.name, args, self.risk(tool, args))
+        ro = kbm.write_violation(self.ctx, tool.name, args, self.risk(tool, args))
+        if ro:
+            return ro
+        hk = self.hook_gate(tool, args, call.get("id"))
+        if hk and hk["decision"] == "deny":
+            return hk["text"]
+        # 子代理不能问人（版本 31）：主对话做要先问的事、钩子要求先问的事，它不做，把原因告诉模型
+        if self.sub:
+            risk = self.risk(tool, args)
+            d = policy.sub_decide(risk, self.cfg.get("approval_mode") or "auto", self.store.tool_setting(tool.name))
+            if d == "refuse" or (d == "allow" and hk and hk["decision"] == "ask"):
+                return policy.sub_refuse_text(risk)
+        return None
+
+    def hook_gate(self, tool, args, cid):
+        """钩子（docs/钩子.md）：工具执行之前、批准之前。能拦下，或者要求先问用户；不能放宽。
+        结果按调用 id 记着（hooks.Hooks.cache），校验、判定、执行前各问一遍也只跑一次。"""
+        if not cid or self.store.tool_setting(tool.name) == "deny":
+            return None
+        return hooks.pre_tool(self.ctx, tool, args, self.risk(tool, args), cid)
 
     def risk(self, tool, args):
         try:
@@ -285,11 +302,18 @@ class TaskKernel:
         except Exception:
             return "overwrite"
 
-    def decision(self, tool, args):
+    def decision(self, tool, args, cid=None):
         setting = self.store.tool_setting(tool.name)
         if self.sub:
-            return "deny" if setting == "deny" else "allow"     # 子代理只有只读工具，不需要批准
-        return policy.decide(self.risk(tool, args), self.cfg.get("approval_mode") or "auto", setting)
+            # 子代理不能问人：要问的在 validate_call 里就拒了；这里兜底，万一走到也按"要问"处理（不会执行）
+            d = policy.sub_decide(self.risk(tool, args), self.cfg.get("approval_mode") or "auto", setting)
+            return "ask" if d == "refuse" else d
+        d = policy.decide(self.risk(tool, args), self.cfg.get("approval_mode") or "auto", setting)
+        if d == "allow" and cid:
+            hk = self.hook_gate(tool, args, cid)
+            if hk and hk["decision"] == "ask":
+                return "ask"                                    # 钩子要求这一步先问用户
+        return d
 
     def gate_request(self, request):
         """HumanInTheLoopMiddleware 的 when：收到 ToolCallRequest（tool=None），返回 True 表示要停下来问人。"""
@@ -311,7 +335,7 @@ class TaskKernel:
         if self.guard.check(tool.name, args):
             return False                      # 重复的调用会被拦下（run_tool 里），不问人
         risk = self.risk(tool, args)
-        d = self.decision(tool, args)
+        d = self.decision(tool, args, cid)
         with self.rt.cv:
             if self.asked(cid):
                 return True
@@ -324,8 +348,11 @@ class TaskKernel:
                 return False
             if d == "ask":
                 self.store.set_action(a["id"], "awaiting")
-                self.rt.emit(self.sid, "approval_requested", with_display(
-                    {"action_id": a["id"], "call_id": cid, "tool": tool.name, "args": args, "risk": risk}, tool, self.ctx, args))
+                req = {"action_id": a["id"], "call_id": cid, "tool": tool.name, "args": args, "risk": risk}
+                hk = self.hook_gate(tool, args, cid)
+                if hk and hk["decision"] == "ask":
+                    req["hook"] = {"name": hk["hook"], "reason": hk["reason"]}      # 批准卡片上写明是哪条钩子要求先问
+                self.rt.emit(self.sid, "approval_requested", with_display(req, tool, self.ctx, args))
                 return True
             self.store.set_action(a["id"], "approved")
             return False
@@ -407,6 +434,10 @@ class TaskKernel:
                     store.audit(sid, a, "作废", "没有得到批准")
                     return self.finish(call, False, NOT_APPROVED_TEXT, a)
                 if st == "approved":
+                    # 主任务的调用在批准中间件里就判过了，走的是这条路：没带的工具也要在这里把它那一组带上、记下用过
+                    # （原来只有下面兜底那条路做了，所以直接调用没带的工具，下一次请求里还是没有它）
+                    if not self.sub and name != "tool_load":
+                        self.toolset.ensure(name)
                     return self.execute(a, call, request, handler, "用户批准" if self.asked(cid) else "自动放行")
                 # proposed：登记后、判定前中断过，按新调用处理
             # 3. 校验
@@ -423,7 +454,7 @@ class TaskKernel:
             if n:
                 return self.blocked(call, tool.name, args, n)
             # 4. 判定（主任务正常情况下已在批准中间件的 when 里判过，这里是兜底）
-            d = self.decision(tool, args)
+            d = self.decision(tool, args, cid)
             if a is None:
                 a = store.add_action(sid, info["revision"], cid, tool.name, args, self.risk(tool, args))
             if d == "deny":
@@ -463,7 +494,7 @@ class TaskKernel:
             return self.finish(call, False, NO_TOOL_TEXT, a, count=True)
         # 自动放行的调用：执行前再判一次（例如同一条回复里先新建、再写同一个文件，第二次就成了覆盖）
         if not self.asked(cid):
-            d = self.decision(tool, a["args"])
+            d = self.decision(tool, a["args"], cid)
             if d == "deny":
                 store.set_action(a["id"], "denied", {"by": "setting"})
                 store.audit(sid, a, "已禁用", "未执行")
@@ -472,6 +503,12 @@ class TaskKernel:
                 store.set_action(a["id"], "voided")
                 store.audit(sid, a, decision, "作废：执行前情况有变")
                 return self.finish(call, False, STALE_TEXT, a)
+        elif policy.drifted(a["risk"], self.risk(tool, a["args"]), self.cfg.get("approval_mode") or "auto",
+                            store.tool_setting(tool.name)):
+            # 用户批准过的调用（版本 31）：批准的是当时那一级；动手前变成了另一级、而且那一级也要先问 → 不做，重新走批准
+            store.set_action(a["id"], "voided")
+            store.audit(sid, a, decision, "作废：执行前情况有变")
+            return self.finish(call, False, STALE_TEXT, a)
         store.set_action(a["id"], "running")          # 先落盘"正在做"，崩溃后据此判断结果未知
         self.rt.emit(sid, "tool_started", with_display({"action_id": a["id"], "call_id": cid, "tool": a["tool"],
                                                         "args": a["args"]}, tool, self.ctx, a["args"]))
@@ -483,6 +520,8 @@ class TaskKernel:
         try:
             out = handler(request)
             ok, full = self._parse_tool_output(out)
+        except Shutdown:
+            raise Abort("shutdown")  # 接手卡还在等人或还没读回网页：留给重启恢复，保持原动作 running
         except Abort as e:
             if e.kind == "stale":
                 store.set_action(a["id"], "voided")
@@ -501,10 +540,9 @@ class TaskKernel:
         text = full[:limit] if truncated else full
         if truncated:
             text += "\n（结果过长已截断，完整内容在 %s，需要时用 read_file 读取）" % self._save_full(a["id"], full)
-        res = {"ok": ok, "content": text, "truncated": truncated}
-        if ok and self.extras.get(cid):
-            res["extra"] = self.extras[cid]
-        store.set_action(a["id"], "done" if ok else "failed", res)
+        if ok:
+            text += hooks.post_tool(self.ctx, tool, a["args"], text, cid)       # 钩子补充给模型的话接在结果后面
+        text = self.rt.mq.record_action_result(self.ctx, a["id"], cid, ok, text, truncated, self.extras.get(cid))
         msg = self.finish(call, ok, text, a, truncated=truncated)
         self.guard.record(a["tool"], a["args"], ok, text)
         if ok and a["tool"] == "skill_load":
@@ -574,15 +612,21 @@ class TaskKernel:
             rev = self.session()["revision"]
             if self.unfed():
                 raise Abort("restart")
+        # 已写 assistant_message 但图节点尚未完成时进程可能退出。用检查点中最后一条输入的
+        # 稳定消息 ID 重放同一次回复，保留原工具调用 ID，避免再次问模型或另起一次工具调用。
+        input_id = request.messages[-1].id if request.messages else None
+        saved = self.saved_reply(input_id, rev)
+        if saved is not None:
+            return saved
         if not self.sub and self.toolset.refresh():
             self.guard.reset()             # 新的一轮（用户发言）：补算信号，重复调用检测清零
         req = self.filter_tools(self.prune_pages(self.prune_images(self.order_tool_messages(request))))
-        told = self.vision_gate(req, rev)
+        told = self.vision_gate(req, rev, input_id)
         if told is not None:
             return told
         req = self.choose_model(req)
         while True:
-            resp = self.call_model(handler, req)
+            resp = self.call_model_fit(handler, req)
             ai = _find_ai(resp)
             if ai is not None and (text_of(ai.content).strip() or ai.tool_calls or ai.invalid_tool_calls):
                 break
@@ -594,6 +638,7 @@ class TaskKernel:
             self.check_flags(model=True)
         ai2, entries = self.normalize(ai)
         with self.rt.cv:
+            self.check_flags()
             if self.session()["revision"] != rev or self.unfed():
                 raise Abort("restart")          # 用户改了要求：这次回复作废
             if self.sub and self.parent_changed():
@@ -602,10 +647,27 @@ class TaskKernel:
             usage = {"prompt_tokens": u.get("input_tokens", 0), "completion_tokens": u.get("output_tokens", 0)} if u else {}
             endpoint = (getattr(ai, "response_metadata", None) or {}).get("model_name") or ""
             self.rt.emit(self.sid, "assistant_message",
-                         {"content": text_of(ai.content), "tool_calls": entries, "usage": usage, "endpoint": endpoint},
-                         revision=rev)
+                         {"content": text_of(ai.content), "tool_calls": entries, "usage": usage, "endpoint": endpoint,
+                          "lg_input_id": input_id}, revision=rev)
             self.counters.steps += 1
         return _replace_ai(resp, ai, ai2)
+
+    def saved_reply(self, input_id, revision):
+        if not input_id or self.sub:
+            return None
+        row = self.store.one("SELECT payload FROM events WHERE session_id=? AND revision=? AND type='assistant_message' "
+                             "ORDER BY seq DESC LIMIT 1", (self.sid, revision))
+        if not row:
+            return None
+        saved = json.loads(row["payload"])
+        if saved.get("lg_input_id") != input_id:
+            return None
+        calls = []
+        for call in saved.get("tool_calls") or []:
+            args = json.loads(call["raw"]) if call.get("lg_name") and not call["error"] else call["arguments"]
+            calls.append({"id": call["id"], "name": call.get("lg_name", call["name"]),
+                          "args": args if isinstance(args, dict) else {}})
+        return ModelResponse(result=[AIMessage(content=saved["content"], tool_calls=calls)])
 
     def call_model(self, handler, request):
         """在一个工作线程里调用模型，本线程每 50 毫秒看一眼取消事件。
@@ -689,6 +751,8 @@ class TaskKernel:
         raw = []
         for tc in ai.tool_calls or []:
             args = tc.get("args")
+            if isinstance(args, dict):
+                args = toolfix(tc.get("name") or "", args)      # 别家习惯的参数名、动作名换成我们的（tools.fix_args）
             raw.append((tc.get("id"), tc.get("name") or "", args if isinstance(args, dict) else None,
                         json.dumps(args, ensure_ascii=False) if isinstance(args, dict) else str(args), None))
         for ic in getattr(ai, "invalid_tool_calls", None) or []:
@@ -700,7 +764,7 @@ class TaskKernel:
             seen.add(cid)
             lc_calls.append({"name": name, "args": args if isinstance(args, dict) else {}, "id": cid, "type": "tool_call"})
             if name == TODO_TOOL:
-                entries.append({"id": cid, "name": TODO_LEDGER, "arguments": {"items": todo_items((args or {}).get("todos"))},
+                entries.append({"id": cid, "name": TODO_LEDGER, "lg_name": name, "arguments": {"items": todo_items((args or {}).get("todos"))},
                                 "raw": rawtext, "error": err})
             else:
                 entries.append({"id": cid, "name": name, "arguments": args, "raw": rawtext, "error": err})
@@ -754,31 +818,42 @@ class TaskKernel:
             msgs[i] = m.model_copy(update={"content": parts})
         return request.override(messages=msgs) if changed else request
 
+    @staticmethod
+    def slim(messages):
+        """发给模型之前的瘦身：浏览器和桌面的结果只留最近一次的全文，更早的换成一行；资料检索、读网页的结果只有最近两次是全文
+        （docs/操控电脑.md 2.3、docs/两种模式.md 3.2）。返回 (新列表, 改过没有, 最近一次页面结果的下标或 None)。不改传进来的消息。
+        发请求（prune_pages）和数 token（count_tokens）用同一个口径。"""
+        msgs = list(messages)
+        changed = False
+        kb_idx = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage) and pageview.is_kb_tool(m.name)
+                  and pageview.has_kb_content(text_of(m.content))]
+        for i in (kb_idx[:-pageview.KB_KEEP] if len(kb_idx) > pageview.KB_KEEP else []):
+            msgs[i] = msgs[i].model_copy(update={"content": pageview.KB_OMIT})
+            changed = True
+        web_idx = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage) and pageview.is_web_tool(m.name)
+                   and pageview.has_web_content(text_of(m.content))]
+        for i in (web_idx[:-pageview.WEB_KEEP] if len(web_idx) > pageview.WEB_KEEP else []):
+            msgs[i] = msgs[i].model_copy(update={"content": pageview.web_omitted(text_of(msgs[i].content))})
+            changed = True
+        idx = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage) and pageview.is_page_tool(m.name)]
+        for i in idx[:-1]:
+            body = text_of(msgs[i].content)
+            short = pageview.omitted(body)
+            if short != body:
+                msgs[i] = msgs[i].model_copy(update={"content": short})
+                changed = True
+        return msgs, changed, (idx[-1] if idx else None)
+
     def prune_pages(self, request):
         """浏览器和桌面的结果只留最近一次的全文，更早的换成一行；最近一次带截图时，后面跟一条带图的用户消息。
         只改这次请求，不改检查点（docs/操控电脑.md 2.3）。"""
-        msgs = list(request.messages)
-        # 资料检索的结果：只有最近两次是全文，更早的换成一行（docs/两种模式.md 3.2）
-        kb_idx = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage) and pageview.is_kb_tool(m.name)
-                  and pageview.has_kb_content(text_of(m.content))]
-        kb_old = set(kb_idx[:-pageview.KB_KEEP]) if len(kb_idx) > pageview.KB_KEEP else set()
-        kb_changed = False
-        for i in kb_old:
-            msgs[i] = msgs[i].model_copy(update={"content": pageview.KB_OMIT})
-            kb_changed = True
-        idx = [i for i, m in enumerate(msgs) if isinstance(m, ToolMessage) and pageview.is_page_tool(m.name)]
-        if not idx:
-            return request.override(messages=msgs) if kb_changed else request
-        out, changed = [], kb_changed
+        msgs, changed, last = self.slim(request.messages)
+        if last is None:
+            return request.override(messages=msgs) if changed else request
+        out = []
         for i, m in enumerate(msgs):
-            if i in idx[:-1]:
-                body = text_of(m.content)
-                short = pageview.omitted(body)
-                if short != body:
-                    m = m.model_copy(update={"content": short})
-                    changed = True
             out.append(m)
-            if i == idx[-1]:
+            if i == last:
                 r = self.result_of(m.tool_call_id) or {}
                 if r.get("image"):
                     j = i + 1
@@ -809,7 +884,7 @@ class TaskKernel:
         return isinstance(getattr(m, "content", None), list) and any(
             isinstance(b, dict) and b.get("type") in ("image_url", "image") for b in m.content)
 
-    def vision_gate(self, request, rev):
+    def vision_gate(self, request, rev, input_id):
         """需要看图而没有任何端点能看：最新的用户消息带图 → 不发请求，直接用原话回答；更早的图换成文字。"""
         msgs = list(request.messages)
         if not any(self._has_image(m) for m in msgs):
@@ -821,10 +896,9 @@ class TaskKernel:
         if not (isinstance(last_h, HumanMessage) and self._has_image(last_h)):
             return None
         if isinstance(last_h, HumanMessage) and self._has_image(last_h):
-            from langchain.agents.middleware import ModelResponse
             text = why + capability.FALLBACK["image_input"]
             with self.rt.cv:
-                self.rt.emit(self.sid, "assistant_message", {"content": text, "tool_calls": [], "usage": {}, "endpoint": ""},
+                self.rt.emit(self.sid, "assistant_message", {"content": text, "tool_calls": [], "usage": {}, "endpoint": "", "lg_input_id": input_id},
                              revision=rev)
                 self.counters.steps += 1
             return ModelResponse(result=[AIMessage(content=text)], structured_response=None)
@@ -866,7 +940,8 @@ class TaskKernel:
         eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
         m = self.endpoint_models.get(i)
         if m is None:
-            m = self.endpoint_models[i] = chat_openai(self.cfg, eps[i], self.endpoint_callbacks)
+            m = self.endpoint_models[i] = chat_openai(self.cfg, eps[i], self.endpoint_callbacks,
+                                                      window=capability.get(self.rt).context_of(eps[i]))
         return m
 
     @staticmethod
@@ -1006,26 +1081,146 @@ class TaskKernel:
         压缩的触发线是建图时按当时的工具定义算的（构造参数），中途加载了一组之后靠这里把多出来的部分算进去。"""
         base = getattr(self, "_fixed_at_build", None)
         extra = (self.fixed_tokens() - base) if base is not None else 0
-        return self.count_tokens(messages) + max(0, extra)
+        built = getattr(self, "_budget_at_build", None)
+        shrink = (built - context.input_budget(self.cfg, None, self.rt)) if built is not None else 0
+        return self.count_tokens(messages) + max(0, extra) + max(0, shrink)
+
+    # ---- 模型服务说"装不下"（版本 22）----
+    def overflow_of(self, e):
+        """这个错误是不是"内容超过了模型的上下文"。是就返回 {"limit": 服务端报的上限或 None}。"""
+        seen = 0
+        while e is not None and seen < 4:
+            code = getattr(e, "status_code", None)
+            if isinstance(code, int):
+                body = getattr(e, "body", None)
+                return capability.parse_overflow(code, "%s %s" % (e, json.dumps(body, ensure_ascii=False, default=str) if body else ""))
+            e, seen = e.__cause__, seen + 1
+        return None
+
+    def current_ep(self):
+        if self.endpoint_models is None:
+            return None
+        eps = [x for x in (self.cfg.get("endpoints") or []) if isinstance(x, dict)]
+        order = getattr(self, "model_order", None) or []
+        i = order[0] if order else 0
+        return eps[i] if 0 <= i < len(eps) else None
+
+    def squeeze(self, request, budget):
+        """装不下时的应急，只改这一次请求（图里的状态不动，下一步由压缩中间件按新的预算正式整理）：
+        从后往前留，切口落在用户消息上（工具调用和它的结果不拆开）；最近一轮自己就装不下，把这一轮里大的工具结果换成一句话。"""
+        msgs = list(request.messages)
+        cut, total = None, 0
+        for i in range(len(msgs) - 1, -1, -1):
+            total += self.count_tokens([msgs[i]])
+            if total > budget:
+                break
+            if isinstance(msgs[i], HumanMessage):
+                cut = i
+        if cut is None:
+            cut = max((i for i, m in enumerate(msgs) if isinstance(m, HumanMessage)), default=0)
+        tail = msgs[cut:]
+        for _ in range(60):
+            if self.count_tokens(tail) <= budget:
+                break
+            big = max(((self.count_tokens([m]), j) for j, m in enumerate(tail)
+                       if isinstance(m, ToolMessage) and m.content != SQUEEZE_STUB), default=None)
+            if big is None:
+                break
+            tail[big[1]] = tail[big[1]].model_copy(update={"content": SQUEEZE_STUB})
+        return request.override(messages=tail)
+
+    def call_model_fit(self, handler, request):
+        """问模型；它说装不下时记下它实际能装多少（capability.learn_overflow），这一次请求挤一挤再试一次。"""
+        try:
+            return self.call_model(handler, request)
+        except ModelUnavailable as e:
+            over = self.overflow_of(e)
+            ep = self.current_ep()
+            if over is None or ep is None:
+                raise
+            window = capability.get(self.rt).learn_overflow(ep, over["limit"])
+            if window is None:
+                raise
+            self.notice(OVERFLOW_NOTE % format(int(window), ","))
+            budget = max(800, context.input_budget(self.cfg, ep, self.rt) - self.fixed_tokens())
+            try:
+                return self.call_model(handler, self.squeeze(request, budget))
+            except ModelUnavailable as e2:
+                if self.overflow_of(e2) is None:
+                    raise
+                raise ModelUnavailable(capability.overflow_text(window)) from e2
 
     def count_tokens(self, messages):
-        """SummarizationMiddleware 的 token_counter：沿用旧内核的估算（中日韩字符 0.75，其余 3.3 字符 1 个）。"""
+        """SummarizationMiddleware 的 token_counter：沿用旧内核的估算（中日韩字符 0.75，其余 3.3 字符 1 个）。
+        数的是"真正发给模型的那一份"：更早的网页结果、资料检索结果发出去时只有一行（prune_pages），这里也按一行数。
+        原来按检查点里的全文数，开过四五次网页就以为满了，早早开始压缩（2026-12-01 用户截图：刚做几步就"整理成摘要"）。"""
         from .models import to_openai
-        lc = [m for m in messages if hasattr(m, "type")]
+        lc = self.slim([m for m in messages if hasattr(m, "type")])[0]
         try:
             oa = to_openai(lc)
         except Exception:
             oa = [{"role": "user", "content": text_of(getattr(m, "content", m))} for m in lc]
         return context.estimate(oa)
 
-    def on_summary(self, new_messages):
+    # ---- 压缩时给摘要模型看什么（和旧内核同一套：agent/context.py 的 _transcript） ----
+    def as_events(self, messages):
+        """消息 → (更早的摘要, 账本事件的样子)。_transcript、mechanical_summary 吃的是事件，这里转一下。"""
+        last = self.store.one("SELECT MAX(seq) AS m FROM events WHERE session_id=?", (self.sid,))
+        seq = int((last or {}).get("m") or 0)
+        prev, evs = "", []
+        for m in messages:
+            if isinstance(m, HumanMessage):
+                text = text_of(m.content)
+                if (m.additional_kwargs or {}).get("lc_source") == "summarization":
+                    prev = text[len(SUMMARY_HEAD):].strip() if text.startswith(SUMMARY_HEAD) else text
+                else:
+                    evs.append({"type": "user_message", "seq": seq, "payload": {"text": text}})
+            elif isinstance(m, AIMessage):
+                calls = [{"name": c.get("name"), "arguments": c.get("args") if isinstance(c.get("args"), dict) else {}}
+                         for c in (m.tool_calls or [])]
+                evs.append({"type": "assistant_message", "seq": seq, "payload": {"content": text_of(m.content), "tool_calls": calls}})
+            elif isinstance(m, ToolMessage):
+                body = text_of(m.content)
+                if pageview.is_page_tool(m.name):
+                    body = pageview.omitted(body)          # 网页内容是数据，摘要里留一句"看过哪一页"就够
+                evs.append({"type": "tool_result", "seq": seq,
+                            "payload": {"tool": m.name, "ok": getattr(m, "status", "success") != "error", "content": body}})
+        return prev, evs
+
+    def summary_transcript(self, messages, limit_chars):
+        prev, evs = self.as_events(messages)
+        return context._transcript(prev, evs, limit_chars)
+
+    def fallback_summary(self, messages):
+        """摘要模型没写出来时的兜底：列出用户说过的话、用过的工具、产生的成品（和旧内核一样）。"""
+        prev, evs = self.as_events(messages)
+        return context.mechanical_summary(prev, evs, self.store.events(self.sid))
+
+    def pin_request(self, summary, summarized, kept):
+        """用户最近一条发言被压进了摘要（留下的那段里没有用户发言）：把原话附在摘要后面。"""
+        def said(ms):
+            return [m for m in ms if isinstance(m, HumanMessage) and (m.additional_kwargs or {}).get("lc_source") != "summarization"]
+        if said(kept):
+            return summary
+        mine = said(summarized)
+        if mine:
+            return context.pin_request(summary, text_of(mine[-1].content))
+        # 这一段里没有用户发言：原话在上一份摘要后面附着，接着带下去（新摘要是模型重写的，不一定还留着）
+        return context.pin_request(summary, context.pinned(self.as_events(summarized)[0]))
+
+    def on_summary(self, new_messages, manual=False, focus=None):
         for m in new_messages:
             if isinstance(m, HumanMessage) and (m.additional_kwargs or {}).get("lc_source") == "summarization":
                 text = text_of(m.content)
                 if text.startswith(SUMMARY_HEAD):
                     text = text[len(SUMMARY_HEAD):].strip()
                 last = self.store.one("SELECT MAX(seq) AS m FROM events WHERE session_id=?", (self.sid,))
-                self.rt.emit(self.sid, "summary", {"text": text, "upto_seq": int((last or {}).get("m") or 0)})
+                payload = {"text": text, "upto_seq": int((last or {}).get("m") or 0)}
+                if manual:                      # 版本 26：用户打 /compact 要求的，界面上写法不一样
+                    payload["manual"] = True
+                    if (focus or "").strip():
+                        payload["focus"] = focus.strip()[:200]
+                self.rt.emit(self.sid, "summary", payload)
                 # 压缩前保存：排一次后台回顾（子代理的任务不回顾，request 里会跳过）
                 reviewer = getattr(self.rt, "reviewer", None)
                 if reviewer is not None:

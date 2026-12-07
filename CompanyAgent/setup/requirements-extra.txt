@@ -3,3 +3,5 @@ playwright>=1.63; python_version >= "3.10"   # 操作网页（用电脑上已有
 chromadb                                     # 资料库的向量存进 Chroma（kb.engine=langchain）；装不上时向量存在账本里，照样能用
 langchain-chroma
 langchain-classic                            # EnsembleRetriever 等；和上面两个一起装齐，kb.engine=auto 才用 LangChain 这一套
+websockets>=12                               # 多端接入里的钉钉、飞书（长连接）；Telegram 不用它。装不上只是这两个平台连不了
+pandas                                       # 数据分析时模型爱用（run_python 的说明里写了"可用 pandas"）；装不上时模型改用 openpyxl 和标准库

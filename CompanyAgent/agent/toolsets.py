@@ -22,7 +22,7 @@ GROUPS = [
     {"id": "core", "name": "常用工具", "desc": "常驻",
      "tools": ["ask_user", "todo_write", "list_dir", "read_file", "search_files", "write_file", "edit_file", "skill_load",
                "memory", "system_info", TOOL_LOAD]},
-    {"id": "files", "name": "整理文件", "desc": "移动、删除文件", "tools": ["move_file", "delete_file"]},
+    {"id": "files", "name": "整理文件", "desc": "移动、删除文件", "tools": ["move_file", "delete_file", "restore_file"]},
     {"id": "excel", "name": "读写 Excel", "desc": "读 Excel、生成 Excel", "tools": ["excel_inspect", "excel_read", "write_xlsx"]},
     {"id": "analysis", "name": "查询和比对表格", "desc": "按条件查询汇总、比对两张表",
      "tools": ["excel_query", "excel_diff"]},
@@ -32,11 +32,14 @@ GROUPS = [
     # memory 工具本身常驻（主控联调后挪回 core）：系统提示要求模型"该记的时候用 memory 记下"，提示里点了名的工具
     # 不在清单里，小模型容易犯糊涂。代价是 Hspace 默认约 7,350 字符，超过 7,000 的目标一点。这一组只剩查历史。
     {"id": "memory", "name": "查以前的对话", "desc": "查以前的对话记录", "tools": ["session_search"]},
-    {"id": "browser", "name": "操作网页", "desc": "打开和操作网页", "tools": ["browser_open", "browser_look", "browser_do"]},
+    # 版本 29：说明写清两组的分工（查资料用 web，不开网页；要点、要填的才用 browser，会在右边打开网页面板）
+    {"id": "browser", "name": "操作网页", "desc": "要点、要填的网页", "tools": ["browser_open", "browser_look", "browser_do"]},
     {"id": "desktop", "name": "操作桌面", "desc": "操作桌面程序", "tools": ["desktop_open", "desktop_look", "desktop_do"]},
-    {"id": "web", "name": "联网搜索", "desc": "联网搜索和抓取", "tools": ["web_search", "web_fetch"]},
-    {"id": "code", "name": "运行代码", "desc": "运行 Python 做分析", "tools": ["run_python"]},
-    {"id": "auto", "name": "自动化", "desc": "定时任务、存成技能、派子代理", "tools": ["schedule_create", "skill_save", "spawn_agent"]},
+    {"id": "web", "name": "联网搜索", "desc": "搜索、读网页文字", "tools": ["web_search", "web_fetch", "github_search"]},
+    {"id": "code", "name": "代码和图表", "desc": "跑 Python、加图表", "tools": ["run_python", "xlsx_chart", "pptx_chart"]},
+    # 说明的字数别变长：它会写进常驻的 tool_load 的定义里（Hspace 的常驻定义顶着 7,500 字的上限）
+    {"id": "auto", "name": "自动化", "desc": "定时、找装存技能、子代理",
+     "tools": ["schedule_create", "skill_save", "skill_patch", "skill_install", "skill_search", "spawn_agent"]},
 ]
 GROUP_BY_ID = {g["id"]: g for g in GROUPS}
 TOOL_GROUP = {n: g["id"] for g in GROUPS for n in g["tools"]}
@@ -54,19 +57,40 @@ EXT_SIGNALS = [
 URL_RE = re.compile(r"https?://\S+|www\.[A-Za-z0-9-]+\.[A-Za-z]{2,}"
                     r"|(?<![A-Za-z0-9@._-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|cn|net|org|io|gov|edu|top|xyz|info|biz)"
                     r"(?![A-Za-z0-9])", re.I)
+# 句式：词表里写不出来的。"从 A 去/到 B 要多久"是问路
+RX_SIGNALS = [
+    # "打开公司官网""打开这个链接"：用户要看网页，带上浏览器（版本 29：只说"官网""链接"的是查资料，只带 web）
+    (re.compile(r"打开.{0,8}?(?:网页|网站|官网|链接|网址|页面)"), "browser"),
+    (re.compile(r"从(?!头到尾).{1,40}?(?:去|到|至).{1,40}?(?:多久|多长时间|几个小时|几小时|多少时间)"), "browser"),
+    # "帮我安装 superpowers 的技能""装个 skill"：要用 skill_install（2026-12-01 用户的原话在测试里）
+    (re.compile(r"(?:安装|装|加|导入|下载|添加).{0,40}?(?:技能|skills?\b)|(?:技能|skills?\b).{0,12}?(?:装上|装一下|装进|安装|装好)|"
+                r"(?:技能|skills?)(?:包|市场|仓库)|npx\s+skills\b|"
+                # "帮我找个做 PPT 的技能""有没有处理发票的 skill"：要用 skill_search（版本 21）
+                r"(?:找|搜|查|有没有|有什么|有哪些|推荐).{0,24}?(?:技能|skills?\b)", re.I), "auto"),
+]
 # 词表：一组十来个词，容易改。英文词不分大小写
 SIGNAL_WORDS = {
     "excel": ["Excel", "表格", "工作表", "电子表"],
     "analysis": ["对账", "核对", "比对", "对比", "对一下", "比一下", "差异", "两版", "同比", "环比", "排名", "分组汇总", "透视"],
     "docs": ["Word", "PPT", "幻灯片", "演示文稿", "文档", "汇报材料", "报告", "简报"],
-    "browser": ["网页", "网站", "浏览器", "官网", "登录", "填表", "网址", "链接"],
+    # 版本 29："网页""网站""官网""链接""网址"挪到 web：提到网页多半是要查里面的内容，读文字就够，不用开浏览器。
+    # 这里只留要动手的词（点、填、登录、提交）和问路
+    "browser": ["浏览器", "登录", "填表", "表单", "点一下", "下单",
+                # 问路、问两地之间要多久：要开地图网页查（2026-12-01 用户问"从 19 allstate 去 ottawa 的华为要多久"）
+                "地图", "路线", "导航", "车程", "怎么走", "怎么去", "多远", "多少公里"],
     "kb": ["资料库", "知识库", "制度", "规定", "SOP", "流程", "办法", "规范", "手册", "政策"],
     "kb_add": ["加进资料库", "加到资料库", "导入资料库", "导入知识库", "收录", "建资料库", "建一个资料库"],
     "auto": ["每天", "每周", "每月", "定时", "到点", "提醒我", "存成技能", "存为技能", "子代理"],
-    "web": ["搜一下", "上网查", "网上查", "网上搜", "最新的", "联网", "搜索一下", "新闻"],
-    "code": ["算一下", "统计", "画图", "图表", "跑个脚本", "Python", "脚本", "计算"],
+    "web": ["搜一下", "上网查", "网上查", "网上搜", "最新的", "联网", "搜索一下", "新闻",
+            "网页", "网站", "官网", "链接", "网址", "天气", "气温", "汇率", "股价", "油价", "航班", "票价", "比分",
+            # 找开源项目（版本 21）：github_search 在这一组
+            "GitHub", "开源项目", "开源的", "开源软件", "开源工具", "开源库"],
+    "code": ["算一下", "统计", "画图", "图表", "跑个脚本", "Python", "脚本", "计算",
+             "柱状图", "柱形图", "折线图", "饼图", "趋势图", "曲线图", "chart"],
     "memory": ["记住", "记下来", "记一下", "别忘了", "忘掉", "以后都", "上次", "之前聊", "以前聊", "那次", "上回"],
-    "files": ["移动", "挪到", "删除", "删掉", "重命名", "改名", "归档", "整理文件夹"],
+    "files": ["移动", "挪到", "删除", "删掉", "重命名", "改名", "归档", "整理文件夹",
+              # 恢复旧版本（版本 21）：restore_file 在这一组
+              "恢复", "改回去", "改回来", "还原", "撤回", "撤销", "旧版本", "上一版", "之前的版本"],
     "desktop": ["桌面程序", "桌面应用", "操作软件", "打开软件", "本机程序"],
 }
 # 这些词一出现就带上全部连接器组；另外连接器的名字出现在话里时带上那一个
@@ -170,7 +194,13 @@ def signals(text, files=(), mcp_names=()):
             hit(g, m.group(0))
     m = URL_RE.search(text)
     if m:
+        # 版本 29：话里有网址时两组都带上——先用 web_fetch 读文字，读不到、要登录或要动手再用浏览器，不用再加载一次
+        hit("web", m.group(0))
         hit("browser", m.group(0))
+    for rx, g in RX_SIGNALS:
+        m = rx.search(text)
+        if m:
+            hit(g, m.group(0))
     low = blob.lower()
     for g, words in SIGNAL_WORDS.items():
         for w in words:
@@ -346,7 +376,7 @@ class Toolset:
         desc = _tool_load_desc(self.catalog_lines())
         t = self._load_tool
         if t is None or t.desc != desc:
-            t = Tool(TOOL_LOAD, desc, {"group": S("组名，例如 browser")}, ["group"], _tool_load_handler, "none", False, None)
+            t = Tool(TOOL_LOAD, desc, {"group": S("组名，例如 web")}, ["group"], _tool_load_handler, "none", False, None)
             t.display = _tool_load_display
             self._load_tool = t
         return t

@@ -71,9 +71,11 @@ class LGSkillSave(Case):
 
     def test_suggestion_event(self):
         reads = [tc(("list_dir", {"path": "."})) for _ in range(3)]
-        e = self.lg_env(reads + [{"content": "做完了"}], skills={"suggest_after": 3}, tools={"loop_guard": 0})
+        e = self.lg_env(reads + [{"content": "做完了"}], skills={"suggest_after": 3, "auto_learn": "ask"}, tools={"loop_guard": 0})
         sid = e.start("整理一下")
         self.assertTrue(e.rt.wait_idle(sid, 10))
+        # 建议是任务线程在"已完成"之后才记的（agent/runtime.py），wait_idle 可能先回来：等它一下
+        self.assertTrue(wait_until(lambda: e.events(sid, ("suggestion",)), 5))
         self.assertEqual([x["payload"]["kind"] for x in e.events(sid, ("suggestion",))], ["save_skill"])
 
 

@@ -26,8 +26,13 @@ def _text(messages):
 
 class FakeOpenAI:
     def __init__(self, name, model="m", tools=True, vision=False, point="", max_len=32768, reply=None,
-                 vision_lies=False, fail_chat=0):
+                 vision_lies=False, fail_chat=0, limit_tokens=None, limit_chars=None, limit_style="openai", native=None):
         self.name, self.model = name, model
+        # 版本 22：装不下。正常对话里消息文字超过 limit_chars 个字符就回 400，报上限 limit_tokens（按 limit_style 的说法）
+        self.limit_tokens, self.limit_chars, self.limit_style = limit_tokens, limit_chars, limit_style
+        self.native = native or {}          # 本地推理服务自己的接口：{"/props": {...}, "/api/ps": {...}}
+        self.overflows = 0
+        self.extra_models = []              # 这台服务上还有哪些别的模型（版本 23：/模型 现取列表）
         self.tools, self.vision, self.point, self.max_len = tools, vision, point, max_len
         self.vision_lies = vision_lies        # 探测时答得出颜色，真用图时却回 400
         self.fail_chat = fail_chat            # 正常对话请求回 500 的次数（模拟出错）
@@ -50,11 +55,20 @@ class FakeOpenAI:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if getattr(fake, "seen_auth", None) is not None:
+                    fake.seen_auth.append(self.headers.get("Authorization"))
                 if fake.down:
                     self.send(503, {"error": "down"})
                     return
-                if self.path.endswith("/models"):
-                    self.send(200, {"data": [{"id": fake.model, "max_model_len": fake.max_len}]})
+                if self.path in fake.native:
+                    self.send(200, fake.native[self.path])
+                elif self.path.endswith("/v1/models"):
+                    entry = {"id": fake.model}
+                    if isinstance(fake.max_len, dict):
+                        entry.update(fake.max_len)             # 别的报法，例如 {"context_length": 8192}
+                    elif fake.max_len:
+                        entry["max_model_len"] = fake.max_len
+                    self.send(200, {"data": [entry] + [dict(entry, id=x) for x in fake.extra_models]})
                 else:
                     self.send(404, {})
 
@@ -110,6 +124,16 @@ class FakeOpenAI:
                 return 200, {"role": "assistant", "content": "现在是下午三点"}
             return 200, {"role": "assistant", "content": None, "tool_calls": [
                 {"id": "t1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]}
+        said = _text([m for m in msgs if m.get("role") != "system"])      # 系统提示不算，只看对话有多长
+        if self.limit_chars and not probing and len(said) > self.limit_chars:
+            self.overflows += 1
+            n = self.limit_tokens
+            if self.limit_style == "llamacpp":
+                return 400, "the request exceeds the available context size (%d tokens), try increasing it" % n
+            if self.limit_style == "plain":
+                return 400, "prompt is too long"
+            return 400, ("This model's maximum context length is %d tokens. However, you requested %d tokens "
+                         "(%d in the messages, 4096 in the completion)." % (n, n + 5000, n + 904))
         if self.fail_chat > 0:
             self.fail_chat -= 1
             return 500, "boom"

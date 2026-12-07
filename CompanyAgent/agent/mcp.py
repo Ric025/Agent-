@@ -217,6 +217,117 @@ class MCPClient:
         return text
 
 
+class MCPHttpClient(MCPClient):
+    """远程的连接器（版本 21）：走网址的 MCP 服务，"Streamable HTTP" 传输。
+
+    每个请求是一次 POST（JSON-RPC），服务可以直接回 JSON，也可以回一段事件流（text/event-stream），这里两种都认。
+    服务在 initialize 时给的 Mcp-Session-Id 之后每次都带上。不开长连接听服务主动发来的消息（我们用不到）。
+    只用标准库。配置：{"url": "https://…/mcp", "headers": {"Authorization": "Bearer …"}}。"""
+
+    def __init__(self, name, url, headers=None, timeout=30.0):
+        if not isinstance(url, str) or not re.match(r"^https?://[^\s]+$", url.strip()):
+            raise MCPError("连接器的网址要以 http:// 或 https:// 开头")
+        self.name, self.url, self.timeout = name, url.strip(), timeout
+        self.headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        self.tools, self.server_info = [], {}
+        self.session_id = None
+        self._next, self._lock, self._dead, self._started = 0, threading.Lock(), False, False
+
+    def start(self):
+        try:
+            init = self.request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                                               "clientInfo": {"name": "CompanyAgent", "version": "0.1.0"}})
+            self.server_info = init.get("serverInfo") or {}
+            self.notify("notifications/initialized")
+            self.tools = self.list_tools()
+            self._started = True
+        except Exception:
+            self._dead = True
+            raise
+        return self
+
+    def alive(self):
+        return self._started and not self._dead
+
+    def close(self):
+        self._dead = True
+
+    def _post(self, msg, timeout=None):
+        import urllib.error, urllib.request
+        head = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": PROTOCOL_VERSION, "User-Agent": "CompanyAgent-mcp/1"}
+        head.update(self.headers)
+        if self.session_id:
+            head["Mcp-Session-Id"] = self.session_id
+        req = urllib.request.Request(self.url, data=json.dumps(msg).encode("utf-8"), headers=head, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                sid = r.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                raw = r.read(8 * 1024 * 1024)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise MCPError("连接器「%s」不让连（http %d）：检查设置里给它的钥匙" % (self.name, e.code))
+            raise MCPError("连接器「%s」回了一个错误（http %d）" % (self.name, e.code))
+        except Exception as e:
+            raise MCPError("连接器「%s」连不上：%s" % (self.name, str(getattr(e, "reason", e))[:200]))
+        if "id" not in msg:
+            return None                              # 通知：服务回 202，没有内容
+        text = raw.decode("utf-8", "replace")
+        if "text/event-stream" in ctype:
+            for block in re.split(r"\r?\n\r?\n", text):
+                data = "\n".join(l[5:].lstrip() for l in block.splitlines() if l.startswith("data:"))
+                if not data:
+                    continue
+                try:
+                    m = json.loads(data)
+                except ValueError:
+                    continue
+                if isinstance(m, dict) and m.get("id") == msg["id"] and ("result" in m or "error" in m):
+                    return m
+            raise MCPError("连接器「%s」没有给出这次请求的结果" % self.name)
+        try:
+            m = json.loads(text)
+        except ValueError:
+            raise MCPError("连接器「%s」回的不是能看懂的数据" % self.name)
+        if isinstance(m, list):
+            m = next((x for x in m if isinstance(x, dict) and x.get("id") == msg["id"]), None)
+        if not isinstance(m, dict):
+            raise MCPError("连接器「%s」没有给出这次请求的结果" % self.name)
+        return m
+
+    def request(self, method, params=None, timeout=None):
+        if self._dead:
+            raise MCPError("连接器「%s」已经断开" % self.name)
+        with self._lock:
+            self._next += 1
+            rid = self._next
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        m = self._post(msg, timeout)
+        if "error" in m:
+            err = m["error"] or {}
+            raise MCPError("连接器「%s」报错：%s" % (self.name, (err.get("message") if isinstance(err, dict) else None) or err))
+        return m.get("result") or {}
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._post(msg)
+
+
+def client_for(name, conf):
+    """按配置造一个连接器：写了 url 的走网址，否则本机启动（command）。"""
+    conf = conf or {}
+    if conf.get("url"):
+        return MCPHttpClient(name, conf.get("url"), conf.get("headers") or {}, timeout=float(conf.get("timeout") or 30))
+    return MCPClient(name, conf.get("command") or [], conf.get("env") or {}, cwd=conf.get("cwd"))
+
+
 def tool_name(server, name, taken=None):
     """mcp_<服务名>_<工具名>，只保留字母数字下划线，最长 64。"""
     base = re.sub(r"[^A-Za-z0-9_]", "_", "mcp_%s_%s" % (server, name))[:64]

@@ -182,9 +182,14 @@ class OpenAIClient:
                 ep = all_eps[i]
                 tried.add(i)
                 try:
-                    res = self._chat_pool([ep], messages, tools, on_delta, cancel, max_tokens, temperature)
+                    from . import context
+                    res = self._chat_pool([ep], messages, tools, on_delta, cancel,
+                                          context.max_output(self.cfg, caps.context_of(ep), max_tokens), temperature)
                 except LLMError as e:
                     last = e
+                    if e.kind == "context":
+                        e.window = caps.learn_overflow(ep, getattr(e, "limit", None))
+                        raise
                     if e.kind == "vision":
                         caps.correct(ep, "vision", False)
                         self.corrected.append(capability.ep_name(ep, i))
@@ -278,6 +283,13 @@ class OpenAIClient:
                 raise _ToolsUnsupported()
             if e.code in (429, 500, 502, 503, 504):
                 raise LLMError("模型服务暂时不可用（HTTP %d）" % e.code, "unreachable")
+            from . import capability
+            over = capability.parse_overflow(e.code, detail)
+            if over is not None:
+                # 装不下（版本 22）：带上服务端报的上限，上层记下来、压缩后再试一次
+                err = LLMError(capability.overflow_text(over["limit"]), "context")
+                err.limit, err.detail = over["limit"], detail[:300]
+                raise err
             raise LLMError("模型服务返回错误（HTTP %d）：%s" % (e.code, detail), "http")
         except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
             raise LLMError("连不上模型服务 %s：%s" % (ep.get("name") or ep["base_url"], e), "unreachable")

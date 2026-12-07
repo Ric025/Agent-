@@ -97,8 +97,10 @@ class Builtin(Case):
 @unittest.skipUnless(HAS_LG, LG_SKIP)
 class LG(Case):
     def test_note_and_step_limit(self):
-        script = [call("todo_write", {"items": [{"text": "x", "status": "doing"}]}) for _ in range(10)]
-        e = self.lg_env(script, budgets={"max_steps": 3})
+        # 新内核里计划工具叫 write_todos（官方中间件），没有 todo_write：原来的脚本连错 4 次就停了，没走到步数上限。
+        # 换成一个两边都有的只读工具，关掉重复调用检测
+        script = [call("list_dir", {"path": "."}) for _ in range(10)]
+        e = self.lg_env(script, budgets={"max_steps": 3}, tools={"loop_guard": 0})
         sid = e.new_session()
         e.rt.send_message(sid, "查", depth="deep")
         self.assertTrue(e.wait_status(sid, "paused", timeout=20))

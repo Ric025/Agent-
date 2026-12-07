@@ -73,6 +73,12 @@ class RealEnv:
 
 
 class Words(unittest.TestCase):
+    def test_browser_prompt_directs_handoff_to_task_card(self):
+        prompt = capability.Capabilities.browser_prompt(None, [{"id": "browser", "ok": True}])
+        self.assertIn("我做完了，继续", prompt)
+        self.assertIn("我来操作", prompt)
+        self.assertNotIn("用 ask_user", prompt)
+
     def test_reasons(self):
         self.assertEqual(capability.model_reason("image_input", "vision", False), "当前模型不支持看图，无法使用「看图片附件」。")
         self.assertEqual(capability.model_reason("browser", "tools", False), "当前模型不支持工具调用，无法使用「操作网页」。")
@@ -209,8 +215,10 @@ class CapsApi(ApiCase):
         self.assertEqual(st, 200)
         self.assertEqual(set(b), {"models", "model", "features", "embedding"})      # embedding：docs/两种模式.md 第 5 节
         self.assertEqual(set(b["models"][0]), {"name", "model", "alive", "tools", "vision", "pointing", "context",
-                                               "context_detected", "source", "probed_at"})
-        self.assertEqual(set(b["model"]), {"tools", "vision", "pointing", "context", "context_detected", "source", "probed_at"})
+                                               "context_detected", "source", "probed_at", "context_source",
+                                               "context_configured", "context_margin", "context_auto", "context_from"})
+        self.assertEqual(set(b["model"]), {"tools", "vision", "pointing", "context", "context_detected", "context_source",
+                                           "source", "probed_at"})
         self.assertEqual([f["id"] for f in b["features"]], ALL_FEATURES + ["semantic_search"])
         self.assertEqual(self.req("POST", "/api/capabilities/probe")[1], b)
         st, s = self.req("GET", "/api/state")
@@ -274,7 +282,8 @@ class Probe(BrowserPresent, unittest.TestCase):
         m = r["models"][0]
         self.assertEqual((m["alive"], m["tools"], m["vision"], m["pointing"]), (True, True, False, False))
         self.assertEqual(m["source"], {"tools": "probe", "vision": "probe", "pointing": "probe"})
-        self.assertEqual((m["context"], m["context_detected"]), (32768, 262144))
+        # 版本 22：没手写 context_window 时，按模型服务报的来
+        self.assertEqual((m["context"], m["context_detected"], m["context_source"]), (262144, 262144, "detected"))
         self.assertIsInstance(m["probed_at"], float)
         # 结果存在账本的 meta 里，键里带端点地址和模型名
         self.assertTrue(e.rt.store.meta_get("caps:%s|m" % a.base_url))

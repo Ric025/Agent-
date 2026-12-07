@@ -6,6 +6,7 @@ APP_NAME = "CompanyAgent"
 
 DEFAULTS = {
     "display_name": "Agent",
+    "instructions": "",            # 对所有对话生效的要求（说话风格、规矩）；设置页能填，最多 2000 字（版本 21）
     "user_location": "",           # 所在城市（设置页能填）；空着时按电脑时区推断，见 agent/whereami.py
     "port": 8765,
     # 模型端点池。可以写多个，运行时会探活并在失败时换台。
@@ -16,6 +17,7 @@ DEFAULTS = {
     ],
     "model": {
         "context_window": 32768,   # 输入输出共用
+        "context_auto": True,      # 上下文大小按模型服务报的来（探测不到时才用上面那个数）；端点自己写了 context_window 的以它为准
         "max_output": 4096,
         "temperature": 0.3,
         "timeout": 180,
@@ -27,8 +29,22 @@ DEFAULTS = {
     "approval_mode": "auto",       # manual 每步都问 | auto 只读和新建放行 | full 只有删除仍问
     "budgets": {"max_steps": 40, "max_failures": 4, "max_minutes": 30,
                 "tool_result_chars": 6000, "sub_agent_steps": 10},
-    "web": {"enabled": False, "search_url": ""},   # 联网默认关闭
+    # 版本 26：子代理并行（照 Hermes 的 delegation.max_concurrent_children）。max_parallel：同时跑几个（两台小型机，默认 3）；
+    # max_tasks：一次最多派几个，超了报错让模型分两次派，不悄悄截掉
+    "subagents": {"max_parallel": 3, "max_tasks": 8},
+    # 版本 28：多端接入（agent/gateway/，照 Hermes 的 messaging gateway）。默认关。progress：一轮做了 20 秒还没答完先回一句"还在做"。
+    # 每个平台：enabled、凭据、allowed_users（白名单里的人不用配对；别人要用配对码，由主人在"设置 → 多端"里批准）
+    "gateway": {"enabled": False, "progress": True,
+                "platforms": {"telegram": {"enabled": False, "token": "", "allowed_users": []},
+                              "feishu": {"enabled": False, "app_id": "", "app_secret": "", "allowed_users": []},
+                              "dingtalk": {"enabled": False, "client_id": "", "client_secret": "", "allowed_users": []}}},
+    # enabled：联网搜索（版本 21 起默认开；抓取任意网页另外要文件夹的网络设成"开放"）。
+    # provider：auto（填了 search_url 用自建的 SearXNG，否则 DuckDuckGo，不用钥匙）| duckduckgo | searxng | tavily | brave；
+    # api_key：tavily、brave 的钥匙。github：在 GitHub 上找开源项目（只连 GitHub 的搜索接口）
+    "web": {"enabled": True, "search_url": "", "provider": "auto", "api_key": "", "github": True},
     "mcp_servers": {},             # {"名字": {"command": [...], "env": {...}}}
+    # 钩子（docs/钩子.md）：在固定的时机跑你配置的命令。rules 里每条 {id, name, event, match, command, timeout, required, enabled}
+    "hooks": {"enabled": True, "rules": []},
     # 内核：auto 装了 LangChain / LangGraph 就用它，否则用过渡用的自研内核（设置页和 /状态 里提示）· langgraph · builtin
     "kernel": "auto",
     # 语音识别：off 关闭 · vllm 内网的语音识别服务（OpenAI 兼容）· sherpa 本机识别（sherpa-onnx + SenseVoice）
@@ -36,22 +52,38 @@ DEFAULTS = {
             "sherpa_model_dir": "", "max_seconds": 180},
     # 长期记忆（docs/记忆设计.md）：enabled 总开关 · auto 后台回顾自动整理 · 两个本子的上限（估算 token）
     # · 每条最多多少字 · 一次运行结束时攒够几句用户发言才回顾 · 任务空闲多少分钟后回顾
+    # 版本 27：profile 画像（后台回顾从对话里推导用户的做事习惯和关注点，学 Honcho 的做法，数据不出本机）· 它的上限
     "memory": {"enabled": True, "auto": True, "user_budget": 500, "workspace_budget": 800, "entry_chars": 300,
-               "nudge_turns": 4, "idle_minutes": 2},
+               "nudge_turns": 4, "idle_minutes": 2, "profile": True, "profile_budget": 400},
     # 技能自学习：一次运行里成功的工具调用不少于这么多次，就提示"可以存成技能"（0 表示不提示）
-    "skills": {"suggest_after": 8},
+    # install：ask 可以装别人写的技能包（每次都要你点同意）· off 不许装。sources：除了 GitHub 以外还认哪些网站（只写域名）
+    # github_archive：公司有自己的 GitHub 镜像时填它的压缩包地址（带 {owner} {repo} {ref}），空着用 github.com
+    # directory：找技能时查的目录网站（npx skills find 用的那个）；填空就只查 GitHub。
+    # github_api：GitHub 搜索接口的地址，空着用 api.github.com（公司有自己的 GitHub 时填）
+    # 版本 27（照 Hermes 的学习闭环）：auto_learn：auto 一件事做完后后台自己把做法存成技能、发现技能不对自己改，对话里留一条能撤销的提示
+    # · ask 只提示"可以存成技能"，点了才存（suggest_after 管做成几步才提示）· off 不学。learn_steps：做成几步以上才看有没有值得学的
+    "skills": {"suggest_after": 8, "install": "ask", "sources": [], "github_archive": "", "github_api": "", "directory": "https://skills.sh",
+               "auto_learn": "auto", "learn_steps": 5},
     # 默认空间的文件夹（docs/聊天为主的界面.md 1.1）：空着就按数据目录自动选
     "default_folder": "",
     # 上传文件的大小上限（MB）
     "upload_max_mb": 50,
     # 界面：theme 主题 id（docs/指令和主题.md 3），auto 跟随系统深浅色
-    "ui": {"theme": "auto"},
+    # background（版本 24）：用户自己加的背景照片。image 是数据目录 ui/ 下的文件名（只由上传接口写），veil 是盖在照片上的主题底色有多实（0.6–0.95）
+    "ui": {"theme": "auto", "background": {"image": "", "veil": 0.82}},
+    # 装成 app 用（python -m agent --app，docs/安装到公司电脑.md）：窗口关了、又没有事情在做，过这么多分钟程序自己退出。0 表示一直不退
+    "app": {"idle_exit_minutes": 10},
+    # 正在做的时候用户又发了一句（docs/进度和排队.md）：queue 排队，等这一轮做完再处理（默认）；interrupt 打断，马上按新说的来
+    "chat": {"busy_input": "queue"},
     # 操作网页（docs/操控电脑.md 2.5）：界面只能改 enabled、allowed_domains、blocked_domains
     # view：panel 在程序里的网页面板里看（浏览器不开窗口）· window 单独开一个看得见的浏览器窗口（docs/操控电脑.md 第 9 节）
     # search_url：面板地址栏里输的不是网址时，用它搜（{q} 换成输入的词）
     "browser": {"enabled": True, "allowed_domains": [], "blocked_domains": [], "allow_local": False, "headless": False,
                 "channel": "auto", "executable_path": "", "idle_minutes": 30, "max_actions": 40,
-                "view": "panel", "search_url": "https://www.baidu.com/s?wd={q}"},
+                "view": "panel", "search_url": "https://www.baidu.com/s?wd={q}",
+                # 版本 30：view = "own" 时用你自己的 Chrome（装扩展、贴配对码，agent/chrome_relay.py）。port：本机中转的端口；
+                # sites：只允许在你的 Chrome 里打开、操作的网站（和上面 allowed_domains 分开，默认空 = 哪个都不行）
+                "own": {"port": 18799, "sites": []}},
     # 操作桌面程序（第 3、7 节）：require_vision 要求模型能看图、能指位置
     "desktop": {"require_vision": True},
     # 资料库的语义检索（docs/两种模式.md 2.4）：向量模型由内网提供（OpenAI 兼容的 /v1/embeddings），off 时只用关键词检索。

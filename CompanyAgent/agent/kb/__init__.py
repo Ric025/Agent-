@@ -82,12 +82,18 @@ class KBService:
     def close(self):
         self.cards.stop()
         self.indexer.stop()
+        with self.lock:
+            if self._vectors is not None:
+                self._vectors.close()
+                self._vectors = None
 
     # ---- 向量 ----
     def vectors(self):
         """当前这套向量库（langchain 或 builtin）。配置变了换一份。"""
-        from . import vectors as vmod
-        key = (vmod.engine_name(self.cfg),)
+        from . import embed, vectors as vmod
+        engine = vmod.engine_name(self.cfg)
+        # Chroma 包装器会缓存 OpenAIEmbeddings；换模型、地址、维数、凭据时要一起换。
+        key = (engine, embed.conf(self.cfg) if engine == "langchain" else None)
         with self.lock:
             if self._vectors is None or self._vec_key != key:
                 if self._vectors is not None:
@@ -506,6 +512,50 @@ def _path_args(args):
             yield k, v
 
 
+OWN_TEXT = "不能改动本程序自己的文件（设置、钩子和程序代码都在里面）。要改设置，请用户在设置页里改。"
+# chrome-extension（版本 31）：扩展自己守着"只碰「助手」组、不碰 cookie、名单以外不去"，改了它这些就都没了
+OWN_APP_PARTS = ("agent", "ui", "setup", "skills", "examples", "chrome-extension")
+HOOK_SCRIPT_TEXT = "这个文件是一条钩子要运行的脚本，Agent 不能改动它。要改，请用户自己动手。"
+OWN_APP_FILES = ("site.json", "start.sh", "start.bat", "启动.command", "requirements.txt")
+
+
+def own_violation(ctx, args):
+    """写工具指向本程序的数据目录、或者程序目录里的代码和设置：返回一句拒绝的话；否则 None。
+    settings.json、site.json 里有会被执行的命令（钩子、连接器），Agent 不能自己改（docs/钩子.md 第 5 节）。
+    只在工作文件夹正好包着这些地方时才碰得到（例如把整个主目录连成了文件夹）。"""
+    root = getattr(ctx, "root", None)
+    if not root:
+        return None
+    home = getattr(getattr(ctx, "cfg", None), "home", None)
+    app = getattr(getattr(ctx, "rt", None), "app_dir", None)
+    realroot = os.path.realpath(root)
+    home = os.path.realpath(home) if home else None
+    app = os.path.realpath(app) if app else None
+    if home and _inside(os.path.join(home, "files"), realroot):
+        home = None                  # 工作文件夹就在 <数据目录>/files 里面（另指数据目录时的默认文件夹）：够不着设置文件
+    try:
+        from .. import hooks as hk
+        scripts = hk.script_paths(ctx.cfg, realroot, app)
+    except Exception:
+        scripts = set()
+    if not home and not app and not scripts:
+        return None
+    for _, v in _path_args(args):
+        try:
+            real = policy.resolve(root, v, write=True)
+        except policy.PathError:
+            continue
+        if real in scripts or any(_inside(real, s) for s in scripts):
+            return HOOK_SCRIPT_TEXT          # 脚本本身，或者包着它的文件夹（删除、改名）
+        if home and _inside(home, real):
+            return OWN_TEXT
+        if app and _inside(app, real) and real != app:
+            rel = os.path.relpath(real, app).replace("\\", "/")
+            if rel in OWN_APP_FILES or rel.split("/")[0] in OWN_APP_PARTS:
+                return OWN_TEXT
+    return None
+
+
 def write_violation(ctx, tool_name, args, risk):
     """写工具指向资料库里的路径：返回一句拒绝的话；否则 None。两个内核在批准之前调用（不弹批准卡片）。
     - 资料库来源是当前文件夹里的子文件夹或文件：里面一律不能写；
@@ -513,6 +563,9 @@ def write_violation(ctx, tool_name, args, risk):
     - 来源在当前文件夹外面：policy.resolve 本来就不让写。"""
     if risk not in WRITE_RISKS:
         return None
+    own = own_violation(ctx, args)
+    if own:
+        return own
     store = getattr(ctx, "store", None)
     root = getattr(ctx, "root", None)
     if store is None or not root:

@@ -17,6 +17,7 @@ from . import cards
 
 META_JOBS = "kb_jobs"
 META_SIG = "kb_vec_sig"
+META_ENGINE = "kb_vec_engine"
 PROGRESS_EVERY = 0.3
 
 
@@ -231,7 +232,6 @@ class Indexer:
         store = self.store
         if not store.one("SELECT id FROM kb_libraries WHERE id=?", (lid,)):
             return
-        self.check_signature()
         from . import ANSWERS_ID
         if lid == ANSWERS_ID:
             # 9.5 的标准答案库没有来源（内容由 agent/feedback.py 写）：扫它时只补向量，不能当成"文件没了"删掉
@@ -378,39 +378,54 @@ class Indexer:
         return {"status": status, "doc_id": did, "parts": n_parts, "error": error}
 
     # ---- 向量 ----
-    def check_signature(self):
-        """换了向量模型或向量长度：旧向量作废，所有资料库重新算（界面上看 vectors 和 parts 的差）。"""
+    def check_signature(self, vs):
+        """换模型或存储引擎后，未改动文件的其他资料库也要补向量。"""
         sig = emb.signature(self.cfg)
         old = self.store.meta_get(META_SIG) or ""
-        if sig and old and sig != old:
+        previous_engine = self.store.meta_get(META_ENGINE)
+        changed_model = bool(old and sig != old)
+        changed_engine = previous_engine is not None and previous_engine != vs.name
+        if previous_engine is None:
+            # 旧版本没有引擎标记。内置引擎保存向量字节；Chroma 只在账本留一条 NULL 引用。
+            other = "IS NOT NULL" if vs.name == "langchain" else "IS NULL"
+            changed_engine = bool(self.store.one("SELECT 1 FROM kb_vectors WHERE vec " + other + " LIMIT 1"))
+        if changed_model or changed_engine:
             try:
-                self.svc.vectors().reset()
-            except Exception:
-                pass
+                vs.reset(keep_other=not changed_model)
+            except Exception as e:
+                self.svc.mark_embed(False, str(e))
+                return False
             for r in self.store.q("SELECT id FROM kb_libraries"):
                 self._push(r["id"])
         if sig and sig != old:
             self.store.meta_set(META_SIG, sig)
+        if vs.name != previous_engine:
+            self.store.meta_set(META_ENGINE, vs.name)
+        return True
 
     def fill_vectors(self, lid):
         """给还没有向量的片段算向量。语义检索用不了（没配、缺组件）就不做；向量模型出错就停在这里，下次同步再补。"""
         if not emb.configured(self.cfg):
             return 0
-        vs = self.svc.vectors()
-        ok, _ = vs.available()
-        if not ok:
-            return 0
+        with self.ingest_lock:
+            vs = self.svc.vectors()
+            ok, _ = vs.available()
+            if not ok or not self.check_signature(vs):
+                return 0
         batch = emb.conf(self.cfg)["batch"]
+        missing = "(v.part_id IS NULL OR v.vec IS NOT NULL)" if vs.name == "langchain" else "v.vec IS NULL"
         done = 0
         while not self._stopped(lid):
             rows = self.store.q("SELECT p.id, p.library_id, p.doc_id, p.heading, p.text, d.title FROM kb_parts p "
                                 "JOIN kb_docs d ON d.id=p.doc_id "
-                                "LEFT JOIN kb_vectors v ON v.part_id=p.id WHERE p.library_id=? AND v.part_id IS NULL "
-                                "ORDER BY p.id LIMIT ?", (lid, batch * 4))
+                                "LEFT JOIN kb_vectors v ON v.part_id=p.id WHERE p.library_id=? AND " + missing +
+                                " ORDER BY p.id LIMIT ?", (lid, batch * 4))
             if not rows:
                 break
             try:
                 with self.ingest_lock:
+                    if self.svc.vectors() is not vs:
+                        break       # 设置已变，由新引擎接着补；不要再写旧引擎的标记
                     vs.add([{"id": r["id"], "library_id": r["library_id"], "doc_id": r["doc_id"], "text": index_text(r)}
                             for r in rows])
                 self.svc.mark_embed(True)

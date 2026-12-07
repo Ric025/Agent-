@@ -1,7 +1,7 @@
 """新内核（LangChain / LangGraph）上的两种模式和资料工具（docs/两种模式.md）；以及 kb.engine=langchain 的向量库。
 没装对应的包时跳过。依赖的接口和假设见 docs/内核迁移说明.md 第 11 节。"""
 from __future__ import annotations
-import json, os, unittest
+import json, os, sqlite3, subprocess, sys, unittest
 
 from helpers import Case, HAS_LG, LG_SKIP
 from fake_openai import FakeEmbedding
@@ -68,6 +68,64 @@ class LGModes(Case):
 
 @unittest.skipUnless(HAS_LC_KB, "没有安装 langchain-chroma、langchain-openai、langchain-classic、chromadb")
 class LangchainVectors(Case):
+    def test_backend_switch_reindexes_untouched_libraries(self):
+        fake = FakeEmbedding()
+        self.addCleanup(fake.close)
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                e = self.env([], embedding={"engine": "openai", "base_url": fake.base_url, "model": "fake"},
+                             kb={"engine": "builtin"})
+                libs = []
+                for title in ("财务", "运营"):
+                    path = e.write(title + "/政策.txt", title + "的住宿标准")
+                    lib = kbm.create_library(e.rt.store, title)
+                    kbm.add_source(e.rt.store, lib["id"], path)
+                    libs.append(lib["id"])
+                    e.rt.kb.indexer.enqueue(lib["id"])
+                    self.assertTrue(e.rt.kb.indexer.wait_idle(20))
+                for engine in ("auto", "builtin"):
+                    if legacy:
+                        e.rt.store.x("DELETE FROM meta WHERE key='kb_vec_engine'")
+                    e.cfg.update({"kb": {"engine": engine}})
+                    # 只要求同步第一个库，第二个库的文件从未改动。
+                    e.rt.kb.indexer.enqueue(libs[0])
+                    self.assertTrue(e.rt.kb.indexer.wait_idle(20))
+                    vs = e.rt.kb.vectors()
+                    self.assertEqual(vs.name, "langchain" if engine == "auto" else "builtin")
+                    for lid in libs:
+                        parts = e.rt.store.q("SELECT id FROM kb_parts WHERE library_id=?", (lid,))
+                        self.assertEqual(len(parts), 1)
+                        self.assertEqual([hit[0] for hit in vs.query("住宿标准", 3, [lid])], [parts[0]["id"]])
+
+    def test_changing_dimensions_rebuilds_chroma_with_new_embeddings(self):
+        fake = FakeEmbedding()
+        self.addCleanup(fake.close)
+        e = self.env([], embedding={"engine": "openai", "base_url": fake.base_url, "model": "fake"},
+                     kb={"engine": "langchain"})
+        lib = _lib(e, {"标准.txt": "出差住宿标准。"})
+        e.cfg.update({"embedding": {"dims": 64}})
+        e.rt.kb.indexer.enqueue(lib["id"])
+        self.assertTrue(e.rt.kb.indexer.wait_idle(20))
+        got = e.rt.kb.vectors().db().get(include=["embeddings"])["embeddings"]
+        self.assertEqual([len(v) for v in got], [64])
+
+    def test_reopen_legacy_collection_without_reembedding(self):
+        e = self.env([], kb={"engine": "langchain"})
+        directory = os.path.join(e.home, "chroma")
+        # 当前 Chroma 不再允许创建两字母的名字；在关闭的临时库里恢复旧版元数据。
+        seed = ("import chromadb, sys; c = chromadb.PersistentClient(path=sys.argv[1]); "
+                "v = c.create_collection('legacy-seed', embedding_function=None); "
+                "v.add(ids=['42'], documents=['已有原文'], embeddings=[[1.0, 0.0]], "
+                "metadatas=[{'part_id': 42, 'library_id': 'old', 'doc_id': 'doc'}])")
+        subprocess.run([sys.executable, "-c", seed, directory], check=True, timeout=30)
+        with sqlite3.connect(os.path.join(directory, "chroma.sqlite3")) as db:
+            db.execute("UPDATE collections SET name='kb' WHERE name='legacy-seed'")
+        for _ in range(2):
+            stored = e.rt.kb.vectors().db().get(ids=["42"], include=["documents", "embeddings"])
+            self.assertEqual(stored["documents"], ["已有原文"])
+            self.assertEqual(list(stored["embeddings"][0]), [1.0, 0.0])
+            e.restart()
+
     def test_add_query_delete(self):
         fake = FakeEmbedding()
         try:

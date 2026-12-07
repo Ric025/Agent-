@@ -134,6 +134,32 @@ class Compression(Case):
         upto = sums[-1]["payload"]["upto_seq"]
         self.assertTrue(any(x["seq"] == upto for x in e.events(sid)))
 
+    def test_summary_carries_the_users_own_words(self):
+        """用户的发言被压进摘要、后面留下的那段里没有用户发言时：摘要后面附上最近一条发言的原话。
+        摘要是模型写的，写漏了目标，接着干活的模型也还知道用户要什么。"""
+        fn, state = self._script(8)
+        e = self.env([fn] * 40, tools={"loop_guard": 0})
+        e.write("notes.txt", "季度数据。" * 120)
+        sid = e.new_session()
+        from agent.loop import Runner
+        r = Runner(e.rt, sid, e.mock)
+        fixed = context.estimate([{"role": "system", "content": r.system}]) + context.estimate_tools(r.specs)
+        e.rt.cfg.update({"model": {"context_window": fixed + 1600 + 1024 + 512, "max_output": 512}})
+        e.rt.send_message(sid, "把 notes.txt 读 8 遍，暗号是蓝鲸")
+        self.assertTrue(e.rt.wait_idle(sid, 10))
+        text = e.events(sid, ("summary",))[-1]["payload"]["text"]
+        self.assertIn("摘要：用户要逐个读", text)
+        self.assertIn(context.PIN_HEAD + "把 notes.txt 读 8 遍，暗号是蓝鲸", text)
+        after = [c for c in e.mock.calls if c[0]["content"] != COMPRESS_PROMPT][-1]
+        self.assertIn("暗号是蓝鲸", after[1]["content"])
+
+    def test_pin_request(self):
+        self.assertEqual(context.pin_request("摘要", ""), "摘要")
+        self.assertEqual(context.pin_request("用户说：查路线。已查。", "查路线"), "用户说：查路线。已查。")        # 摘要里已有原话：不重复
+        self.assertEqual(context.pin_request("已查。", "查路线"), "已查。\n\n" + context.PIN_HEAD + "查路线")
+        long = "长" * 900
+        self.assertTrue(context.pin_request("x", long).endswith("长" * context.PIN_MAX + "…"))
+
     def test_mechanical_fallback(self):
         e = self.env([])
         sid = e.new_session()

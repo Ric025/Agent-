@@ -4,17 +4,20 @@
 否则组装上下文问模型 → 把回复写进账本 → 回到开头。"""
 from __future__ import annotations
 import json, os, threading, time
-from . import context, policy
+from . import context, hooks, policy
 from .llm import Cancelled, LLMError
 from .store import digest_of, new_id
-from .tools import ToolError, validate, available, to_text, REGISTRY
+from .tools import ToolError, validate, available, to_text, REGISTRY, unknown_args_text
+from .tools import fix_args as toolfix
 
 UNKNOWN_TEXT = "此动作在执行中途程序中断，结果未知。不要重做。先核实现场（例如检查文件是否已经生成），或者询问用户。"
 VOID_TEXT = "未执行：用户更改了要求"
+OVERFLOW_NOTE = "模型服务说这次的内容装不下，已经按它实际能装的大小（%s 个 token）重新整理，再试一次。"
 CANCEL_TEXT = "未执行：用户取消了任务"
 DISABLED_TEXT = "这个工具已被管理员或用户禁用。"
 DENIED_TEXT = "用户拒绝了这个操作。不要换一种方式重试，问用户想怎么做。"
 MISMATCH_TEXT = "未执行：批准的内容和要执行的内容不一致。"
+DRIFT_TEXT = "未执行：执行前情况有变（例如页面换了、文件已经存在），这一步需要先征求用户同意。如果仍要做，请再调用一次。"
 
 TERMINAL = ("done", "failed", "unknown", "denied", "voided")
 # 这些工具"执行中"其实是在等人，没有副作用；中断后可以安全地重新进入
@@ -97,10 +100,20 @@ def last_chat_event(events):
 
 def open_question(events):
     """还没回答、调用也还没出结果的提问。"""
-    answered = {e["payload"].get("call_id") for e in events if e["type"] in ("answer", "tool_result")}
+    answered_calls, answered_questions = set(), set()
     for e in reversed(events):
-        if e["type"] == "question" and e["payload"].get("call_id") not in answered:
-            return e
+        if e["type"] not in ("question", "answer", "tool_result"):
+            continue
+        p = e["payload"]
+        cid = p.get("call_id")
+        if e["type"] in ("answer", "tool_result") and p.get("question_seq") is not None:
+            answered_questions.add((cid, p["question_seq"]))
+        elif e["type"] in ("answer", "tool_result"):
+            answered_calls.add(cid)
+        elif e["type"] == "question":
+            if cid not in answered_calls and (cid, e["seq"]) not in answered_questions:
+                return e
+            answered_calls.add(cid)   # 同一编号下更早的提问已经被取代
     return None
 
 
@@ -179,6 +192,8 @@ class Runner:
         if not sub and counters is not None and hasattr(counters, "toolset"):
             counters.toolset = self.toolset          # /状态 读运行中的那一份
         self.system = context.system_prompt(rt, self.ws, sub, mode=self.ctx.mode)
+        if not sub and s["meta"].get("manual_handoff_note"):
+            self.system += "\n" + s["meta"]["manual_handoff_note"]
         if not sub and hasattr(llm, "begin_run"):
             llm.begin_run()        # 每次运行从头选端点（docs/操控电脑.md 7.3）
 
@@ -297,9 +312,20 @@ class Runner:
             # 如果已经装进了这次调用的最终回答，就能认出这些片段是过时的，不会把同一段话再显示一遍
             base = self.store.last_seq()
             try:
-                res = self.llm.chat(messages, tools=self.specs or None,
-                                    on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
-                                    cancel=ev, max_tokens=self.cfg.get("model", "max_output"))
+                try:
+                    res = self.llm.chat(messages, tools=self.specs or None,
+                                        on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
+                                        cancel=ev, max_tokens=self.cfg.get("model", "max_output"))
+                except LLMError as e:
+                    if e.kind != "context" or getattr(e, "window", None) is None:
+                        raise
+                    # 模型服务说装不下（版本 22）：上限已经记下，按新的预算重建消息（会压缩）再试一次
+                    self.rt.emit(self.sid, "notice", {"text": OVERFLOW_NOTE % format(int(e.window), ",")})
+                    messages = self.build(self.store.events(self.sid), ev)
+                    base = self.store.last_seq()
+                    res = self.llm.chat(messages, tools=self.specs or None,
+                                        on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
+                                        cancel=ev, max_tokens=self.cfg.get("model", "max_output"))
             except (Cancelled, LLMError):
                 raise
             except Exception as e:
@@ -322,7 +348,7 @@ class Runner:
         # 判断"要求变了没有"和写入回复放在同一把锁里，避免和用户插话交错
         with self.rt.cv:
             s = self.store.session(self.sid)
-            if s["revision"] != rev:
+            if lv.pause or lv.cancel or s["revision"] != rev:
                 return None              # 用户改了要求：这次回复作废
             if self.sub and self._parent_changed():
                 return None
@@ -332,6 +358,9 @@ class Runner:
                     self.rt.emit(self.sid, "error", {"text": "模型连续返回空回复"})
                     return ("paused", "连续失败")
                 return None
+            for c in res.tool_calls or []:
+                if isinstance(c, dict) and isinstance(c.get("arguments"), dict):
+                    c["arguments"] = toolfix(c.get("name"), c["arguments"])
             calls = self._unique_ids(res.tool_calls, self.store.events(self.sid))
             self.rt.emit(self.sid, "assistant_message",
                          {"content": res.content or "", "tool_calls": calls, "usage": res.usage, "endpoint": res.endpoint},
@@ -380,8 +409,25 @@ class Runner:
         system = [{"role": "system", "content": self.system}]
         plan = getattr(self.llm, "plan", None)
         ep = plan(system + msgs, self.specs or None) if callable(plan) else None
-        budget = context.input_budget(self.cfg, ep)
-        if fixed + context.estimate(msgs) > budget:
+        budget = context.input_budget(self.cfg, ep, self.rt)
+        # 版本 26：用户在运行中打了 /compact——不等装满，这一次问模型之前就整理（只留手上这一步）
+        # 这时还没有可压的（比如这一轮刚开始、只有用户的一句话）：请求留着，下一次问模型之前或这一轮结束后再做
+        want = None if self.sub else self.rt.compact_wanted(self.sid)
+        if want is not None and not context.compressible(events):
+            want = None
+        if want is not None:
+            self.rt.compact_begin(self.sid)
+            done = False
+            try:
+                done = context.compress(self.rt, self.sid, self.llm, budget - fixed, cancel,
+                                        focus=want.get("focus"), force="tail") is not None
+            except BaseException:
+                self.rt.compact_finish(self.sid, False, cancelled=True)
+                raise
+            self.rt.compact_finish(self.sid, done)
+            if done:
+                msgs = self._vision_filter(context.project(self.store.events(self.sid)))
+        elif fixed + context.estimate(msgs) > budget:
             if context.compress(self.rt, self.sid, self.llm, budget - fixed, cancel) is not None:
                 msgs = self._vision_filter(context.project(self.store.events(self.sid)))
         return system + msgs
@@ -459,7 +505,7 @@ class Runner:
             if tool.name in REGISTRY:
                 extra = [k for k in args if k not in tool.props]
                 if extra:
-                    err = "参数有误：不认识的参数 %s。" % "、".join(extra)
+                    err = unknown_args_text(tool, extra)
             if not err:
                 try:
                     err = validate(tool.schema(), args)
@@ -488,10 +534,22 @@ class Runner:
             write_result(rt, sid, call, False, ro)
             return self.after(False)
         setting = store.tool_setting(tool.name)
+        mode = self.cfg.get("approval_mode") or "auto"
         if self.sub:
-            decision = "deny" if setting == "deny" else "allow"     # 子代理只有只读工具，不需要批准
+            decision = policy.sub_decide(risk, mode, setting)        # 子代理不能问人：主对话要先问的，它不做（版本 31）
         else:
-            decision = policy.decide(risk, self.cfg.get("approval_mode") or "auto", setting)
+            decision = policy.decide(risk, mode, setting)
+        # 钩子（docs/钩子.md）：工具执行之前、批准之前。能拦下，或者要求先问用户；不能放宽
+        hk = hooks.pre_tool(self.ctx, tool, args, risk, call.get("id")) if decision not in ("deny", "refuse") else None
+        if hk and hk["decision"] == "deny":
+            write_result(rt, sid, call, False, hk["text"])
+            return self.after(False)
+        hook_ask = bool(hk and hk["decision"] == "ask")
+        if self.sub and (decision == "refuse" or hook_ask):
+            write_result(rt, sid, call, False, policy.sub_refuse_text(risk))
+            return self.after(False)
+        if hook_ask and decision == "allow":
+            decision = "ask"
         if a is None:
             a = store.add_action(sid, s["revision"], call["id"], tool.name, args, risk)
         if decision == "deny":
@@ -501,8 +559,10 @@ class Runner:
             return None
         if decision == "ask":
             store.set_action(a["id"], "awaiting")
-            rt.emit(sid, "approval_requested", with_display({"action_id": a["id"], "call_id": call["id"], "tool": tool.name,
-                                                             "args": args, "risk": risk}, tool, self.ctx, args))
+            req = {"action_id": a["id"], "call_id": call["id"], "tool": tool.name, "args": args, "risk": risk}
+            if hook_ask:
+                req["hook"] = {"name": hk["hook"], "reason": hk["reason"]}      # 批准卡片上写明是哪条钩子要求先问
+            rt.emit(sid, "approval_requested", with_display(req, tool, self.ctx, args))
             return self.wait_approval(store.action(a["id"]), call)
         store.set_action(a["id"], "approved")
         return self.execute(store.action(a["id"]), call, "自动放行")
@@ -579,6 +639,17 @@ class Runner:
             write_result(rt, sid, call, False, "这个工具现在不可用", a["id"])
             return self.after(False)
         args = a["args"]
+        # 批准之后、动手之前情况变了（版本 31）：这一步现在的级别和批准时不一样，而且现在这一级是要先问的 → 不做
+        if not self.sub:
+            try:
+                now = tool.risk_of(self.ctx, args)
+            except Exception:
+                now = "overwrite"
+            if policy.drifted(a["risk"], now, self.cfg.get("approval_mode") or "auto", store.tool_setting(tool.name)):
+                store.set_action(a["id"], "voided")
+                store.audit(sid, a, decision, "作废：执行前情况有变")
+                write_result(rt, sid, call, False, DRIFT_TEXT, a["id"])
+                return self.after(False)
         store.set_action(a["id"], "running")       # 先落盘"正在做"，崩溃后据此判断结果未知
         rt.emit(sid, "tool_started", with_display({"action_id": a["id"], "call_id": call["id"], "tool": a["tool"], "args": args},
                                                   tool, self.ctx, args))
@@ -610,10 +681,9 @@ class Runner:
             ok, text = False, "工具内部错误：%s: %s" % (type(e).__name__, e)
         finally:
             self.ctx.call_id = self.ctx.action_id = None
-        res = {"ok": ok, "content": text, "truncated": truncated}
-        if ok and extra:
-            res["extra"] = extra
-        store.set_action(a["id"], "done" if ok else "failed", res)
+        if ok:
+            text += hooks.post_tool(self.ctx, tool, args, text, call["id"])     # 钩子补充给模型的话接在结果后面
+        text = rt.mq.record_action_result(self.ctx, a["id"], call["id"], ok, text, truncated, extra)
         write_result(rt, sid, call, ok, text, a["id"], truncated=truncated, image=image if ok else None,
                      extra=extra if ok else None)
         self.guard.record(a["tool"], args, ok, text)

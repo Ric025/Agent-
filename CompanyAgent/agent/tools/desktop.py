@@ -7,7 +7,8 @@ from __future__ import annotations
 import base64
 
 from . import tool, S, ToolError
-from .. import pageview, desktop as dmod
+from .browser import agent_screen_tool
+from .. import browser as bmod, pageview, desktop as dmod
 
 ACTIONS = ("click", "type", "key", "scroll")
 
@@ -22,6 +23,11 @@ def _driver():
     if d is None:
         raise ToolError("这台电脑上还没有桌面操控组件，无法使用「操作桌面程序」。")
     return d
+
+
+def _native(ctx, fn, *args):
+    with bmod.get(ctx.rt).native_command(None):
+        return fn(*args)
 
 
 def _limit(ctx, after=False):
@@ -62,18 +68,20 @@ def _look_variant(ctx, t):
 
 @tool("desktop_open", "打开或切换到一个桌面程序", {"app": S("程序名")}, risk="exec", enabled=_enabled,
       display=lambda ctx, a: _disp("打开程序「%s」" % (a.get("app") or "")))
+@agent_screen_tool(desktop=True)
 def desktop_open(ctx, app):
     d = _driver()
-    msg = d.open_app(app)
-    got = d.look(False)
+    msg = _native(ctx, d.open_app, app)
+    got = _native(ctx, d.look, False)
     return "已打开程序「%s」。%s\n%s" % (app, msg or "", _view(ctx, got, True))
 
 
 @tool("desktop_look", "看当前窗口的界面元素", {"image": {"type": "boolean", "description": "附上截图"}}, required=[],
       enabled=_enabled, display=lambda ctx, a: _disp("看窗口"), variant=_look_variant)
+@agent_screen_tool(desktop=True)
 def desktop_look(ctx, image=False):
     d = _driver()
-    got = d.look(bool(image))
+    got = _native(ctx, d.look, bool(image))
     out = "看了窗口。\n" + _view(ctx, got)
     img = got.get("image")
     if image and img:
@@ -86,14 +94,15 @@ def desktop_look(ctx, image=False):
     "action": S("click、type、key、scroll 之一", list(ACTIONS)), "target": S("元素编号或名字"),
     "text": S("要输入的字或按键名")}, required=["action"], risk="exec", enabled=_enabled,
     display=lambda ctx, a: _disp(_title(a), a.get("text") if a.get("action") == "type" else ""))
+@agent_screen_tool(desktop=True)
 def desktop_do(ctx, action, target=None, text=None):
     if action in ("click", "type") and not target:
         raise ToolError("%s 需要 target：要操作的元素编号或名字。" % action)
     if action in ("type", "key") and not text:
         raise ToolError("%s 需要 text。" % action)
     d = _driver()
-    msg = d.do(action, target, text)
-    got = d.look(False)
+    msg = _native(ctx, d.do, action, target, text)
+    got = _native(ctx, d.look, False)
     return "已%s。%s\n%s" % (_title({"action": action, "target": target, "text": text}), msg or "", _view(ctx, got, True))
 
 

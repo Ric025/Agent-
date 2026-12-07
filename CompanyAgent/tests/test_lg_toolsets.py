@@ -49,11 +49,11 @@ class LGLazy(Case):
         self.assertTrue(e.rt.wait_idle(sid, 10))
         self.assertEqual(e.status(sid), "done")
         self.assertFalse(e.events(sid, ("approval_requested",)))
-        self.assertEqual(e.results(sid)[0]["content"], "已加载：运行代码（run_python）")
+        self.assertEqual(e.results(sid)[0]["content"], "已加载：代码和图表（xlsx_chart、pptx_chart、run_python）")
         self.assertNotIn("run_python", seen[0])
         self.assertIn("run_python", seen[1])
         st = [x["payload"] for x in e.events(sid, ("tool_started",)) if x["payload"]["tool"] == TOOL_LOAD][0]
-        self.assertEqual(st["display"]["title"], "加载工具：运行代码")
+        self.assertEqual(st["display"]["title"], "加载工具：代码和图表")
 
     def test_off(self):
         seen = []

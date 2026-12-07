@@ -1,14 +1,16 @@
 """网页面板的接口（docs/操控电脑.md 第 9 节）：在程序里看 Agent 正在操作的网页，也可以自己点、滚、打字、输网址。
 
-- GET  /api/browser/view?session_id=…   画面：multipart/x-mixed-replace 的 JPEG 流（MJPEG），界面直接放在 <img> 里
+- GET  /api/browser/view?session_id=…   画面：multipart/x-mixed-replace 的 JPEG 流（MJPEG），可以直接放在 <img> 里
+- GET  /api/browser/view?session_id=…&mode=frames  同样的画面，界面用 fetch 一帧一帧读（每帧：4 字节长度 + JPEG；长度 0 是保活）。
+  界面总是只画最新的一帧，不会像 <img> 放 MJPEG 那样越积越慢；Safari 和 Chrome 表现一样（docs/操控电脑.md 9.7）
 - GET  /api/browser/state?session_id=…  开没开、网址、标题、等你回答的弹框、显示方式（panel / window）
-- POST /api/browser/input   {session_id, kind: click|dblclick|move|wheel|text|key, x, y, dx, dy, text, key}
+- POST /api/browser/input   {session_id, kind, x, y, dx, dy, text, key}；拖动用 dragstart、dragmove、dragend、dragcancel 和 drag_id
 - POST /api/browser/nav     {session_id, action: go|back|forward|reload|stop, url}
 - POST /api/browser/dialog  {session_id, accept: bool, text}
 - POST /api/browser/size    {session_id, width, height}：面板画面区域的大小，网页按它排版（宽至少 1024）
 状态变化另外通过事件流推 browser_view（不写账本）。用户在面板里打的字不写账本、不进审计、不给模型看。"""
 from __future__ import annotations
-import time
+import math, time
 
 from .server import route, HTTPError, SETTINGS_AFTER
 from . import browser as bmod
@@ -50,6 +52,8 @@ def api_browser_state(h, qs):
 def api_browser_view(h, qs):
     sid = _sid(h, qs)
     m = _mgr(h)
+    if (qs.get("mode") or [""])[0] == "frames":
+        return _frames(h, m, sid)
     h.send_response(200)
     h.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
     h.send_header("Cache-Control", "no-store")
@@ -85,8 +89,34 @@ def api_browser_view(h, qs):
         m.unwatch(sid)
 
 
+def _frames(h, m, sid):
+    """mode=frames：长度前缀的 JPEG 帧。没有新画面时每 FRAME_KEEPALIVE 秒发一个长度 0 的保活（顺便发现界面已经关了）。"""
+    h.send_response(200)
+    h.send_header("Content-Type", "application/octet-stream")
+    h.send_header("Cache-Control", "no-store")
+    h.send_header("X-Accel-Buffering", "no")
+    h.send_header("X-Content-Type-Options", "nosniff")
+    h.end_headers()
+    m.watch(sid)
+    last = 0
+    try:
+        f = m.frames.get(sid)            # 一连上就先给当前这一帧
+        while not h.server.stopping.is_set():
+            if f is not None and f["seq"] > last:
+                last = f["seq"]
+                h.wfile.write(len(f["jpeg"]).to_bytes(4, "big") + f["jpeg"])
+            else:
+                h.wfile.write(b"\x00\x00\x00\x00")
+            h.wfile.flush()
+            f = m.wait_frame(sid, last, FRAME_KEEPALIVE)
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        m.unwatch(sid)
+
+
 def _num(v, name, lo=None, hi=None):
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
         raise HTTPError(400, "%s 应该是数字" % name)
     if (lo is not None and v < lo) or (hi is not None and v > hi):
         raise HTTPError(400, "%s 超出范围" % name)
@@ -99,7 +129,12 @@ def api_browser_input(h, qs):
     sid = _sid(h, body=b)
     kind = b.get("kind")
     kw = {}
-    if kind in ("click", "dblclick", "move", "wheel"):
+    if kind in bmod.DRAG_KINDS:
+        gesture = b.get("drag_id")
+        if not isinstance(gesture, str) or not 1 <= len(gesture) <= 80:
+            raise HTTPError(400, "拖动需要有效的 drag_id")
+        kw["drag_id"] = gesture
+    if kind in ("click", "dblclick", "move", "wheel", "dragstart", "dragmove", "dragend"):
         kw["x"] = _num(b.get("x"), "x", 0, 1)
         kw["y"] = _num(b.get("y"), "y", 0, 1)
         if kind == "wheel":
@@ -115,8 +150,8 @@ def api_browser_input(h, qs):
         if k not in bmod.USER_KEYS:
             raise HTTPError(400, "不支持这个按键：%s" % k)
         kw["key"] = k
-    else:
-        raise HTTPError(400, "kind 只能是 click、dblclick、move、wheel、text、key")
+    elif kind != "dragcancel":
+        raise HTTPError(400, "不支持的网页输入操作")
     try:
         h.send_json(_mgr(h).user_input(sid, kind, **kw))
     except bmod.BrowserError as e:

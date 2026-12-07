@@ -2,14 +2,14 @@
 
     add(parts)                  收录一批片段：parts 是 [{"id", "library_id", "doc_id", "text"}]，text 是建索引用的文字
     delete_docs(doc_ids)        删掉这些文档的片段的向量
-    reset()                     全部作废（换了向量模型或向量长度）
+    reset(keep_other=False)     换模型时全部作废；仅切换引擎时保留可复用的 SQLite 向量
     query(text, k, lib_ids)     按问题找最近的 k 个：[(part_id, 分数)]，问题前面的 query_prefix 由这里加
     available() -> (ok, 原因)   组件装没装
 
 - builtin：向量以 float32 存在账本（SQLite 的 kb_vectors 表）里，用 numpy 算余弦相似度。
 - langchain：Chroma（langchain-chroma，数据放 <数据目录>/chroma）+ langchain-openai 的 OpenAIEmbeddings
   （接 vLLM 时 check_embedding_ctx_length=False）。kb_vectors 表里照样记一行（vec 为空），用来数"有多少片段有向量"。
-  开发环境里没装这几个包，这一套没有运行验证过，假设写在 docs/内核迁移说明.md。
+  tests/kb_lc_smoke.py 用本机的测试向量服务检查收录和按库检索。
 两套都在用到时才导入 numpy / LangChain，没装时 import 本模块不出错。"""
 from __future__ import annotations
 import os, threading
@@ -85,8 +85,9 @@ class BuiltinVectors:
         with self.lock:
             self.ver += 1
 
-    def reset(self):
-        self.svc.store.x("DELETE FROM kb_vectors")
+    def reset(self, keep_other=False):
+        if not keep_other:
+            self.svc.store.x("DELETE FROM kb_vectors")
         with self.lock:
             self.ver += 1
             self.cache.clear()
@@ -134,13 +135,14 @@ class BuiltinVectors:
 
 
 class LangchainVectors:
-    """LangChain 这一套（没有运行验证过）。"""
+    """存在本机的 Chroma 集合。"""
     name = "langchain"
 
     def __init__(self, svc):
         self.svc = svc
         self.lock = threading.Lock()
         self._db = None
+        self._client = None
 
     def available(self):
         if not has_langchain():
@@ -167,10 +169,24 @@ class LangchainVectors:
     def db(self):
         with self.lock:
             if self._db is None:
+                import chromadb
                 from langchain_chroma import Chroma
-                self._db = Chroma(collection_name="kb", embedding_function=self._embeddings(),
-                                  persist_directory=os.path.join(self.svc.cfg.home, "chroma"),
-                                  collection_metadata={"hnsw:space": "cosine"})
+                client = chromadb.PersistentClient(path=os.path.join(self.svc.cfg.home, "chroma"))
+                try:
+                    name = "companyagent-kb"
+                    names = {c if isinstance(c, str) else c.name for c in client.list_collections()}
+                    if "kb" in names:
+                        if name in names:
+                            raise emb.EmbedError("新旧两个向量集合同时存在，请检查本机 Chroma 数据目录。")
+                        # 改名保留集合 ID、已有向量和元数据，不需要再次调用向量模型。
+                        client.get_collection("kb", embedding_function=None).modify(name=name)
+                    self._db = Chroma(client=client, collection_name=name, embedding_function=self._embeddings(),
+                                      collection_metadata={"hnsw:space": "cosine"})
+                    self._client = client
+                except Exception:
+                    if hasattr(client, "close"):
+                        client.close()
+                    raise
             return self._db
 
     def add(self, parts):
@@ -201,12 +217,9 @@ class LangchainVectors:
                     pass
             store.x("DELETE FROM kb_vectors WHERE doc_id=?", (d,))
 
-    def reset(self):
-        try:
-            self.db().reset_collection()
-        except Exception:
-            pass
-        self.svc.store.x("DELETE FROM kb_vectors")
+    def reset(self, keep_other=False):
+        self.db().reset_collection()
+        self.svc.store.x("DELETE FROM kb_vectors" + (" WHERE vec IS NULL" if keep_other else ""))
 
     def retriever(self, lib_ids, k):
         """Chroma 的 Retriever（混合检索时交给 EnsembleRetriever）。"""
@@ -222,5 +235,9 @@ class LangchainVectors:
         return [(int(d.metadata.get("part_id")), float(s)) for d, s in got if d.metadata.get("part_id") is not None]
 
     def close(self):
-        self._db = None
+        with self.lock:
+            self._db = None
+            if self._client is not None and hasattr(self._client, "close"):
+                self._client.close()
+            self._client = None
 

@@ -7,18 +7,25 @@
   - 都没有 → 看最后一条消息决定 done / idle。
 暂停、取消、改要求由 Runtime 设标志，图里的中间件看到后抛 Abort 结束这次运行，回到这里处理。"""
 from __future__ import annotations
-import inspect, os, sqlite3, threading, time, traceback
+import inspect, operator, os, sqlite3, threading, time, traceback
+from typing import Annotated, TypedDict
 
+from langchain.agents import AgentState
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
-from .. import context
+from .. import context, policy
 from ..loop import (VOID_TEXT, DENIED_TEXT, UNKNOWN_TEXT, TERMINAL, Counters, Shutdown, action_for, cancel_pending,
                     pending_calls, write_result)
 from . import models, tools as lgtools, middleware
 from .kernel import TaskKernel, Abort, ModelUnavailable, LIMIT_ERRORS
 
 RECURSION_LIMIT = 100000      # 步数由 ModelCallLimitMiddleware 管；LangGraph 默认的 25 个超步不够一圈圈跑
+
+
+class LedgerState(AgentState, total=False):
+    # 和本轮输入一起写进图检查点。进程在 invoke 之前退出时，账本中的输入仍然待投递。
+    ledger_user_seq: int
 
 
 class Host:
@@ -57,16 +64,6 @@ class Host:
                     pass
             self._conn = self._saver = None
 
-    def forget(self, thread_ids):
-        """删任务时顺带删它的检查点（失败不影响删除）。"""
-        if self._saver is None:
-            return
-        for t in thread_ids:
-            try:
-                self._saver.delete_thread(t)
-            except Exception:
-                pass
-
     # ---------------- 手动整理（docs/指令和主题.md 1.3） ----------------
     def cannot_reset(self):
         """手动整理后要删掉这个任务的检查点。做不到时返回原因（中文），做得到返回 ""。"""
@@ -79,8 +76,7 @@ class Host:
         return ""
 
     def reset_thread(self, sid):
-        """账本里写下摘要之后调用：删掉检查点，下次运行走 Runner.first_run，从账本（摘要 + 之后的发言）重新装载。
-        和 forget 不同，这里先打开检查点（程序刚启动、还没跑过任务时 _saver 还是 None），删除失败向外抛。"""
+        """账本里写下摘要之后调用：删掉检查点，下次运行从账本（摘要 + 之后的发言）重新装载。"""
         self.saver().delete_thread(sid)
 
     def compact_llm(self):
@@ -120,7 +116,7 @@ class Host:
         main, fallbacks, summary = models.build(self.rt, kernel)
         return create_agent(model=main, tools=lgtools.to_langchain(kernel), system_prompt=kernel.system,
                             middleware=middleware.build(kernel, main, fallbacks, summary),
-                            checkpointer=checkpointer, name="sub_agent" if kernel.sub else "agent")
+                            state_schema=LedgerState, checkpointer=checkpointer, name="sub_agent" if kernel.sub else "agent")
 
     def invoke_kwargs(self, graph):
         """durability="sync"：每一步的检查点写完再往下走（LangGraph 1.x 的参数；没有就不传）。"""
@@ -152,34 +148,51 @@ class Host:
         """后台回顾（docs/记忆设计.md 5.3）：create_agent 只带 memory 一个工具，最多问 4 次模型，不带检查点。
         apply(action, target, content, old_text) -> str 由 review.py 提供，两个内核共用；错误文字原样回给模型。
         模型调用失败时异常向外抛，由 review.py 记失败次数。"""
+        from ..review import MAX_ROUNDS
+        spec = self.rt.reviewer.memory_spec()         # 开着画像时 target 多一个 profile
+
+        def run(**kwargs):
+            return apply(kwargs.get("action"), kwargs.get("target"), kwargs.get("content"), kwargs.get("old_text"))
+        self.run_review_tools(system, user_text, [(spec, run)], MAX_ROUNDS, "memory_review")
+
+    def run_review_tools(self, system, user_text, tools, rounds, name):
+        """后台回顾的通用版（版本 27 起技能回顾也用）：tools 是 [(工具定义, 处理函数(**参数) -> 给模型看的文字)]。
+        create_agent 带这几个工具，最多问 rounds 次模型，不带检查点。"""
         from langchain.agents import create_agent
         from langchain.agents.middleware import ModelCallLimitMiddleware
         from langchain_core.tools import StructuredTool
-        from ..review import MAX_ROUNDS
-        from ..tools import REGISTRY, validate
-        spec = REGISTRY["memory"]
+        from ..tools import validate
 
-        def run(**kwargs):
-            extra = [k for k in kwargs if k not in spec.props]
-            err = ("不认识的参数 %s" % "、".join(extra)) if extra else validate(spec.schema(), kwargs)
-            if err:
-                return "参数有误：%s。请改正后重试。" % err
-            return apply(kwargs.get("action"), kwargs.get("target"), kwargs.get("content"), kwargs.get("old_text"))
-        run.__name__ = "run_memory_review"
-        tool = StructuredTool(name="memory", description=spec.desc, args_schema=spec.schema(), func=run)
+        def wrap(spec, fn):
+            def run(**kwargs):
+                extra = [k for k in kwargs if k not in spec.props]
+                err = ("不认识的参数 %s" % "、".join(extra)) if extra else validate(spec.schema(), kwargs)
+                if err:
+                    return "参数有误：%s。请改正后重试。" % err
+                return fn(**kwargs)
+            run.__name__ = "run_%s_%s" % (name, spec.name)
+            return StructuredTool(name=spec.name, description=spec.desc, args_schema=spec.schema(), func=run)
         # exit_behavior="end"：到了次数就正常结束这次运行（不抛错），和过渡内核的小循环一致
-        graph = create_agent(model=models.review_model(self.rt), tools=[tool], system_prompt=system,
-                             middleware=[ModelCallLimitMiddleware(run_limit=MAX_ROUNDS, exit_behavior="end")],
-                             name="memory_review")
-        graph.invoke({"messages": [HumanMessage(content=user_text)]}, {"recursion_limit": 4 * MAX_ROUNDS + 4})
+        graph = create_agent(model=models.review_model(self.rt), tools=[wrap(sp, fn) for sp, fn in tools], system_prompt=system,
+                             middleware=[ModelCallLimitMiddleware(run_limit=rounds, exit_behavior="end")], name=name)
+        graph.invoke({"messages": [HumanMessage(content=user_text)]}, {"recursion_limit": 4 * rounds + 4})
 
     def run_subagent(self, ctx, task):
         """子代理作为工具（LangChain 文档推荐的写法）：另建一个只有只读工具的 create_agent，
         在当前线程里同步跑完，返回它最后的回复。子代理在账本里是一个 kind="sub" 的任务。"""
-        rt, store = self.rt, self.rt.store
         if ctx.is_sub:
             from ..tools import ToolError
             raise ToolError("子代理不能再派子代理")
+        status, report, stop = self._sub_one(ctx, task)
+        if stop is not None:
+            raise stop
+        return report
+
+    def _sub_one(self, ctx, task, detached=False):
+        """跑一个子代理。返回 (status, 结论或没得出结论的说明, 要往上抛的 Abort 或 None)。
+        detached：在干净的上下文里跑（并行扇出时），没有检查点——这时不能带 durability="sync"
+        （LangGraph 在没有检查点时带这个参数会找一个不存在的属性而报错）。"""
+        rt, store = self.rt, self.rt.store
         parent_k = getattr(ctx, "kernel", None)
         parent = ctx.sid
         sub = store.add_session(ctx.ws["id"], "子任务：" + task.strip()[:20], kind="sub", parent_id=parent)
@@ -191,7 +204,7 @@ class Host:
             k = TaskKernel(self, sid, sub=True, ctl=parent_k.ctl if parent_k else parent, counters=Counters())
             graph = self.build_graph(k, None)
             graph.invoke({"messages": [HumanMessage(content=task)]}, {"recursion_limit": RECURSION_LIMIT},
-                         **self.invoke_kwargs(graph))
+                         **({} if detached else self.invoke_kwargs(graph)))
         except Abort as e:
             if e.kind == "stop":
                 status, reason = e.status or "paused", e.reason
@@ -201,7 +214,7 @@ class Host:
                 if e.kind != "shutdown":
                     rt.set_status(sid, "paused" if e.kind == "pause" else "cancelled",
                                   {"pause": "用户暂停", "stale": "主任务的要求已变更"}.get(e.kind))
-                raise
+                return "stopped", "", e
         except (ModelUnavailable, models.NoModel) as e:
             rt.emit(sid, "error", {"text": str(e)})
             status, reason = "paused", "模型不可用：%s" % e
@@ -217,9 +230,55 @@ class Host:
             break
         content = (last["payload"].get("content") or "").strip() if last else ""
         if status == "done" and content:
-            return content
+            return "done", content, None
         why = (store.session(sid)["meta"] or {}).get("reason") or status
-        return "子代理没有得出结论（%s）。%s" % (why, ("它最后说：" + content) if content else "")
+        return "failed", "子代理没有得出结论（%s）。%s" % (why, ("它最后说：" + content) if content else ""), None
+
+    def run_subagents(self, ctx, tasks, n, prog):
+        """同时派几个子代理（版本 26）：用 LangGraph 自己的扇出——一张小图，START 用 Send 给每个子任务派一个 child 节点，
+        同一步里的节点由 LangGraph 并行执行，max_concurrency 管同时跑几个；结果用 reducer 收回来。不自己写线程池。
+        每个 child 里跑的还是那张只有只读工具的 create_agent 图。"""
+        from langgraph.graph import StateGraph, START, END
+        from langgraph.types import Send
+        stops = []
+
+        def route(state):
+            return [Send("child", {"i": i, "task": t}) for i, t in enumerate(state["tasks"])]
+
+        def child(arg):
+            i, task = arg["i"], arg["task"]
+            prog.started(i)
+            try:
+                status, report, stop = self._sub_one(ctx, task, detached=True)
+            except Exception as e:
+                traceback.print_exc()
+                status, report, stop = "failed", "子代理出错了：%s" % e, None
+            if stop is not None:
+                stops.append(stop)          # 不在节点里抛：等别的子代理也停下，再由下面统一往上抛
+            prog.finished(i, status)
+            return {"results": [{"i": i, "task": task, "status": status, "report": report}]}
+
+        g = StateGraph(SubFan)
+        g.add_node("child", child)
+        g.add_conditional_edges(START, route, ["child"])
+        g.add_edge("child", END)
+        # 在一个干净的上下文里跑：这张小图和里面的子代理都不接主任务那张图的检查点和回调
+        # （子代理本来就不续跑；几个线程同时往主任务的检查点里写也没有必要）
+        import contextvars
+        fan = g.compile()
+        out = contextvars.Context().run(lambda: fan.invoke({"tasks": list(tasks), "results": []},
+                                                           {"max_concurrency": int(n), "recursion_limit": 8}))
+        if stops:
+            raise stops[0]
+        rows = sorted(out.get("results") or [], key=lambda r: r["i"])
+        return [{"task": r["task"], "status": r["status"], "report": r["report"]} for r in rows]
+
+
+class SubFan(TypedDict):
+    """子代理扇出那张小图的状态：要派的子任务；各个 child 节点交回来的结果（用加法合并）。
+    放在模块这一层：文件开头有 from __future__ import annotations，LangGraph 要按名字解析这里的类型。"""
+    tasks: list
+    results: Annotated[list, operator.add]
 
 
 def pending_interrupts(snap):
@@ -278,6 +337,15 @@ class Runner:
         msgs = values.get("messages") or []
         nxt = tuple(getattr(snap, "next", ()) or ())
         intrs = pending_interrupts(snap)
+        if "ledger_user_seq" in values:
+            self.kernel.fed = values["ledger_user_seq"]
+        else:
+            # 早期版本只在账本存 lg_fed。已结束的旧图可能先标过下一句，却没来得及把它写进图。
+            self.kernel.fed = self.kernel.legacy_fed
+            if self.kernel.fed and msgs and not nxt and not intrs and isinstance(msgs[-1], AIMessage):
+                answers = self.store.events(sid, types=("assistant_message",))
+                last_answer = answers[-1]["seq"] if answers else 0
+                self.kernel.fed = min(self.kernel.fed, last_answer)
         # 防空转：同一个检查点、同样的待办连续出现，说明没有进展
         key = (str(((getattr(snap, "config", None) or {}).get("configurable") or {}).get("checkpoint_id")), nxt,
                tuple(getattr(i, "id", "") for i in intrs), len(self.kernel.unfed()))
@@ -322,10 +390,10 @@ class Runner:
         msgs = [models.from_openai(m) for m in context.project(events)]
         users = [e["seq"] for e in events if e["type"] == "user_message"]
         if users:
-            self.kernel.set_fed(max(users))
+            self.kernel.fed = max(users)
         if not msgs:
             return ("idle", None)
-        return self.invoke({"messages": msgs})
+        return self.invoke({"messages": msgs, "ledger_user_seq": self.kernel.fed})
 
     def settle_legacy(self, events):
         """旧内核留下的、没有结果的调用：按旧规则补上结果（执行中 → 结果未知；做完了 → 照抄；其他 → 作废）。"""
@@ -351,10 +419,13 @@ class Runner:
         没结果的调用先按账本补齐，保证消息序列合法。"""
         unfed = self.kernel.unfed()
         out = self.kernel.reconcile(msgs)
-        out += [models.human_from_event(e["payload"]) for e in unfed]
+        for e in unfed:
+            message = models.human_from_event(e["payload"])
+            message.id = f"ledger-user-{e['seq']}"
+            out.append(message)
         if unfed:
-            self.kernel.set_fed(max(e["seq"] for e in unfed))
-        return {"messages": out}
+            self.kernel.fed = unfed[-1]["seq"]
+        return {"messages": out, "ledger_user_seq": self.kernel.fed}
 
     def invoke(self, inp):
         rt = self.rt
@@ -430,7 +501,7 @@ class Runner:
             for a in acts:
                 # 同一批里用户对某个工具点了"以后都允许"：同工具的其他待批准一并放行（删除除外）。
                 # 旧内核逐个处理，后面的那个根本不会问；这里批准请求是一起发出的，所以补上这一步
-                if a is not None and a["state"] == "awaiting" and a["risk"] != "delete" \
+                if a is not None and a["state"] == "awaiting" and not policy.always_asks(a["risk"]) \
                         and store.tool_setting(a["tool"]) == "allow":
                     store.set_action(a["id"], "approved")
                     self.rt.emit(sid, "approval_decided", {"action_id": a["id"], "allow": True, "always": False})

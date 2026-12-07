@@ -15,6 +15,7 @@ class Tool:
         self.handler, self.risk, self.sub_ok, self.enabled = handler, risk, sub_ok, enabled
         self.display = None       # display(ctx, args) -> 给界面的 {"kind", "title", …}（docs/操控电脑.md 2.4），没有就 None
         self.variant = None       # variant(ctx, tool) -> 这次任务里实际给模型的版本（例如按能力多一个参数）
+        self.fix = None           # fix(args) -> 校正后的参数：模型按别家的习惯写的参数名、动作名换成我们的（只认明确的同义词）
 
     def schema(self):
         return {"type": "object", "properties": self.props, "required": self.required}
@@ -54,15 +55,33 @@ class WithData(str):
         return o
 
 
-def tool(name, desc, props=None, required=None, risk="read", sub_ok=False, enabled=None, display=None, variant=None):
+def tool(name, desc, props=None, required=None, risk="read", sub_ok=False, enabled=None, display=None, variant=None, fix=None):
     props = props or {}
 
     def deco(fn):
         t = Tool(name, desc, props, list(props) if required is None else required, fn, risk, sub_ok, enabled)
-        t.display, t.variant = display, variant
+        t.display, t.variant, t.fix = display, variant, fix
         REGISTRY[name] = t
         return fn
     return deco
+
+
+def fix_args(name, args):
+    """两个内核在记下模型的调用之前调用：按工具自己的 fix 校正参数。不是我们的工具、参数不是对象、校正出错：原样返回。"""
+    t = REGISTRY.get(name)
+    if t is None or not callable(t.fix) or not isinstance(args, dict):
+        return args
+    try:
+        out = t.fix(dict(args))
+        return out if isinstance(out, dict) else args
+    except Exception:
+        return args
+
+
+def unknown_args_text(tool, extra):
+    """参数里有不认识的名字时给模型的话：说清楚哪些不认识、能用的是哪几个。"""
+    names = list(getattr(tool, "props", None) or {})
+    return "参数有误：不认识的参数 %s。%s 能用的参数只有：%s。" % ("、".join(extra), tool.name, "、".join(names) or "（没有参数）")
 
 
 # 参数格式的简写

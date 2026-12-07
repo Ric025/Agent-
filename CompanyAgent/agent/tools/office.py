@@ -1066,3 +1066,144 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
     else:
         res["note"] = "数字由程序计算。回答时原样引用，并写明出处（文件、工作表）"
     return res
+
+
+# ---------------- 图表（版本 21）----------------
+# 成品里带图表：给已有的 Excel 加一张图（数据取自表里的一块区域），给已有的 PPT 加一页图表（数据直接给）。
+# 两个都是程序画的原生图表（Excel、PowerPoint 里能点开改），不是图片。
+
+CHART_TYPES = ["bar", "line", "pie"]
+CHART_WORDS = {"bar": "柱状图", "line": "折线图", "pie": "饼图"}
+
+
+def _chart_kind(kind):
+    k = str(kind or "").strip().lower()
+    k = {"column": "bar", "柱状图": "bar", "柱形图": "bar", "条形图": "bar", "折线图": "line", "曲线图": "line", "饼图": "pie"}.get(k, k)
+    if k not in CHART_TYPES:
+        raise ToolError("type 只能是 bar（柱状图）、line（折线图）或 pie（饼图）")
+    return k
+
+
+@tool("xlsx_chart", "给一份已有的 Excel 加图表。数据取自工作表里的一块区域：第一行是表头，第一列是类别，后面每列是一组数",
+      {"path": S("Excel 文件，.xlsx"), "range": S("数据区域，如 A1:C13"), "type": S("bar 柱状图、line 折线图、pie 饼图"),
+       "sheet": S("数据在哪张表；不填是第一张"), "title": S("图表标题")},
+      required=["path", "range", "type"], risk=write_risk)
+def xlsx_chart(ctx, path, range, type, sheet=None, title=""):
+    openpyxl = _need("openpyxl", "openpyxl")
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    from openpyxl.utils import get_column_letter, range_boundaries
+    import zipfile
+    kind = _chart_kind(type)
+    p = policy.resolve(ctx.root, path, write=True)
+    if not p.lower().endswith(".xlsx") or not os.path.isfile(p):
+        raise ToolError("找不到这份 Excel（要 .xlsx）：%s。先用 write_xlsx 把数据写成表，再加图表。" % path)
+    try:
+        c1, r1, c2, r2 = range_boundaries(str(range).replace("$", "").strip())
+    except Exception:
+        raise ToolError("range 要写成 A1:C13 这样的区域")
+    if None in (c1, r1, c2, r2) or c2 - c1 < 1 or r2 - r1 < 1:
+        raise ToolError("数据区域至少要两列两行：第一行表头，第一列类别，后面是数")
+    try:
+        with zipfile.ZipFile(p) as z:
+            had = any(n.startswith(("xl/charts/", "xl/media/", "xl/pivotTables/")) for n in z.namelist())
+        wb = openpyxl.load_workbook(p)
+    except Exception as e:
+        raise ToolError("这份 Excel 打不开：%s" % e)
+    if sheet and sheet not in wb.sheetnames:
+        raise ToolError("没有叫「%s」的工作表。有的是：%s" % (sheet, "、".join(wb.sheetnames[:20])))
+    ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
+    r2, c2 = min(r2, ws.max_row), min(c2, ws.max_column)
+    if c2 - c1 < 1 or r2 - r1 < 1:
+        raise ToolError("这块区域里没有足够的数据（表里只有 %d 行 %d 列）" % (ws.max_row, ws.max_column))
+    if kind == "pie":
+        c2 = c1 + 1                                   # 饼图只画一组数
+    chart = {"bar": BarChart, "line": LineChart, "pie": PieChart}[kind]()
+    chart.add_data(Reference(ws, min_col=c1 + 1, min_row=r1, max_col=c2, max_row=r2), titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=c1, min_row=r1 + 1, max_row=r2))
+    chart.title = str(title or "")[:80] or None
+    chart.width, chart.height = 18, 10
+    anchor = "%s%d" % (get_column_letter(max(c2, ws.max_column) + 2), r1)
+    ws.add_chart(chart, anchor)
+    old = backup(ctx, p)
+    wb.save(p)
+    ver = publish(ctx, p, "加了%s" % CHART_WORDS[kind])
+    out = {"path": policy.relpath(ctx.root, p), "sheet": ws.title, "chart": CHART_WORDS[kind], "series": c2 - c1, "points": r2 - r1,
+           "at": anchor, "version": ver, "previous_saved_as": old}
+    if had:
+        out["note"] = "原文件里已有的图表、图片或透视表可能没有保留下来（旧的那份已经留着，需要时用 restore_file 恢复）。"
+    return out
+
+
+@tool("pptx_chart", "给一份已有的 PPT 加一页图表，数据直接给",
+      {"path": S("PPT 文件，.pptx"), "title": S("这一页的标题"), "type": S("bar 柱状图、line 折线图、pie 饼图"),
+       "categories": A("类别（横轴上的名字）", _STR),
+       "series": A("数据系列", O({"name": S("系列名"), "values": A("和类别一一对应的数", {"type": "number"})}))},
+      required=["path", "title", "type", "categories", "series"], risk=write_risk)
+def pptx_chart(ctx, path, title, type, categories, series):
+    _need("pptx", "python-pptx")
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+    from pptx.util import Emu, Pt
+    kind = _chart_kind(type)
+    p = policy.resolve(ctx.root, path, write=True)
+    if not p.lower().endswith(".pptx") or not os.path.isfile(p):
+        raise ToolError("找不到这份 PPT（要 .pptx）：%s。先用 write_pptx 生成，再加图表页。" % path)
+    cats = [str(c) for c in (categories or [])]
+    if not 1 <= len(cats) <= 40:
+        raise ToolError("categories 要有 1 到 40 个")
+    rows = []
+    for sr in (series or [])[:8]:
+        vals = sr.get("values") if isinstance(sr, dict) else None
+        if not isinstance(vals, list) or len(vals) != len(cats) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            raise ToolError("每个系列的 values 要是 %d 个数，和 categories 一一对应" % len(cats))
+        rows.append((str(sr.get("name") or "数据")[:60], vals))
+    if not rows:
+        raise ToolError("series 至少要有一个")
+    if kind == "pie":
+        rows = rows[:1]
+    try:
+        prs = _open_pptx(p)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError("这份 PPT 打不开：%s" % e)
+    _, content_l, blank_l = _pick_layouts(prs)
+    layout = content_l or blank_l
+    if layout is None:
+        raise ToolError("这份 PPT 里一个版式都没有，加不了页")
+    slide = prs.slides.add_slide(layout)
+    W, H = prs.slide_width, prs.slide_height
+    top = int(H * 0.22)
+    placed = False
+    for ph in list(slide.placeholders):
+        t = _ph_type(ph)
+        if t in (1, 3) and not placed:
+            ph.text_frame.text = str(title)[:120]
+            top = max(top, ph.top + ph.height + int(H * 0.02)) if ph.height else top
+            placed = True
+        else:
+            ph._element.getparent().remove(ph._element)      # 正文占位符不要，位置留给图表
+    if not placed:
+        box = slide.shapes.add_textbox(int(W * 0.06), int(H * 0.06), int(W * 0.88), int(H * 0.12))
+        box.text_frame.text = str(title)[:120]
+        box.text_frame.paragraphs[0].runs[0].font.size = Pt(28)
+    data = CategoryChartData()
+    data.categories = cats
+    for name, vals in rows:
+        data.add_series(name, vals)
+    xl = {"bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS, "pie": XL_CHART_TYPE.PIE}[kind]
+    top = min(top, int(H * 0.4))
+    frame = slide.shapes.add_chart(xl, Emu(int(W * 0.07)), Emu(top), Emu(int(W * 0.86)), Emu(int(H * 0.94) - top), data)
+    ch = frame.chart
+    ch.has_legend = kind == "pie" or len(rows) > 1
+    if ch.has_legend:
+        ch.legend.position = XL_LEGEND_POSITION.BOTTOM
+        ch.legend.include_in_layout = False
+    if kind == "pie":
+        ch.plots[0].has_data_labels = True
+        ch.plots[0].data_labels.show_percentage = True
+    old = backup(ctx, p)
+    prs.save(p)
+    ver = publish(ctx, p, "加了一页%s" % CHART_WORDS[kind])
+    return {"path": policy.relpath(ctx.root, p), "slide": len(prs.slides), "chart": CHART_WORDS[kind], "series": len(rows),
+            "points": len(cats), "version": ver, "previous_saved_as": old}

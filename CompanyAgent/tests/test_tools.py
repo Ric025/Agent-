@@ -204,11 +204,16 @@ class Misc(ToolCase):
         with self.assertRaises(ToolError):
             self.run_tool("skill_load", name="没有的技能")
 
-    def test_web_hidden_by_default(self):
+    def test_web_fetch_follows_web_switch(self):
+        """版本 29：读网页和联网搜索跟着同一个"允许联网"开关（默认开），不再要文件夹的网络设成开放。"""
         from agent.tools import available
         names = [t.name for t in available(self.ctx)]
-        self.assertNotIn("web_fetch", names)
+        self.assertIn("web_fetch", names)
         self.assertIn("read_file", names)
+        self.ctx.cfg.update({"web": {"enabled": False}})
+        names = [t.name for t in available(self.ctx)]
+        self.assertNotIn("web_fetch", names)
+        self.assertNotIn("web_search", names)
 
 
 if __name__ == "__main__":

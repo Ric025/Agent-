@@ -6,10 +6,48 @@ import os
 # · skill 技能（存成技能会影响以后所有同类任务：任何批准模式下都问，只有用户把工具设成"总是允许"才放行）
 # · web 网页操作（每步都问时问，自动、全放行直接做）· submit 提交（每步都问、自动都问，全放行直接做）
 # · read_outside 读当前文件夹以外的文件（每步都问、自动都问，全放行直接读；存密码、密钥的地方任何方式都不读，见 is_secret）
+# · own_submit 在你自己的 Chrome 里提交（版本 30）：任何批准方式下都问，也不给"以后都允许"
 RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": "覆盖", "delete": "删除",
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
-              "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件"}
+              "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
+              "own_submit": "在你的 Chrome 里提交"}
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
+
+
+# 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
+ALWAYS_ASK = ("delete", "own_submit")
+
+
+def always_asks(risk):
+    return risk in ALWAYS_ASK
+
+
+# 派出去的助手（子代理）不能停下来问人（版本 31）。以前是"它只有只读工具，一律放行"，但联网搜索、读网页、搜 GitHub
+# 也在它能用的工具里：主对话做要先问的事，换成派助手去做就不问了。现在：只读的照旧直接做；其余按主对话的规矩判，
+# 主对话要先问的，助手不做，把原因告诉模型。
+SUB_FREE = ("none", "read")
+SUB_REFUSE_TEXT = "未执行：这一步要先问用户（%s），派出去的助手不能问。让主对话自己做这一步，或者换不用批准的办法。"
+
+
+def sub_decide(risk, mode="auto", setting=None):
+    """子代理的一步：allow | deny | refuse（不做，把 SUB_REFUSE_TEXT 告诉模型）。"""
+    if setting == "deny":
+        return "deny"
+    if setting == "ask":
+        return "refuse"
+    if risk in SUB_FREE:
+        return "allow"
+    return "allow" if decide(risk, mode, setting) == "allow" else "refuse"
+
+
+def sub_refuse_text(risk):
+    return SUB_REFUSE_TEXT % RISK_LABEL.get(risk, risk)
+
+
+def drifted(risk_then, risk_now, mode="auto", setting=None):
+    """批准（或自动放行）之后、动手之前，这一步的级别变了，而且现在这一级是要先问的 → True（不做，让模型重新发，重新走批准）。
+    例：同一条回复里先打开网页、再点一个编号——判定时还没有这个网页，动手时那个编号是"提交"按钮。"""
+    return risk_now != risk_then and decide(risk_now, mode, setting) != "allow"
 
 
 def decide(risk, mode="auto", setting=None):
@@ -18,6 +56,8 @@ def decide(risk, mode="auto", setting=None):
         return "deny"
     if risk == "skill":
         return "allow" if setting == "allow" else "ask"
+    if risk == "own_submit":
+        return "ask"            # 版本 30：在你自己的 Chrome 里提交、发送、上传，任何批准方式下都先问（用的是你登录着的账号）
     if risk == "delete":
         return "ask"
     if setting == "allow":

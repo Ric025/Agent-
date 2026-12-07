@@ -17,7 +17,9 @@ FAKE = {"langchain": ["langchain"], "langchain-core": ["langchain_core"], "langg
         "langgraph-checkpoint-sqlite": ["langgraph/checkpoint", "langgraph/checkpoint/sqlite"],
         "langchain-openai": ["langchain_openai"], "langchain-mcp-adapters": ["langchain_mcp_adapters"], "httpx": ["httpx"],
         "openpyxl": ["openpyxl"], "python-docx": ["docx"], "python-pptx": ["pptx"], "pypdf": ["pypdf"], "numpy": ["numpy"],
-        "playwright": ["playwright"], "langchain-chroma": ["langchain_chroma"], "langchain-classic": ["langchain_classic"]}
+        "playwright": ["playwright"], "langchain-chroma": ["langchain_chroma"], "langchain-classic": ["langchain_classic"],
+        "websockets": ["websockets"],      # websockets：多端接入里钉钉、飞书的长连接（版本 28）
+        "pandas": ["pandas"]}              # pandas：数据分析（版本 32）
 # 故意没有 chromadb：可选依赖装不上的情况
 
 
@@ -25,7 +27,7 @@ def fake_wheels(out):
     """一组假的安装包：只有空的模块，版本都是 9.9.9（满足 requirements 里的下限）。"""
     os.makedirs(out, exist_ok=True)
     for name, mods in FAKE.items():
-        dn, ver = name.replace("-", "_"), "9.9.9"
+        dn, ver = name.replace("-", "_"), ("99.9.9" if name == "websockets" else "9.9.9")      # websockets 的下限是 12
         di = "%s-%s.dist-info" % (dn, ver)
         files = {m + "/__init__.py": b"# fake\n" for m in mods}
         files[di + "/METADATA"] = ("Metadata-Version: 2.1\nName: %s\nVersion: %s\n" % (name, ver)).encode()

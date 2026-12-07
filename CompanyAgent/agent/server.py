@@ -1,11 +1,12 @@
 """本机 HTTP 接口 + 事件流（SSE）+ 静态界面文件。只监听 127.0.0.1，所有 /api 请求要带令牌。"""
 from __future__ import annotations
-import copy, hmac, json, mimetypes, os, queue, re, secrets, shutil, threading, time, unicodedata
+import copy, hmac, json, mimetypes, os, queue, re, secrets, shutil, socket, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
 from . import __version__, policy
 from .store import new_id, now
 from .tools import REGISTRY, ToolError
+from .hooks import HookDenied
 from .tools import fs as fstools
 from .tools import kb as kbtools
 from .tools import history as historytools
@@ -22,11 +23,16 @@ INLINE_IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg
 MAX_BODY = 60 * 1024 * 1024       # 图片以 data URL 传，留足空间
 PREVIEW_CHARS = 20000
 MAX_FILES = 20                    # 一条发言最多附几个文件
-SETTINGS_KEYS = ("display_name", "user_location", "endpoints", "model", "approval_mode", "budgets", "web", "mcp_servers", "asr", "memory", "ui",
-                 "browser", "embedding", "rerank", "kb")
+SETTINGS_KEYS = ("display_name", "user_location", "instructions", "endpoints", "model", "approval_mode", "budgets", "web", "mcp_servers", "asr", "memory", "ui",
+                 "browser", "embedding", "rerank", "kb", "skills")
 DOMAIN_RE = re.compile(r"^[a-z0-9.-]{1,253}\Z")
 CAPS_KEYS = ("tools", "vision", "pointing")
 THEME_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")      # \Z：不放过末尾的换行
+# 背景照片（版本 24）
+BG_VEIL = (0.6, 0.95)                    # 遮罩最浅也留六成底色：再浅字就看不清了
+BG_MAX = 8 * 1024 * 1024                 # 界面上传前会先缩小，正常只有几百 KB；这里是兜底
+BG_NAME = re.compile(r"^bg-[0-9]{8}-[0-9]{6}\.(jpg|png|webp)\Z")
+BG_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 TITLE_MAX = 60
 ASR_STR_KEYS = ("base_url", "model", "api_key", "sherpa_model_dir")
 MAX_AUDIO_BODY = voice.MAX_BYTES + 64 * 1024
@@ -141,6 +147,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):   # 安静：不往终端刷访问日志
         pass
 
+    def setup(self):
+        # 关掉 Nagle：回复的头和正文是分两次写的，不关的话第二次要等对方的确认，
+        # 每个请求平白多等几十毫秒（macOS 上更久）。网页面板每一下点击、滚动都是一个请求，最明显（docs/操控电脑.md 9.7）
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
+        super().setup()
+
     # ---- 基础 ----
     @property
     def rt(self):
@@ -208,6 +223,7 @@ class Handler(BaseHTTPRequestHandler):
             self._guard(path, qs)
             if not path.startswith("/api/"):
                 return self._static(path)
+            self.rt.ui_last = time.time()        # 有人在用（agent/appwin.py 的"没人用时自己退出"看它）
             for method, rx, fn in ROUTES:
                 m = rx.match(path)
                 if m and method == self.command:
@@ -219,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_error(e.code, e.msg)
         except memory.MemoryError as e:
             self._safe_error(409 if e.code == "conflict" else 400, str(e), e.code)
+        except HookDenied as e:
+            self._safe_error(409, str(e), "hook_denied")       # 发消息之前的钩子拦下了这条消息
         except (BrokenPipeError, ConnectionResetError):
             pass
         except KeyError as e:
@@ -272,6 +290,17 @@ def _session_or_404(rt, sid):
 
 # ---------------- 状态与工作区 ----------------
 
+@route("POST", "/api/shutdown")
+def api_shutdown(h, qs):
+    """请程序退出。又启动一次时，新的那个用它让这一个先退出、把浏览器正常关掉（agent/instance.py）。"""
+    q = getattr(h.rt, "request_quit", None)
+    h.send_json({"ok": bool(q)})
+    if q:
+        t = threading.Timer(0.2, q)
+        t.daemon = True
+        t.start()
+
+
 @route("GET", "/api/state")
 def api_state(h, qs):
     cfg = h.rt.cfg
@@ -286,6 +315,7 @@ def api_state(h, qs):
                  "asr_engine": asr["engine"], "asr_max_seconds": asr["max_seconds"],
                  "kernel": getattr(h.rt, "kernel_name", "builtin"),
                  "kernel_notice": getattr(h.rt, "kernel_notice", None) or None,
+                 "busy_input": h.rt.mq.mode(),     # 正在做的时候又发了一句：queue 排队 / interrupt 打断（docs/进度和排队.md）
                  "features": _caps(h.rt).flags(), "modes": modes.public()})
 
 
@@ -375,7 +405,11 @@ def api_sessions(h, qs):
     mode = _q1(qs, "mode")
     if mode and not modes.valid(mode):
         raise HTTPError(400, "mode 只能是 %s" % " 或 ".join(modes.IDS))
-    h.send_json(h.rt.store.sessions(wid or None, kind="task", mode=mode or None))
+    if _q1(qs, "recoverable") == "1":
+        rows = h.rt.recoverable_sessions(wid or None, mode or None)
+    else:
+        rows = h.rt.store.sessions(wid or None, kind="task", mode=mode or None)
+    h.send_json(rows)
 
 
 def check_mode(v):
@@ -414,8 +448,20 @@ def api_session_new(h, qs):
     skill = check_skill(h.rt, b.get("skill"))
     s = h.rt.store.add_session(ws["id"], mode=mode, meta={"libraries": libs} if libs else None)
     if text.strip() or images or files or skill:
-        h.rt.send_message(s["id"], text, images, files, skill, _depth(b))
+        send_first(h.rt, s["id"], text, images, files, skill, _depth(b))
     h.send_json(h.rt.store.session(s["id"]))
+
+
+def send_first(rt, sid, *args):
+    """新对话的第一句。被钩子拦下时把刚建的空对话删掉，免得列表里留一个空壳。"""
+    try:
+        rt.send_message(sid, *args)
+    except HookDenied:
+        try:
+            rt.delete_session(sid)
+        except Exception:
+            pass
+        raise
 
 
 @route("GET", "/api/sessions/([\\w-]+)")
@@ -431,13 +477,18 @@ def api_session(h, qs, sid):
             a["display"] = disp[a["id"]]
     h.send_json({"session": s, "events": events,
                  "pending": pending,
+                 "queue": rt.mq.items(sid),       # 排着还没处理的消息（docs/进度和排队.md）
                  "artifacts": rt.store.q("SELECT * FROM artifacts WHERE session_id=? ORDER BY created", (sid,))})
 
 
 @route("DELETE", "/api/sessions/([\\w-]+)")
 def api_session_del(h, qs, sid):
+    from .runtime import Busy
     _session_or_404(h.rt, sid)
-    h.rt.delete_session(sid)
+    try:
+        h.rt.delete_session(sid)
+    except Busy as e:
+        raise HTTPError(409, str(e))
     h.send_json({"ok": True})
 
 
@@ -463,8 +514,69 @@ def api_message(h, qs, sid):
     skill = check_skill(h.rt, b.get("skill"))
     if not text.strip() and not images and not files and not skill:
         raise HTTPError(400, "消息不能为空")
-    h.rt.send_message(sid, text, images, files, skill, _depth(b))
-    h.send_json({"ok": True})
+    # 这一轮还没做完时先排队，不打断它（docs/进度和排队.md）；等回答的提问照旧直接当回答
+    from .msgqueue import QueueFull
+    try:
+        r = h.rt.submit(sid, text, images, files, skill, _depth(b))
+    except QueueFull as e:
+        raise HTTPError(409, str(e))
+    out = {"ok": True, "queued": bool(r.get("queued"))}
+    if out["queued"]:
+        out.update(id=r["id"], position=r["position"], queue=h.rt.mq.items(sid))
+    h.send_json(out)
+
+
+@route("POST", "/api/sessions/([\\w-]+)/fork")
+def api_fork(h, qs, sid):
+    """从某一句话那里分出一个新对话（版本 21）。{seq?: 那句用户发言的编号（不填是最后一句）, resend?: true 就在新对话里把那句话原样再发一遍}
+    → {session, text, resent}。原来的对话不动。"""
+    _session_or_404(h.rt, sid)
+    b = h.body() or {}
+    seq = b.get("seq")
+    if seq is not None and not (isinstance(seq, int) and not isinstance(seq, bool)):
+        raise HTTPError(400, "seq 应该是一个整数")
+    try:
+        new, said = h.rt.fork(sid, seq)
+    except KeyError as e:
+        raise HTTPError(404, str(e).strip("'"))
+    except ValueError as e:
+        raise HTTPError(400, str(e))
+    text = str(said.get("text") or "")
+    resent = False
+    if b.get("resend"):
+        ws = h.rt.store.workspace(new["workspace_id"])
+        try:
+            files = check_files(ws, said.get("files")) if (ws and said.get("files")) else []
+        except HTTPError:
+            files = []                      # 当时附的文件现在不在了：只把话重发
+        if text.strip() or files:
+            h.rt.submit(new["id"], text, None, files, None, said.get("depth"))
+            resent = True
+    h.send_json({"session": new, "text": text, "resent": resent, "had_attachments": bool(said.get("images") or said.get("files"))})
+
+
+@route("POST", "/api/sessions/([\\w-]+)/handoff-answer")
+def api_handoff_answer(h, qs, sid):
+    from .runtime import Busy
+    _session_or_404(h.rt, sid)
+    b = h.body()
+    try:
+        applied = h.rt.answer_handoff(sid, b.get("question_seq"), b.get("call_id"), b.get("text"), b.get("handoff_epoch"))
+    except Busy as e:
+        raise HTTPError(409, str(e))
+    h.send_json({"ok": True, "applied": applied})
+
+
+@route("POST", "/api/sessions/([\\w-]+)/takeover")
+def api_takeover(h, qs, sid):
+    from .runtime import Busy
+    _session_or_404(h.rt, sid)
+    h.body()
+    try:
+        seq = h.rt.takeover(sid)
+    except Busy as e:
+        raise HTTPError(409, str(e))
+    h.send_json({"ok": True, "question_seq": seq})
 
 
 def _depth(b):
@@ -493,13 +605,11 @@ def check_skill(rt, name):
 def api_session_patch(h, qs, sid):
     """改标题：{"title": "…"}，去掉首尾空白后 1 到 60 个字符；改检索范围：{"libraries": [id, …]}（空表示全部）。
     返回改过的对话记录。"""
-    s0 = _session_or_404(h.rt, sid)
+    _session_or_404(h.rt, sid)
     b = h.body()
     if "libraries" in b:
         libs = check_libraries(h.rt, b["libraries"]) or []
-        meta = dict(s0.get("meta") or {})
-        meta["libraries"] = libs
-        h.rt.store.set_session(sid, meta=meta)
+        h.rt.update_session_meta(sid, libraries=libs)
         if "title" not in b:
             return h.send_json(h.rt.store.session(sid))
     if "title" not in b:
@@ -581,6 +691,7 @@ def api_events(h, qs):
     except ValueError:
         raise HTTPError(400, "since 应该是整数")
     q = rt.subscribe()           # 先订阅再补发，中间产生的事件不会丢
+    rt.ui_enter()                # 界面连着：装成 app 用时，没有界面连着、又没事做才会自己退出（agent/appwin.py）
     try:
         if since < 0:
             since = rt.store.last_seq()      # 没给 since：只推之后的实时事件
@@ -621,6 +732,7 @@ def api_events(h, qs):
     except (BrokenPipeError, ConnectionResetError, OSError):
         pass
     finally:
+        rt.ui_leave()
         rt.unsubscribe(q)
 
 
@@ -630,6 +742,46 @@ def api_events(h, qs):
 def api_artifacts(h, qs):
     ws = h.ws_from(qs)
     h.send_json(h.rt.store.q("SELECT * FROM artifacts WHERE workspace_id=? ORDER BY path, version DESC", (ws["id"],)))
+
+
+@route("GET", "/api/versions")
+def api_versions(h, qs):
+    """旧版本（版本 21）。不带 path：哪些文件留有旧版本；带 path：这个文件的各个旧版本。"""
+    from . import versions
+    ws = h.ws_from(qs)
+    rel = _q1(qs, "path")
+    if not rel:
+        h.send_json({"files": versions.list_files(ws["path"])})
+        return
+    try:
+        p = policy.resolve(ws["path"], rel, write=True)
+    except policy.PathError as e:
+        raise HTTPError(400, str(e))
+    rel = policy.relpath(ws["path"], p)
+    h.send_json({"path": rel, "exists": os.path.isfile(p), "versions": versions.list_versions(ws["path"], rel)})
+
+
+@route("POST", "/api/versions/restore")
+def api_versions_restore(h, qs):
+    """把一个文件恢复成某一份旧版本（用户在界面上点的）。{path, id?}。现在这份先留一份，所以还能再撤回。"""
+    from . import versions
+    from .tools import fs as fstools
+    ws = h.ws_from(qs)
+    body = h.body() or {}
+    rel = str(body.get("path") or "")
+
+    def keep(path):
+        dst = versions.slot(ws["path"], "versions", policy.relpath(ws["path"], path))
+        shutil.copy2(path, dst)
+        return policy.relpath(ws["path"], dst)
+    try:
+        r = versions.restore(ws["path"], rel, str(body.get("id") or "") or None, backup=keep)
+    except versions.NoVersion as e:
+        raise HTTPError(404, str(e))
+    except policy.PathError as e:
+        raise HTTPError(400, str(e))
+    h.rt.store.audit_note("restore_file", "overwrite", "用户恢复", "完成", "%s ← %s" % (r["path"], r["from"]))
+    h.send_json(r)
 
 
 @route("GET", "/api/files")
@@ -927,12 +1079,15 @@ def api_memories(h, qs):
     store, cfg = h.rt.store, h.rt.cfg
     wid = _memory_ws(h, qs)
     targets = ("user", "workspace") if wid else ("user",)
+    st = memory.settings(cfg)
+    if st["profile"] or memory.entries(store, wid, memory.PROFILE):
+        targets += (memory.PROFILE,)          # 版本 27：画像（推断的）。关掉以后已有的还列着，方便删
     items, use = [], {}
     for t in targets:
         items += memory.entries(store, wid, t)
         use[t] = memory.usage(store, cfg, wid, t)
-    st = memory.settings(cfg)
-    h.send_json({"memories": items, "usage": use, "settings": {"enabled": st["enabled"], "auto": st["auto"]}})
+    h.send_json({"memories": items, "usage": use,
+                 "settings": {"enabled": st["enabled"], "auto": st["auto"], "profile": st["profile"]}})
 
 
 @route("POST", "/api/memories")
@@ -1077,7 +1232,114 @@ def api_schedule_del(h, qs, tid):
 
 @route("GET", "/api/skills")
 def api_skills(h, qs):
-    h.send_json(h.rt.skills.index())      # 每项 {name, description, source: builtin | user}
+    # 每项 {name, description, source: builtin | shared | user, origin}；origin 是从外面装进来的技能的来源
+    h.send_json(h.rt.skills.index())
+
+
+INSTRUCTIONS_MAX = 2000
+
+
+def clean_instructions(v):
+    """设置里"对所有对话的要求"：一段文字，最多 2000 字。"""
+    if not isinstance(v, str):
+        raise HTTPError(400, "instructions 应该是一段文字")
+    v = v.replace("\r\n", "\n").strip()
+    if len(v) > INSTRUCTIONS_MAX:
+        raise HTTPError(400, "太长了：最多 %d 字，现在 %d 字" % (INSTRUCTIONS_MAX, len(v)))
+    return v
+
+
+def _web_patch(cfg, v):
+    """设置里的"联网"：开关、用哪家搜索、自建搜索服务的地址、钥匙、能不能搜 GitHub。只留认识的键。"""
+    from . import websearch
+    if not isinstance(v, dict):
+        raise HTTPError(400, "web 应该是对象")
+    out = {}
+    for k in ("enabled", "github"):
+        if k in v:
+            if not isinstance(v[k], bool):
+                raise HTTPError(400, "web.%s 应该是 true 或 false" % k)
+            out[k] = v[k]
+    if "provider" in v:
+        if v["provider"] not in websearch.PROVIDERS:
+            raise HTTPError(400, "web.provider 只能是 %s" % "、".join(websearch.PROVIDERS))
+        out["provider"] = v["provider"]
+    if "search_url" in v:
+        u = str(v["search_url"] or "").strip()
+        if u and not re.match(r"^https?://[^\s]+$", u):
+            raise HTTPError(400, "搜索服务地址应该是 http:// 或 https:// 开头的地址")
+        out["search_url"] = u[:500]
+    if "api_key" in v:
+        k = v["api_key"]
+        if not isinstance(k, str) or len(k) > 500:
+            raise HTTPError(400, "web.api_key 应该是一段不超过 500 字的文字")
+        if not k.startswith(MASK):                 # 打了码的值是界面原样送回来的：不动原来的
+            out["api_key"] = k.strip()
+    return out
+
+
+class _NotASource(Exception):
+    def __init__(self, skillhub, hub, text):
+        self.skillhub, self.hub, self.text = skillhub, hub, text
+
+
+def _skill_source(h, body):
+    """界面上"安装技能"那一栏给的来源 → (skillhub, hub, src)。电脑上的路径：存密码、密钥的地方和本程序的数据目录不读。"""
+    from . import skillhub, policy
+    hub = skillhub.get(h.rt)
+    try:
+        hub.check_enabled()
+        src = skillhub.parse_source(str((body or {}).get("source") or ""), base=os.path.expanduser("~"))
+    except skillhub.UnknownSource:
+        raise _NotASource(skillhub, hub, str((body or {}).get("source") or ""))
+    except skillhub.HubError as e:
+        raise HTTPError(400, str(e))
+    if src["kind"] == "path" and policy.is_secret(os.path.realpath(src["path"]), (h.rt.cfg.home,)):
+        raise HTTPError(400, policy.SECRET_TEXT)
+    return skillhub, hub, src
+
+
+@route("POST", "/api/skills/inspect")
+def api_skills_inspect(h, qs):
+    """看一个来源里有哪些技能（取回来、检查，不安装）。{source} → {source, skills: [...], picks}。"""
+    body = h.body() or {}
+    try:
+        skillhub, hub, src = _skill_source(h, body)
+    except _NotASource as e:
+        # 输的不是仓库、网址、路径：当成搜索词去找（技能目录 + GitHub）
+        try:
+            res = e.hub.search(e.text)
+        except e.skillhub.HubError as err:
+            raise HTTPError(400, str(err))
+        h.send_json({"mode": "search", "query": res["query"], "found": res["skills"], "repos": res["repos"], "notes": res["notes"]})
+        return
+    try:
+        entry = hub.fetch(src, fresh=bool(body.get("fresh")))
+    except skillhub.HubError as e:
+        raise HTTPError(400, str(e))
+    h.send_json({"source": src["show"], "remote": skillhub.is_remote(src), "picks": src.get("picks") or [],
+                 "skills": [skillhub.describe(sk) for sk in entry["skills"]]})
+
+
+@route("POST", "/api/skills/install")
+def api_skills_install(h, qs):
+    """安装选中的技能（用户自己在技能页点的，点了就是同意）。{source, names} → {installed, skipped}。检查没过的照样不装。"""
+    body = h.body() or {}
+    try:
+        skillhub, hub, src = _skill_source(h, body)
+    except _NotASource:
+        raise HTTPError(400, "认不出这个来源。先点“看看有哪些”。")
+    names = [str(x) for x in (body.get("names") or []) if str(x).strip()]
+    if not names:
+        raise HTTPError(400, "没有选要装哪几个")
+    try:
+        entry = hub.fetch(src)
+        picked, missing = hub.pick(entry, names)
+        done, skipped = hub.install(entry, picked, allow_warn=True)
+    except skillhub.HubError as e:
+        raise HTTPError(400, str(e))
+    h.send_json({"installed": done, "source": src["show"],
+                 "skipped": [{"name": n, "reason": why} for n, why in skipped] + [{"name": n, "reason": "来源里没有"} for n in missing]})
 
 
 def _skill_or_404(h, name):
@@ -1090,7 +1352,43 @@ def _skill_or_404(h, name):
 @route("GET", "/api/skills/([\\w.-]+)")
 def api_skill(h, qs, name):
     sk = _skill_or_404(h, name)
-    h.send_json({"name": sk["name"], "description": sk["description"], "source": sk["source"], "body": sk["body"]})
+    from . import skills as skmod
+    u = sk.get("usage") or {}
+    h.send_json({"name": sk["name"], "description": sk["description"], "source": sk["source"], "body": sk["body"],
+                 "origin": sk.get("origin") or "", "installed": sk.get("installed") or None,
+                 "files": h.rt.skills.files(sk["name"]),
+                 # 版本 27：是不是自己学的、能不能改、用量、有没有上一份可以改回去、合不合 agentskills.io 的规范
+                 "learned": bool(sk.get("learned")), "editable": bool(sk.get("editable")),
+                 "usage": {"use_count": int(u.get("use_count") or 0), "last_used": u.get("last_used"),
+                           "patch_count": int(u.get("patch_count") or 0), "last_patched": u.get("last_patched"),
+                           "created": u.get("created"), "stale": u.get("state") == "stale", "pinned": bool(u.get("pinned"))},
+                 "has_backup": bool(sk.get("editable")) and os.path.isfile(sk["path"] + ".bak"),
+                 "spec": skmod.check_spec(sk["dir"])})
+
+
+@route("POST", "/api/skills/([\\w.-]+)/revert")
+def api_skill_revert(h, qs, name):
+    """把技能改回上一份（后台回顾或对话里改之前留的那份）。再点一次又回到改过的那份。"""
+    from . import skills as skmod
+    sk = _skill_or_404(h, name)
+    if not sk.get("editable"):
+        raise HTTPError(400, "这个技能不能改，也就没有上一份")
+    if not skmod.revert_skill(h.rt.skills, sk["name"]):
+        raise HTTPError(400, "没有上一份可以改回去")
+    h.send_json({"ok": True, "body": h.rt.skills.get(sk["name"])["body"]})
+
+
+@route("POST", "/api/skills/([\\w.-]+)/pin")
+def api_skill_pin(h, qs, name):
+    """钉住一个自己学的技能：很久没用也不归档。"""
+    sk = _skill_or_404(h, name)
+    b = h.body()
+    if not isinstance(b.get("pinned"), bool):
+        raise HTTPError(400, "pinned 应该是 true 或 false")
+    if sk["source"] != "user":
+        raise HTTPError(400, "只有本机的技能可以钉住")
+    h.rt.skills.set_pinned(sk["name"], b["pinned"])
+    h.send_json({"ok": True, "pinned": b["pinned"]})
 
 
 @route("DELETE", "/api/skills/([\\w.-]+)")
@@ -1104,6 +1402,7 @@ def api_skill_del(h, qs, name):
     if not root or os.path.dirname(d) != os.path.realpath(root):
         raise HTTPError(400, "这个技能不在数据目录的 skills 文件夹里，不能从这里删除")
     shutil.rmtree(d)
+    h.rt.skills.forget(sk["name"])
     h.rt.skills.reload()
     h.send_json({"ok": True})
 
@@ -1385,9 +1684,18 @@ def api_settings(h, qs):
     conf = copy.deepcopy(h.rt.cfg.data)
     for e in conf.get("endpoints") or []:
         e["api_key"] = mask_key(e.get("api_key"))
-    for k in ("asr", "embedding", "rerank"):
-        if isinstance(conf.get(k), dict):
+    for k in ("asr", "embedding", "rerank", "web"):
+        if isinstance(conf.get(k), dict) and (k != "web" or conf[k].get("api_key")):
             conf[k]["api_key"] = mask_key(conf[k].get("api_key"))
+    # 多端接入（版本 28）：聊天平台的 token、secret 一样打码
+    from .gateway import platforms as _gp
+    for name, pc in (((conf.get("gateway") or {}).get("platforms") or {}).items() if isinstance(conf.get("gateway"), dict) else []):
+        cls = _gp.ADAPTERS.get(name)
+        if cls is not None and isinstance(pc, dict):
+            for f in cls.FIELDS:
+                if f.get("secret") and pc.get(f["key"]):
+                    pc[f["key"]] = mask_key(pc[f["key"]])
+            pc.pop("_offset", None)
     tools = [{"name": t.name, "desc": t.desc, "risk": _risk_name(t), "setting": h.rt.store.tool_setting(t.name) or "default"}
              for t in REGISTRY.values()]
     h.send_json({"config": conf, "tools": tools})
@@ -1404,6 +1712,8 @@ def api_settings_set(h, qs):
             b[k] = fn(h, b[k])
     if "approval_mode" in b and b["approval_mode"] not in ("manual", "auto", "full"):
         raise HTTPError(400, "批准模式只能是 manual、auto 或 full")
+    if "instructions" in b:
+        b["instructions"] = clean_instructions(b["instructions"])
     if "user_location" in b:
         from . import whereami
         try:
@@ -1437,31 +1747,64 @@ def api_settings_set(h, qs):
             if isinstance(k, str) and k.startswith(MASK):
                 # 界面回传的是打码后的值：沿用原来的密钥
                 prev = next((o for o in old if o.get("base_url") == e.get("base_url") and o.get("name") == e.get("name")), None)
+                if prev is None:
+                    # 改了名字：这个地址只有一个服务在用时，就是它（版本 23：设置里能调先后了，不能只按第几个来认）
+                    same = [o for o in old if o.get("base_url") == e.get("base_url")]
+                    prev = same[0] if len(same) == 1 else None
                 if prev is None and i < len(old):
                     prev = old[i]
                 e["api_key"] = (prev or {}).get("api_key", "")
+    if "web" in b:
+        b["web"] = _web_patch(h.rt.cfg, b["web"])
     if "mcp_servers" in b and not isinstance(b["mcp_servers"], dict):
         raise HTTPError(400, "mcp_servers 应该是对象")
+    for name, conf in (b.get("mcp_servers") or {}).items():
+        # 连接器：本机启动的写 command，远程的写 url（版本 21）
+        if not isinstance(conf, dict) or not (conf.get("command") or conf.get("url")):
+            raise HTTPError(400, "连接器「%s」要写 command（本机启动）或 url（远程）" % name)
+        if conf.get("url") and not re.match(r"^https?://[^\s]+$", str(conf["url"]).strip()):
+            raise HTTPError(400, "连接器「%s」的 url 要以 http:// 或 https:// 开头" % name)
+        if "headers" in conf and not (isinstance(conf["headers"], dict) and all(isinstance(v, str) for v in conf["headers"].values())):
+            raise HTTPError(400, "连接器「%s」的 headers 应该是 名字 → 文字 的对象" % name)
     if "asr" in b:
         b["asr"] = _asr_patch(h.rt.cfg, b["asr"])
     if "memory" in b:
         m = b["memory"]
         if not isinstance(m, dict):
             raise HTTPError(400, "memory 应该是对象")
-        bad = [k for k in m if k not in ("enabled", "auto")]
+        bad = [k for k in m if k not in ("enabled", "auto", "profile")]
         if bad:
-            raise HTTPError(400, "记忆设置在这里只能改 enabled 和 auto，其余写在配置文件里：%s" % "、".join(bad))
+            raise HTTPError(400, "记忆设置在这里只能改 enabled、auto 和 profile，其余写在配置文件里：%s" % "、".join(bad))
         if not all(isinstance(v, bool) for v in m.values()):
-            raise HTTPError(400, "memory.enabled、memory.auto 应该是 true 或 false")
+            raise HTTPError(400, "memory.enabled、memory.auto、memory.profile 应该是 true 或 false")
+    if "skills" in b:
+        # 版本 27：这里只能改"技能自己学不学"；装技能的来源等写在配置文件里
+        k = b["skills"]
+        if not isinstance(k, dict):
+            raise HTTPError(400, "skills 应该是对象")
+        bad = [x for x in k if x != "auto_learn"]
+        if bad:
+            raise HTTPError(400, "技能设置在这里只能改 auto_learn，其余写在配置文件里：%s" % "、".join(bad))
+        if k.get("auto_learn") not in ("auto", "ask", "off"):
+            raise HTTPError(400, "skills.auto_learn 只能是 auto、ask 或 off")
     if "ui" in b:
         u = b["ui"]
         if not isinstance(u, dict):
             raise HTTPError(400, "ui 应该是对象")
-        bad = [k for k in u if k != "theme"]
+        bad = [k for k in u if k not in ("theme", "background")]
         if bad:
-            raise HTTPError(400, "界面设置只能改 theme：%s" % "、".join(bad))
+            raise HTTPError(400, "界面设置只能改 theme 和 background：%s" % "、".join(bad))
         if "theme" in u and not (isinstance(u["theme"], str) and THEME_RE.match(u["theme"])):
             raise HTTPError(400, "主题名只能是 1 到 32 个小写字母、数字或短横线")
+        if "background" in u:
+            # 背景照片（版本 24）：这里只能调"遮罩"有多实；照片本身只能经 /api/ui/background 上传、去掉
+            g = u["background"]
+            if not isinstance(g, dict) or [k for k in g if k != "veil"]:
+                raise HTTPError(400, "背景这里只能改 veil；换照片请用“添加照片”")
+            v = g.get("veil")
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not (BG_VEIL[0] <= v <= BG_VEIL[1]):
+                raise HTTPError(400, "veil 应该是 %s 到 %s 之间的数" % BG_VEIL)
+            u["background"] = {"veil": round(float(v), 2)}
     for k in ("embedding", "rerank"):
         if k in b:
             b[k] = _model_service_patch(h.rt.cfg, k, b[k])
@@ -1480,6 +1823,219 @@ def api_settings_set(h, qs):
     for fn in list(SETTINGS_AFTER):
         fn(h, b)
     h.send_json({"ok": True})
+
+
+def _served(ep, timeout=4):
+    """这个模型服务上实际有哪些模型（GET {base_url}/models）。返回 (在不在线, [模型名], 说明)。"""
+    from . import capability
+    j = capability.ping(ep, timeout=timeout)
+    if j is None:
+        return False, [], "连不上这个地址"
+    data = j.get("data") if isinstance(j, dict) else None
+    ids = []
+    for d in (data if isinstance(data, list) else []):
+        v = d.get("id") if isinstance(d, dict) else None
+        if isinstance(v, str) and v.strip() and v not in ids:
+            ids.append(v)
+    return True, ids[:200], ("" if ids else "连上了，但它没给出模型列表，模型名要自己填")
+
+
+def _endpoints_locked(rt):
+    """模型服务是不是公司共享目录锁定的（docs/借鉴开源项目.md 5.3）。"""
+    try:
+        return any(str(p) == "endpoints" or str(p).startswith("endpoints.") for p in rt.cfg.locked_paths())
+    except Exception:
+        return False
+
+
+def _same_front(rt, ep):
+    now = [e for e in (rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+    return bool(now) and (now[0].get("base_url"), now[0].get("name"), now[0].get("model")) == \
+        (ep.get("base_url"), ep.get("name"), ep.get("model"))
+
+
+def _bg_dir(rt):
+    return os.path.join(rt.cfg.home, "ui")
+
+
+def _bg_kind(data):
+    """按文件开头认是哪种图片（不信扩展名和界面说的类型）。认不出返回 None。"""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _bg_state(rt):
+    g = rt.cfg.get("ui", "background") or {}
+    name = str(g.get("image") or "")
+    if not BG_NAME.match(name) or not os.path.isfile(os.path.join(_bg_dir(rt), name)):
+        name = ""
+    v = g.get("veil")
+    veil = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and BG_VEIL[0] <= v <= BG_VEIL[1] else 0.82
+    return {"image": name, "veil": veil}
+
+
+@route("GET", "/api/ui/background")
+def api_bg_get(h, qs):
+    """背景照片本身（版本 24）。没有就 404。"""
+    st = _bg_state(h.rt)
+    if not st["image"]:
+        raise HTTPError(404, "没有背景照片")
+    with open(os.path.join(_bg_dir(h.rt), st["image"]), "rb") as f:
+        data = f.read()
+    h.send_bytes(data, BG_TYPES[st["image"].rsplit(".", 1)[1]])
+
+
+@route("POST", "/api/ui/background")
+def api_bg_set(h, qs):
+    """换背景照片：{data: base64}（界面已经缩小并转成 JPEG）。只认 JPEG / PNG / WebP，存在数据目录的 ui/ 下，旧的那张删掉。
+    → {image, veil}。照片只在这台电脑上，不发给模型。"""
+    import base64, binascii
+    raw = (h.body() or {}).get("data")
+    if not isinstance(raw, str) or not raw:
+        raise HTTPError(400, "没有收到照片")
+    if "," in raw[:80] and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPError(400, "照片的内容不对")
+    if len(data) > BG_MAX:
+        raise HTTPError(413, "照片太大了（超过 8 MB）")
+    kind = _bg_kind(data)
+    if kind is None:
+        raise HTTPError(400, "只能用 JPEG、PNG 或 WebP 图片")
+    d = _bg_dir(h.rt)
+    os.makedirs(d, exist_ok=True)
+    name = "bg-%s.%s" % (time.strftime("%Y%m%d-%H%M%S"), kind)
+    tmp = os.path.join(d, name + ".part")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, os.path.join(d, name))
+    for old in os.listdir(d):
+        if old != name and (BG_NAME.match(old) or old.endswith(".part")):
+            try:
+                os.remove(os.path.join(d, old))
+            except OSError:
+                pass
+    h.rt.cfg.update({"ui": {"background": {"image": name}}})
+    h.send_json(_bg_state(h.rt))
+
+
+@route("DELETE", "/api/ui/background")
+def api_bg_del(h, qs):
+    """去掉背景照片：文件删掉，设置清空。"""
+    d = _bg_dir(h.rt)
+    if os.path.isdir(d):
+        for old in os.listdir(d):
+            if BG_NAME.match(old) or old.endswith(".part"):
+                try:
+                    os.remove(os.path.join(d, old))
+                except OSError:
+                    pass
+    h.rt.cfg.update({"ui": {"background": {"image": ""}}})
+    h.send_json(_bg_state(h.rt))
+
+
+@route("GET", "/api/models")
+def api_models(h, qs):
+    """/模型 的选择卡片（版本 23）：配了哪几个模型服务，每个服务上现在实际有哪些模型（现问，几个服务同时问）。
+    → {services: [{index, name, base_url, model, alive, models: [...], note}], locked}。排在最前面的那个服务的 model 就是正在用的。"""
+    import threading
+    eps = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+    out = [{"index": i, "name": e.get("name") or "", "base_url": e.get("base_url") or "", "model": e.get("model") or "",
+            "alive": None, "models": [], "note": "还没问到"} for i, e in enumerate(eps)]
+
+    def one(i, ep):
+        alive, ids, note = _served(ep)
+        out[i].update(alive=alive, models=ids, note=note)
+    ths = [threading.Thread(target=one, args=(i, e), daemon=True) for i, e in enumerate(eps)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(6)
+    h.send_json({"services": out, "locked": _endpoints_locked(h.rt)})
+
+
+@route("POST", "/api/models/list")
+def api_models_list(h, qs):
+    """设置里填模型服务时"读取模型列表"（版本 23）：按填的地址和密钥问一次，保存之前就能挑模型。
+    {base_url, api_key, internal, name} → {ok, models: [...], note}。密钥是打码的就沿用已存的那个。"""
+    b = h.body() or {}
+    url = str(b.get("base_url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        raise HTTPError(400, "地址要以 http:// 或 https:// 开头，一般以 /v1 结尾。")
+    key = b.get("api_key")
+    if isinstance(key, str) and key.startswith(MASK):
+        old = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+        prev = next((o for o in old if o.get("base_url") == url and o.get("name") == b.get("name")), None) or \
+            next((o for o in old if o.get("base_url") == url), None)
+        key = (prev or {}).get("api_key", "")
+    ep = {"base_url": url, "api_key": key or "", "internal": b.get("internal") is not False}
+    alive, ids, note = _served(ep, timeout=6)
+    h.send_json({"ok": alive, "models": ids, "note": note})
+
+
+@route("POST", "/api/model")
+def api_model_pick(h, qs):
+    """换模型：{name: 服务名或模型名}（版本 21）把那个服务排到最前面；
+    {service: 第几个或服务名, model: 模型名}（版本 23）把那个服务上的模型换成选中的，并排到最前面。→ {endpoints: [...], current}。
+    几个服务都能用时，程序先用排在前面的（看图这类硬条件不够格时照旧会换别的）。"""
+    body = h.body() or {}
+    eps = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+    if "service" in body:
+        svc, model = body.get("service"), str(body.get("model") or "").strip()
+        if isinstance(svc, int) and not isinstance(svc, bool):
+            hit = [svc] if 0 <= svc < len(eps) else []
+        else:
+            hit = [i for i, e in enumerate(eps) if str(svc or "").strip() and str(svc).strip() == str(e.get("name") or "")]
+        if len(hit) != 1:
+            raise HTTPError(404, "没有这个模型服务。")
+        if not model:
+            raise HTTPError(400, "要用哪个模型？")
+        if _endpoints_locked(h.rt):
+            raise HTTPError(409, "模型是公司统一配置的，这里换不了。")
+        i = hit[0]
+        new = copy.deepcopy(eps)
+        changed = new[i].get("model") != model
+        new[i]["model"] = model
+        if changed:
+            # 换了模型：手写的上下文大小和能力是给原来那个模型写的，不带过去（新的重新探测）
+            new[i].pop("context_window", None)
+            new[i].pop("caps", None)
+        if i != 0 or changed:
+            h.rt.cfg.update({"endpoints": [new[i]] + new[:i] + new[i + 1:]})
+            if not _same_front(h.rt, new[i]):
+                raise HTTPError(409, "模型是公司统一配置的，这里换不了。")
+            _caps(h.rt).reprobe_async()
+        cur = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+        h.send_json({"current": {"name": cur[0].get("name") or "", "model": cur[0].get("model") or ""},
+                     "endpoints": [{"name": e.get("name") or "", "model": e.get("model") or ""} for e in cur]})
+        return
+    want = str(body.get("name") or "").strip().lower()
+    if not want:
+        raise HTTPError(400, "要换成哪个模型？")
+    hit = [i for i, e in enumerate(eps) if want in (str(e.get("name") or "").lower(), str(e.get("model") or "").lower())]
+    if not hit:
+        hit = [i for i, e in enumerate(eps) if want in str(e.get("name") or "").lower() or want in str(e.get("model") or "").lower()]
+    if len(hit) != 1:
+        names = "、".join(str(e.get("name") or e.get("model") or "") for e in eps)
+        raise HTTPError(404 if not hit else 400, ("没有叫这个名字的模型。" if not hit else "有好几个都对得上，写全一点。") + "现在配了：" + names)
+    i = hit[0]
+    if i != 0:
+        order = [eps[i]] + eps[:i] + eps[i + 1:]
+        h.rt.cfg.update({"endpoints": copy.deepcopy(order)})
+        now_eps = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+        if not now_eps or (now_eps[0].get("name"), now_eps[0].get("model")) != (eps[i].get("name"), eps[i].get("model")):
+            raise HTTPError(409, "模型是公司统一配置的，这里换不了。")
+        _caps(h.rt).reprobe_async()
+    cur = [e for e in (h.rt.cfg.get("endpoints") or []) if isinstance(e, dict)]
+    h.send_json({"current": {"name": cur[0].get("name") or "", "model": cur[0].get("model") or ""},
+                 "endpoints": [{"name": e.get("name") or "", "model": e.get("model") or ""} for e in cur]})
 
 
 def _embed_sig(cfg):
@@ -1583,15 +2139,31 @@ def _browser_patch(p):
     其余写在配置文件里。"""
     if not isinstance(p, dict):
         raise HTTPError(400, "browser 应该是对象")
-    bad = [k for k in p if k not in ("enabled", "allowed_domains", "blocked_domains", "view")]
+    bad = [k for k in p if k not in ("enabled", "allowed_domains", "blocked_domains", "view", "own")]
     if bad:
-        raise HTTPError(400, "操作网页的设置在这里只能改 enabled、allowed_domains、blocked_domains、view，其余写在配置文件里：%s"
+        raise HTTPError(400, "操作网页的设置在这里只能改 enabled、allowed_domains、blocked_domains、view、own，其余写在配置文件里：%s"
                         % "、".join(bad))
     out = {}
     if "view" in p:
-        if p["view"] not in ("panel", "window"):
-            raise HTTPError(400, "browser.view 只能是 panel（在程序里的网页面板看）或 window（单独的浏览器窗口）")
+        if p["view"] not in ("panel", "window", "own"):
+            raise HTTPError(400, "browser.view 只能是 panel（在程序里的网页面板看）、window（单独的浏览器窗口）或 own（你自己的 Chrome）")
         out["view"] = p["view"]
+    if "own" in p:
+        o = p["own"]
+        if not isinstance(o, dict) or [k for k in o if k not in ("sites", "port")]:
+            raise HTTPError(400, "browser.own 只认 sites、port")
+        oo = {}
+        if "sites" in o:
+            from . import browser as bmod
+            oo["sites"] = _domains(o["sites"], "own.sites")
+            local = [d for d in oo["sites"] if bmod.is_local(d)]
+            if local:
+                raise HTTPError(400, "本机地址不能加进“你自己的 Chrome”的网站名单：%s" % "、".join(local))
+        if "port" in o:
+            if not isinstance(o["port"], int) or isinstance(o["port"], bool) or not 1024 <= o["port"] <= 65535:
+                raise HTTPError(400, "browser.own.port 应该是 1024 到 65535 之间的数")
+            oo["port"] = o["port"]
+        out["own"] = oo
     if "enabled" in p:
         if not isinstance(p["enabled"], bool):
             raise HTTPError(400, "browser.enabled 应该是 true 或 false")
@@ -1721,4 +2293,4 @@ def api_audit(h, qs):
 # ---- 第十轮（docs/借鉴开源项目.md）新加的接口各在自己的模块里 ----
 # 模块里用 route / replace_route 登记接口，用 SETTINGS_EXT 等登记设置；这里只负责把它们载进来。放在文件最后：
 # 那时上面的名字都已经定义好了，模块里可以放心 from .server import …
-from . import api_kbops, api_kernel, api_shared, api_browser  # noqa: E402,F401
+from . import api_kbops, api_kernel, api_shared, api_browser, api_hooks, api_queue, api_gateway, api_own_chrome  # noqa: E402,F401

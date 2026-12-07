@@ -15,7 +15,8 @@ def run_python(ctx, code):
         f.write(code)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     try:
-        p = subprocess.run([sys.executable, script], cwd=ctx.root, env=env, capture_output=True, timeout=120)
+        # -X utf8：输出和读写文件默认都按 UTF-8。装成 app 时自带的 Python 不看 PYTHONIOENCODING 这类环境变量（版本 32）
+        p = subprocess.run([sys.executable, "-X", "utf8", script], cwd=ctx.root, env=env, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
         raise ToolError("运行超过 120 秒，已终止")
     out = p.stdout.decode("utf-8", "replace")

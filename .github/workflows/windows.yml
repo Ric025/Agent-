@@ -1,0 +1,131 @@
+# 做 Windows 安装包，并在一台真的 Windows 上验证（版本 32，docs/安装到公司电脑.md）。
+#
+# 什么时候跑：推到 main、打 v 开头的标签、或者在 GitHub 网页的 Actions 里手工点"Run workflow"（可以改图标上显示的名字）。
+# 做三件事：
+#   package  做安装包（setup/windows/build.py），然后装一遍、点图标、聊一句、升级、卸载（setup/windows/verify.py），留下截图；
+#   tests    在 Windows 上跑全部测试；
+#   release  打了标签时，把安装包发到这个仓库的 Releases 页（公开可下载）。
+# 安装包里没有任何单位自己的东西：模型地址写在 site.json 里，和安装包放在一起，安装时才带进去。
+name: Windows 安装包
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 图标和开始菜单里显示的名字
+        default: CompanyAgent
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: 做安装包，在 Windows 上装一遍
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: CompanyAgent      # 程序在仓库的 CompanyAgent 文件夹里
+    env:
+      APP_NAME: ${{ inputs.app_name || 'CompanyAgent' }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 做安装包
+        run: python setup\windows\build.py --name "$env:APP_NAME"
+      - name: 装、点图标、聊一句、升级、卸载
+        run: |
+          python -m pip install --disable-pip-version-check -q pillow
+          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME"
+      - name: 留下安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: |
+            CompanyAgent/dist/*.exe
+            CompanyAgent/dist/SHA256.txt
+          retention-days: 30
+      - name: 留下检查结果和截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify
+          path: |
+            CompanyAgent/build/win/verify
+            CompanyAgent/build/win/selftest.log
+            !CompanyAgent/build/win/verify/pkg*/**
+          retention-days: 30
+
+  tests:
+    name: 在 Windows 上跑全部测试
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: CompanyAgent
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: CompanyAgent/setup/requirements-*.txt
+      - name: 装依赖
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -m playwright install chromium
+      - name: 后端测试
+        run: python tests\run_all.py --details 150
+      - name: 界面测试
+        if: always()
+        run: |
+          node tests/ui_test.mjs
+          node tests/theme_test.mjs
+      - name: 留下测试输出
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: CompanyAgent/tests/results/run
+          retention-days: 14
+
+  release:
+    name: 发布安装包
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+          path: dist
+      - name: 发到 Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Windows 10 / 11（64 位）安装包。自带运行环境，不用另装 Python，不用管理员权限。
+
+          - 双击安装，开始菜单和桌面各有一个图标。
+          - 本单位的模型地址：把 `site.json` 和安装包放在同一个文件夹里，安装时自动带进去（样例见仓库里的 `site.example.json`）。
+          - 升级：直接装新版本。卸载：在"设置 → 应用"里卸载。聊天记录和设置都不会被动。
+          - 安装包没有数字签名，从浏览器下载后第一次运行时 Windows 可能会提示"已保护你的电脑"，点"更多信息 → 仍要运行"。
+
+          怎么发给同事、常见问题：仓库里的 `docs/安装到公司电脑.md`。
+          NOTES
+          gh release create "$TAG" dist/*.exe dist/SHA256.txt --repo "$GITHUB_REPOSITORY" --title "CompanyAgent ${TAG#v}（Windows）" --notes-file notes.md

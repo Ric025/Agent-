@@ -590,6 +590,8 @@ class Vector(KBEnv):
 
     def setUp(self):
         super().setUp()
+        # 这一组断言覆盖 numpy/SQLite 的维数和组件缺失；Chroma 在 test_lg_kb 中实测。
+        self.e.cfg.update({"kb": {"engine": "builtin"}})
         self.add("住宿.txt", "出差住宿：总监级每晚不超过 800 元。")
         self.add("交通.txt", "交通工具：总监可乘坐飞机经济舱。")
         self.add("会议.txt", "会议纪要要在三天内发出。")
@@ -806,7 +808,7 @@ class ApiModesKB(ApiCase):
         wid = self.e.ws["id"]
         st, s = self.req("GET", "/api/state")
         self.assertEqual([m["id"] for m in s["modes"]], ["cariai", "hspace"])
-        self.assertEqual(set(s["modes"][1]), {"id", "name", "tagline", "prompt_line", "placeholder"})
+        self.assertEqual(set(s["modes"][1]), {"id", "name", "tagline", "prompt_line", "placeholder", "intro", "basis", "examples"})
         self.assertEqual(s["modes"][1]["prompt_line"], "想查什么？")
         self.assertIn("semantic_search", s["features"])
         st, h = self.req("POST", "/api/sessions", {"workspace_id": wid, "mode": "hspace"})
@@ -895,6 +897,7 @@ class ApiModesKB(ApiCase):
         self.assertEqual(self.req("GET", "/api/libraries")[1], [])
 
     def test_settings_and_capabilities(self):
+        self.e.cfg.update({"kb": {"engine": "builtin"}})
         fake = FakeEmbedding()
         try:
             st, _ = self.req("POST", "/api/settings", {"embedding": {"engine": "openai", "base_url": fake.base_url, "model": "m",

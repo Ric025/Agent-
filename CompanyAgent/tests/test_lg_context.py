@@ -16,6 +16,101 @@ def is_summary_call(messages):
 
 @unittest.skipUnless(HAS_LG, LG_SKIP)
 class LGCompression(Case):
+    def _big_reads(self, summary_reply, n=6):
+        """一轮里读 n 份大文件（每份结果约 2000 token），对话部分只留约 9000 token：读到第五份左右必须压缩。"""
+        state = {"n": 0, "inputs": []}
+
+        def fn(messages, tools):
+            if is_summary_call(messages):
+                state["inputs"].append(messages[0]["content"])
+                return summary_reply
+            if state["n"] < n:
+                state["n"] += 1
+                return tc(("read_file", {"path": "a%d.txt" % state["n"]}))
+            return {"content": "读完了"}
+        e = self.lg_env([fn] * 60)
+        for i in range(1, n + 1):
+            e.write("a%d.txt" % i, ("第%d份 季度数据。" % i) * 330)
+        sid = e.new_session()
+        from agent.lg.kernel import TaskKernel
+        fixed = TaskKernel(e.rt.lg, sid).fixed_tokens()
+        e.rt.cfg.update({"model": {"context_window": fixed + 9000 + 1024 + 512, "max_output": 512}})
+        e.rt.send_message(sid, "把 a1 到 a6 各读一遍，告诉我哪份金额最大（暗号：蓝鲸）")
+        self.assertTrue(e.rt.wait_idle(sid, 30))
+        self.assertEqual(e.status(sid), "done")
+        return e, sid, state
+
+    def test_big_results_do_not_lose_the_question(self):
+        """2026-12-01：一轮里工具结果很大（网页、长文件）时，官方中间件只把最后 4000 token 给摘要模型、还要从用户发言开始，
+        裁完是空的——摘要模型没被调用，摘要成了 "Previous conversation was too long to summarize."，用户的问题也没了。
+        现在：摘要模型拿到整段过程（每条结果截到 1200 字），里面有用户的问题；摘要后面附上用户的原话。"""
+        e, sid, state = self._big_reads({"content": "摘要：已读了前几份，都是季度数据。"})
+        sums = e.events(sid, ("summary",))
+        self.assertTrue(sums)
+        self.assertEqual(len(state["inputs"]), len(sums))                       # 每次压缩都真的问了摘要模型
+        for text in state["inputs"]:
+            self.assertIn("用户：把 a1 到 a6 各读一遍，告诉我哪份金额最大（暗号：蓝鲸）", text)
+            self.assertIn("助手调用工具 read_file：", text)
+            self.assertIn("工具结果（read_file，成功）：", text)
+            self.assertIn("……（已截断）", text)                                 # 大结果只留开头
+            self.assertLess(context.estimate_text(text), 6000)
+        for ev in sums:
+            self.assertNotIn("too long to summarize", ev["payload"]["text"])
+            self.assertIn("摘要：已读了前几份", ev["payload"]["text"])
+            self.assertIn(context.PIN_HEAD + "把 a1 到 a6 各读一遍，告诉我哪份金额最大（暗号：蓝鲸）", ev["payload"]["text"])
+        last = [c for c in e.mock.calls if not is_summary_call(c)][-1]
+        self.assertTrue(any("暗号：蓝鲸" in str(m.get("content")) for m in last))   # 压缩之后的请求里还有用户的问题
+
+    def test_summary_model_down_falls_back_to_a_list(self):
+        """摘要模型出错：不让任务停在这儿，用"用户说过的话、用过的工具"的清单兜底（和旧内核一样）。"""
+        e, sid, state = self._big_reads({"error": "连不上", "kind": "unreachable"})
+        sums = e.events(sid, ("summary",))
+        self.assertTrue(sums)
+        self.assertIn("用户说过的话：", sums[-1]["payload"]["text"])
+        self.assertIn("暗号：蓝鲸", sums[-1]["payload"]["text"])
+        self.assertIn("用过的工具：read_file", sums[-1]["payload"]["text"])
+
+    def test_old_page_views_are_counted_as_sent(self):
+        """更早的网页结果发给模型时只有一行，数 token 时也按一行数。原来按检查点里的全文数：
+        看过四五次网页就以为满了，刚做几步就开始压缩（2026-12-01 用户截图里的"较早的过程已整理成摘要"）。"""
+        from agent.tools import REGISTRY
+        from agent import pageview
+        body = lambda i: "看了页面。\n" + pageview.wrap(["页面：第%d次" % i, "网址：u"], ["- button \"按钮%d\" [ref=e%d]" % (j, j) for j in range(260)])   # noqa: E731
+        script = [tc(("browser_look", {}))] * 8 + [{"content": "好"}]
+        e = self.lg_env(script, mode="full", tools={"loop_guard": 0, "lazy": "off"})
+        orig = REGISTRY["browser_look"].handler
+        n = {"i": 0}
+
+        def fake(ctx, **kw):
+            n["i"] += 1
+            return body(n["i"])
+        REGISTRY["browser_look"].handler = fake
+        try:
+            sid = e.new_session()
+            from agent.lg.kernel import TaskKernel
+            from agent import capability
+            if not capability.get(e.rt).ok("browser"):
+                self.skipTest("这台电脑上操作网页不可用")
+            fixed = TaskKernel(e.rt.lg, sid).fixed_tokens()
+            one = context.estimate_text(body(1))
+            window = 16384                                            # 操作网页要求的最小窗口
+            budget = window - 512 - 1024 - fixed                      # 对话部分的预算
+            self.assertLess(one * 2, budget)                          # 装得下一份全文加几行
+            self.assertGreater(one * 8, budget * 1.5)                 # 八份全文远远装不下：按全文数一定会压缩
+            e.rt.cfg.update({"model": {"context_window": window, "max_output": 512}})
+            if not capability.get(e.rt).ok("browser"):
+                self.skipTest("这台电脑上操作网页不可用")
+            e.rt.send_message(sid, "看八次")
+            self.assertTrue(e.rt.wait_idle(sid, 30))
+        finally:
+            REGISTRY["browser_look"].handler = orig
+        self.assertEqual(e.status(sid), "done")
+        self.assertEqual(n["i"], 8)
+        self.assertFalse(e.events(sid, ("summary",)))                 # 八次都看完了，没有压缩
+        last = e.mock.calls[-1]
+        self.assertTrue(any("看八次" in str(m.get("content")) for m in last))
+        self.assertEqual(sum(1 for m in last if m["role"] == "tool" and pageview.DATA_BEGIN in (m["content"] or "")), 1)
+
     def test_compress_when_over_budget(self):
         state = {"n": 0, "summaries": 0}
 
