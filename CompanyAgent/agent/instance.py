@@ -261,17 +261,19 @@ def profile_pids(profile_dir, procs=None):
         if rest.startswith('"'):
             val = rest[1:].split('"', 1)[0]
         else:
-            # 路径里可能有空格：往后一段一段试，直到是这个目录
+            # 路径里可能有空格：往后一段一段试，直到是这个目录。
+            # Windows 上路径有空格时，整个参数会被引号包起来（"--user-data-dir=C:\Users\Zhang San\…"），
+            # 所以每一段试的时候把末尾的引号去掉（版本 32：用户名带空格的电脑上，原来认不出浏览器的主进程）
             words, val, got = rest.split(" "), "", False
             for w in words:
                 val = (val + " " + w) if val else w
-                if _same_dir(val, profile_dir):
-                    got = True
+                if _same_dir(val.rstrip('"'), profile_dir):
+                    val, got = val.rstrip('"'), True
                     break
                 if w.startswith("--"):
                     break
             if not got:
-                val = words[0] if words else ""
+                val = (words[0] if words else "").rstrip('"')
         if val and _same_dir(val, profile_dir):
             out.append(pid)
     return out

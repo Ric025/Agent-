@@ -135,8 +135,9 @@ class Api:
 def window_processes(home):
     """用着应用窗口那个资料目录的浏览器进程数。"""
     prof = os.path.join(home, "app-window", "profile")
-    out = ps("(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('%s') } | Measure-Object).Count"
-             % prof.replace("'", "''"))
+    # 只数浏览器：查的这条 powershell 命令自己的命令行里也有这个路径
+    out = ps("(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(msedge|chrome)' -and $_.CommandLine -and "
+             "$_.CommandLine.Contains('%s') } | Measure-Object).Count" % prof.replace("'", "''"))
     try:
         return int(out)
     except ValueError:
@@ -293,7 +294,8 @@ def main(argv=None):
         pid2 = api.base()[0]
 
         # ---- 5b. 数据目录的路径里有中文和空格（用户名是中文的电脑上就是这样） ----
-        cn_home = os.path.join(out, "中文 目录", "数据")
+        cn_home = os.path.join(os.path.dirname(out), "verify-data", "中文 目录", "数据")       # 不放在 out 里：out 要整个上传
+        shutil.rmtree(os.path.dirname(os.path.dirname(cn_home)), ignore_errors=True)
         subprocess.Popen([pyw, "-X", "utf8", "-m", "agent", "--app", "--home", cn_home], cwd=os.path.join(app, "app"))
         api_cn = Api(cn_home)
         c.ok("数据目录的路径里有中文和空格：能启动", bool(wait(api_cn.state, 180)), cn_home)
@@ -312,7 +314,8 @@ def main(argv=None):
         unins = os.path.join(app, "unins000.exe")
         r = subprocess.run([unins] + SILENT + ["/LOG=" + os.path.join(out, "uninstall.log")], timeout=600)
         gone = wait(lambda: not os.path.exists(os.path.join(app, "runtime")) and not os.path.exists(os.path.join(app, "app")), 60)
-        c.ok("卸载成功", r.returncode == 0 and gone, "退出码 %s；留下的：%s" % (r.returncode, os.listdir(app) if os.path.isdir(app) else "没有"))
+        c.ok("卸载成功", r.returncode == 0 and gone, "退出码 %s" % r.returncode)
+        c.ok("安装目录整个没了", wait(lambda: not os.path.exists(app), 60), os.listdir(app) if os.path.isdir(app) else "")
         c.ok("卸载前程序被请退出了", not pid2 or not alive(pid2))
         c.ok("图标都没了", not os.path.exists(start_menu) and not os.path.exists(desktop))
         c.ok("聊天记录和设置还在（卸载不动数据目录）", os.path.isfile(os.path.join(home, "ledger.db")), home)

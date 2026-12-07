@@ -273,6 +273,15 @@ def self_test(rt, stage, version):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def biggest(site, top=15):
+    """依赖里最占地方的几个：[(MB, 名字)]。安装包大了的时候看是谁。"""
+    rows = []
+    for name in os.listdir(site):
+        p = os.path.join(site, name)
+        rows.append((tree_size(p)[1] if os.path.isdir(p) else os.path.getsize(p), name))
+    return [(round(b / 1024 / 1024), n) for b, n in sorted(rows, reverse=True)[:top]]
+
+
 def tree_size(path):
     n = b = 0
     for d, _, files in os.walk(path):
@@ -329,6 +338,7 @@ def main(argv=None):
     precompile(rt, stage)
     n, b = tree_size(stage)
     say("要装的文件：%d 个，%.0f MB" % (n, b / 1024 / 1024))
+    say("最占地方的依赖（MB）：" + "，".join("%s %d" % (name, mb) for mb, name in biggest(os.path.join(rt, "Lib", "site-packages"))))
     if not a.no_self_test:
         say("== 4/5 自检")
         self_test(rt, stage, version)

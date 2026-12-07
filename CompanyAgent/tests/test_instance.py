@@ -54,6 +54,25 @@ class Pure(unittest.TestCase):
         self.assertFalse(instance.is_agent("python3 -m http.server"))
         self.assertFalse(instance.is_agent(""))
 
+    def test_profile_pids_with_spaces_and_quotes(self):
+        """路径里有空格时，命令行里的写法有三种，都要认得出；别的资料目录不能认错。"""
+        d = tempfile.mkdtemp(prefix="ca inst 空格 ")
+        self.addCleanup(shutil.rmtree, d, True)
+        prof = os.path.join(d, "app-window", "profile")
+        os.makedirs(prof)
+        other = os.path.join(d, "app-window", "profile2")
+        procs = [
+            (11, 'chrome --user-data-dir=%s --no-first-run' % prof),                 # 不加引号（macOS、Linux）
+            (12, 'msedge.exe --type=renderer --user-data-dir="%s" --lang=zh-CN' % prof),   # 只把值引起来（浏览器自己起的子进程）
+            (13, '"C:\\Edge\\msedge.exe" --app=http://127.0.0.1:1/ "--user-data-dir=%s" --no-first-run' % prof),   # 整个参数引起来（Windows 上本程序起的主进程）
+            (14, '"C:\\Edge\\msedge.exe" "--user-data-dir=%s"' % prof),                # 同上，后面没有别的参数
+            (21, 'chrome --user-data-dir=%s --no-first-run' % other),
+            (22, 'msedge.exe "--user-data-dir=%s" --no-first-run' % other),
+            (23, 'python -m agent --home %s' % d),
+        ]
+        self.assertEqual(instance.profile_pids(prof, procs), [11, 12, 13, 14])
+        self.assertEqual(instance.profile_pids(other, procs), [21, 22])
+
     def test_is_lock_error(self):
         self.assertTrue(instance.is_lock_error("ERROR:process_singleton_posix.cc:349] Failed to create /x/SingletonLock: File exists (17)"))
         self.assertTrue(instance.is_lock_error("Failed to create a ProcessSingleton for your profile directory."))

@@ -20,6 +20,10 @@ start.bat
 
 **再启动一次就是重启**：上一次启动的还开着时，新的这次会先请它退出（它会把自己开的浏览器关好），再接着启动。同一个数据目录同时只跑一个。
 
+**发给同事用：不走上面这一套，用安装包**（版本 32，Windows）。`CompanyAgent-Setup-版本号.exe` 自带 Python 和全部依赖，
+双击安装、不用管理员权限；点图标出一个独立的窗口，不经过终端。怎么下载、怎么带上本单位的模型地址、常见问题：
+[`docs/安装到公司电脑.md`](docs/安装到公司电脑.md)。想在自己电脑上先看看装成 app 的样子：`bash start.sh --app`。
+
 启动后终端会打印一个地址，形如 `http://127.0.0.1:8765/?t=一串字符`，并自动用浏览器打开。
 **一定要用这个带 `?t=` 的地址打开**，它里面有本次启动生成的令牌；没有令牌的页面会提示“请用启动时打印的地址打开”。
 
@@ -31,6 +35,8 @@ start.bat
 | `--port 8765` | 端口；被占用时自动往后找 |
 | `--home 目录` | 数据目录，默认 `~/.companyagent`（Windows 为 `%LOCALAPPDATA%\CompanyAgent`） |
 | `--no-open` | 不自动打开浏览器 |
+| `--app` | 装成 app 的用法（安装包的图标就是它）：独立窗口、先出启动页；已经开着时只把窗口叫出来，**不重启**；窗口关了、又没事做，10 分钟后自己退出 |
+| `--stop` | 请正在运行的程序退出，然后结束（安装包升级、卸载之前用） |
 | `--setup` | 先重新检查、重新安装一遍，再启动（装坏了、换了网络以后用） |
 | `--no-setup` | 这次跳过自动安装，直接启动 |
 | `--check` | 只检查电脑和环境、打印结果，不安装也不启动 |
@@ -305,6 +311,8 @@ CompanyAgent/
     requirements-core.txt        必需的依赖
     requirements-extra.txt       可选的依赖（操作网页、向量库）
     mirror.env.example           公司代理、内部软件源的配置样例
+    windows/                     做 Windows 安装包（版本 32，docs/安装到公司电脑.md）：
+                                 build.py 做包 · installer.iss 安装脚本 · verify.py 在 Windows 上装一遍验证 · app.ico 图标
   .venv/                 自动安装建的虚拟环境（装好后才有）
   .tools/                自动下载的 Python、uv 和安装状态（需要时才有）
   agent/                 运行时（Python）
@@ -321,10 +329,11 @@ CompanyAgent/
     hooks.py             钩子：到了固定的时机运行用户配置的命令（docs/钩子.md）
     msgqueue.py          消息排队：这一轮没做完时又发来的话先排着；插话（docs/进度和排队.md）
     instance.py          同一个数据目录只跑一个；起浏览器前清掉上一次留下的浏览器进程和锁（docs/操控电脑.md 9.9）
+    appwin.py            装成 app 用（--app）：独立窗口、启动页、再点图标不重启、没人用时自己退出（docs/安装到公司电脑.md）
     api_*.py             后加的接口，各在自己的模块里（server.py 末尾载入）
     tools/               工具：文件、Office、资料库、计算、记忆、计划、定时、技能
     templates.json       新任务页上按岗位分组的示例任务（每条带 mode）
-  ui/                    界面：index.html、app.css、app.js（不用框架，不引外部资源）
+  ui/                    界面：index.html、app.css、app.js（不用框架，不引外部资源）；starting.html 是装成 app 时的启动页
   skills/                内置技能，每个一个文件夹加一份 SKILL.md
   examples/hooks/        钩子的例子脚本（通知、锁文件、检查 Excel、归档）
   tests/                 测试；tests/realmodel/ 是真实模型探测脚本
@@ -427,6 +436,7 @@ CompanyAgent/
 ```bash
 cd CompanyAgent
 python3 -m unittest discover -s tests -v     # 运行时和接口（用假模型，不需要网络）；没装 LangChain 时新内核的测试显示为跳过，没装 playwright 时操作网页的测试跳过
+python3 tests/run_all.py                     # 同上，一个文件一个进程、几个同时跑，快得多；Windows 上也用它（GitHub 的构建机每次都跑）
 bash tests/run_lg_tests.sh                   # 新内核：自动安装（同启动时那套）、逐项自检、跑全部测试，结果在 tests/results/lg_run.txt
 node --check ui/app.js && node tests/ui_test.mjs   # 界面：Markdown 安全渲染、事件归并等纯函数
 node tests/theme_test.mjs                    # 主题：十套配色的变量齐全、对比度达标

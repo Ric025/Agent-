@@ -50,7 +50,8 @@ class RestartInBrowser(unittest.TestCase):
     def setUp(self):
         from playwright.sync_api import sync_playwright
 
-        tmp = tempfile.TemporaryDirectory()
+        # ignore_cleanup_errors：Windows 上浏览器刚退出时资料目录里的文件还占着，删不掉不算这个测试没过
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name) / "data"
         self.workspace = Path(tmp.name) / "工作区"
@@ -85,7 +86,7 @@ class RestartInBrowser(unittest.TestCase):
             except (OSError, ValueError):
                 return False
 
-        app_port = wait_until(port, 20)
+        app_port = wait_until(port, 60)             # Windows 构建机上程序起得慢（杀毒软件要扫一遍）
         self.assertTrue(app_port, "临时应用没有启动")
         self.token = (self.home / "token").read_text().strip()
         self.base = "http://127.0.0.1:%d" % app_port
@@ -254,7 +255,7 @@ class RestartInBrowser(unittest.TestCase):
                          "browser": {"enabled": True, "allow_local": True, "allowed_domains": ["127.0.0.1"]}})
         self.start_app()
         self.submit(tasks[0], "home")
-        self.assertTrue(before_handoff.wait(20), "模型没有到达人工接管之前的步骤")
+        self.assertTrue(before_handoff.wait(60), "模型没有到达人工接管之前的步骤")
         sid, = [s["id"] for s in self.api("GET", "/api/sessions")]
         path = "/api/sessions/" + sid
         state_path = "/api/browser/state?session_id=" + sid
