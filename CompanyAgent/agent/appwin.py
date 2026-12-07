@@ -191,8 +191,9 @@ def find_browser():
 
 
 def window_args(exe, url, home, size=WINDOW_SIZE):
+    # --disable-features=Translate：系统语言不是中文的电脑上，浏览器每次都会弹"要不要翻译这个页面"
     return [exe, "--app=" + url, "--user-data-dir=" + profile_dir(home), "--no-first-run", "--no-default-browser-check",
-            "--window-size=%d,%d" % size]
+            "--disable-features=Translate", "--window-size=%d,%d" % size]
 
 
 def open_window(home, url, finder=find_browser, popen=subprocess.Popen):

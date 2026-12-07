@@ -109,6 +109,7 @@ class Window(Tmp):
         self.assertTrue(prof[0].split("=", 1)[1].startswith(os.path.join(self.home, appwin.DIR)))
         self.assertNotIn("browser-profile", prof[0])
         self.assertIn("--no-first-run", args)
+        self.assertIn("--disable-features=Translate", args)                  # 英文系统上不弹"要不要翻译这个页面"
 
     def test_open_window_records_pid(self):
         seen = {}

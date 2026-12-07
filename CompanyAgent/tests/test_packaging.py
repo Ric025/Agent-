@@ -322,6 +322,12 @@ class Docs(unittest.TestCase):
                      r"%LOCALAPPDATA%\CompanyAgent", "app.log", "setup\\windows\\build.py"):
             self.assertIn(must, t)
 
+    def test_scripts_compile(self):
+        """这几个脚本只在 Windows 上运行，平时的测试跑不到它们：至少保证语法没错。"""
+        for name in ("build.py", "verify.py", "make_icon.py"):
+            compile(read("setup", "windows", name), name, "exec")
+        compile(read("tests", "run_all.py"), "run_all.py", "exec")
+
     def test_verify_refuses_used_machine(self):
         src = read("setup", "windows", "verify.py")
         self.assertIn("os.path.exists(app) or os.path.exists(home)", src)   # 装过、用过的电脑上不跑：它会真的卸载

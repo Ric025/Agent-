@@ -46,7 +46,7 @@ jobs:
       - name: 装、点图标、聊一句、升级、卸载
         run: |
           python -m pip install --disable-pip-version-check -q pillow
-          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME"
+          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME" --embed-screens
       - name: 留下安装包
         uses: actions/upload-artifact@v4
         with:

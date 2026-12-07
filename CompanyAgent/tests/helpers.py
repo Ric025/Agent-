@@ -59,7 +59,8 @@ class Env:
     def status(self, sid):
         return self.rt.store.session(sid)["status"]
 
-    def wait_status(self, sid, *statuses, timeout=5.0):
+    def wait_status(self, sid, *statuses, timeout=20.0):
+        # 到了就马上返回；20 秒是给慢机器留的（Windows 构建机上磁盘慢，5 秒有时不够）
         ok = wait_until(lambda: self.status(sid) in statuses, timeout)
         return ok
 

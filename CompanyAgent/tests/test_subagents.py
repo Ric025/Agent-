@@ -68,7 +68,7 @@ class ParallelMixin:
         return r, json.loads(r["content"]) if r.get("ok") else r["content"]
 
     def test_three_at_once(self):
-        brain = Brain(TASKS, delay=1.0)
+        brain = Brain(TASKS, delay=0.5)
         e = self.make(brain)
         sid = e.new_session()
         t0 = time.time()
@@ -83,7 +83,11 @@ class ParallelMixin:
         self.assertEqual([x["report"] for x in body["reports"]], ["子任务甲的结论", "子任务乙的结论", "子任务丙的结论"])
         self.assertNotIn("note", body)
         self.assertEqual(brain.peak, 3)                                               # 三个同时在跑
-        self.assertLess(took, 2.6)                                                    # 一个一个来要 3 秒以上（留的余量给慢机器）
+        # 三段"在等模型"的时间互相重叠：最晚开始的那个，开始时最早结束的还没结束。
+        # （原来比的是总共用了多久，Windows 构建机上磁盘慢，账本和检查点写得久，总时间说明不了问题）
+        spans = [brain.spans[t[:4]] for t in TASKS]
+        self.assertLess(max(s[0] for s in spans), min(s[1] for s in spans))
+        self.assertLess(took, 25)
         subs = e.rt.store.q("SELECT id, kind, status FROM sessions WHERE parent_id=?", (sid,))
         self.assertEqual(sorted((s["kind"], s["status"]) for s in subs), [("sub", "done")] * 3)
         self.assertEqual(e.events(sid, ("assistant_message",))[-1]["payload"]["content"], "汇总好了")

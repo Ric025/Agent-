@@ -60,15 +60,44 @@ def shortcut(path):
         return {}
 
 
+SHOTS = []
+
+
 def screenshot(out, name):
     try:
         from PIL import ImageGrab
         p = os.path.join(out, name + ".png")
         ImageGrab.grab(all_screens=True).save(p)
+        SHOTS.append(p)
         return p
     except Exception as e:
         print(" 截图没成：%s" % e, flush=True)
         return None
+
+
+def print_screens(width=1200, quality=55):
+    """把截图缩小后按 base64 打印到输出里（--embed-screens）。构建机上的截图是作为附件留下的，
+    要登录 GitHub 才能下载；打印在日志里，看日志的人（和工具）不用下载附件也能看到。"""
+    import base64, io
+    from PIL import Image
+    for p in SHOTS:
+        try:
+            im = Image.open(p).convert("RGB")
+            if im.width > width:
+                im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=quality, optimize=True)
+            b = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as e:
+            print(" 截图 %s 打印不了：%s" % (p, e), flush=True)
+            continue
+        name = os.path.splitext(os.path.basename(p))[0]
+        print("::group::截图 %s（%d KB）" % (name, len(buf.getvalue()) // 1024))
+        print("@@SCREEN %s" % name)
+        for i in range(0, len(b), 3000):
+            print(b[i:i + 3000])
+        print("@@END")
+        print("::endgroup::", flush=True)
 
 
 def alive(pid):
@@ -175,6 +204,7 @@ def main(argv=None):
     ap.add_argument("installer")
     ap.add_argument("--name", default="CompanyAgent")
     ap.add_argument("--out", default=os.path.join(ROOT, "build", "win", "verify"))
+    ap.add_argument("--embed-screens", action="store_true", help="把截图缩小后打印到输出里")
     a = ap.parse_args(argv)
     if os.name != "nt":
         print("这个脚本要在 Windows 上运行。")
@@ -264,8 +294,10 @@ def main(argv=None):
         os.startfile(start_menu)
         time.sleep(8)
         c.ok("再点一次图标，程序没有重启", api.base()[0] == pid1 and alive(pid1), "进程 %s → %s" % (pid1, api.base()[0]))
-        c.ok("没有多开一个窗口", len(window_titles(home)) == 1 and window_processes(home) <= n_before + 1,
+        mine = [x for x in window_titles(home) if "安装检查" in x]            # 只数界面的窗口（浏览器自己弹的小气泡不算）
+        c.ok("没有多开一个窗口", len(mine) == 1 and window_processes(home) <= n_before + 1,
              "窗口 %s，浏览器进程 %s → %s" % (window_titles(home), n_before, window_processes(home)))
+        c.ok("浏览器没有弹「要不要翻译这个页面」", not [x for x in window_titles(home) if "ranslat" in x or "翻译" in x], window_titles(home))
         screenshot(out, "4-再点一次图标")
         log_text = ""
         try:
@@ -338,6 +370,8 @@ def main(argv=None):
         except OSError:
             pass
         c.save()
+    if a.embed_screens:
+        print_screens()
     bad = c.failed()
     print("\n%d 项检查，%d 项没通过。" % (len([r for r in c.rows if not r.get("note")]), len(bad)), flush=True)
     return 1 if bad else 0
