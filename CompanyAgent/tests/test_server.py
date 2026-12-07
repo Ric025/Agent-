@@ -58,7 +58,8 @@ class Api(Case):
         st, body = self.req("GET", "/api/nope")
         self.assertEqual((st, "error" in body), (404, True))
         mode = stat.S_IMODE(os.stat(os.path.join(self.e.home, "token")).st_mode)
-        self.assertEqual(mode, 0o600)
+        if os.name == "posix":                                             # Windows 没有这种权限位，靠用户目录本身的权限
+            self.assertEqual(mode, 0o600)
         with open(os.path.join(self.e.home, "token")) as f:
             self.assertEqual(f.read(), self.tok)
 

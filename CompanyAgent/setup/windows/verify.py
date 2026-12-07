@@ -44,7 +44,8 @@ class Check:
 def ps(script, timeout=60):
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                         "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; " + script],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                       env={k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"})      # 见 build.py 的 check_signature
     return r.stdout.decode("utf-8", "replace").strip()
 
 
@@ -290,6 +291,22 @@ def main(argv=None):
         time.sleep(5)
         screenshot(out, "5-升级后")
         pid2 = api.base()[0]
+
+        # ---- 5b. 数据目录的路径里有中文和空格（用户名是中文的电脑上就是这样） ----
+        cn_home = os.path.join(out, "中文 目录", "数据")
+        subprocess.Popen([pyw, "-X", "utf8", "-m", "agent", "--app", "--home", cn_home], cwd=os.path.join(app, "app"))
+        api_cn = Api(cn_home)
+        c.ok("数据目录的路径里有中文和空格：能启动", bool(wait(api_cn.state, 180)), cn_home)
+        c.ok("数据目录的路径里有中文和空格：窗口开了、进到了界面",
+             wait(lambda: any("安装检查" in x for x in window_titles(cn_home)), 30), window_titles(cn_home))
+        screenshot(out, "5b-中文路径")
+        r = subprocess.run([pyw, "-X", "utf8", "-m", "agent", "--stop", "--home", cn_home], cwd=os.path.join(app, "app"), timeout=120)
+        c.ok("数据目录的路径里有中文和空格：退出时窗口跟着关了", r.returncode == 0 and wait(lambda: window_processes(cn_home) == 0, 30),
+             "退出码 %s，浏览器进程 %s" % (r.returncode, window_processes(cn_home)))
+        try:
+            shutil.copy2(os.path.join(cn_home, "logs", "app.log"), os.path.join(out, "app-cn.log"))
+        except OSError:
+            pass
 
         # ---- 6. 卸载 ----
         unins = os.path.join(app, "unins000.exe")

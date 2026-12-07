@@ -75,7 +75,7 @@ class Env:
     def write(self, rel, text):
         p = os.path.join(self.root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
+        with open(p, "w", encoding="utf-8", newline="") as f:      # newline=""：Windows 上也原样写，不把 \n 换成 \r\n
             f.write(text)
         return p
 

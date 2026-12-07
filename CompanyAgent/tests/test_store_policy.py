@@ -67,7 +67,8 @@ class Ledger(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
         os.chmod(self.tmp, 0o755)
         self.assertEqual(data_dir(self.tmp), self.tmp)                         # 已有目录不改权限
-        self.assertEqual(stat.S_IMODE(os.stat(self.tmp).st_mode), 0o755)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.tmp).st_mode), 0o755)
 
     def test_reopen_persists(self):
         sid = self.st.add_session(self.ws["id"])["id"]

@@ -66,9 +66,20 @@ def _zombie(pid):
     return _run(["ps", "-o", "stat=", "-p", str(pid)], 4).strip().startswith("Z")
 
 
+PS_UTF8 = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; "      # 放在 powershell 命令的最前面
+
+
+def ps_env():
+    """调用 Windows 自带的 powershell（5.1）时用的环境变量：去掉 PSModulePath。
+    从 PowerShell 7 的窗口里启动本程序时，这个变量指向的是 7 的模块目录，自带的 5.1 拿着它连自己的基本命令
+    （Get-CimInstance、Get-AuthenticodeSignature）都加载不了。去掉之后它用自己默认的位置。只影响这一次调用。"""
+    return {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+
+
 def _run(cmd, timeout=8):
     try:
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        kw = {"env": ps_env()} if WINDOWS and os.path.basename(str(cmd[0])).lower().startswith("powershell") else {}
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, **kw)
         return r.stdout.decode("utf-8", "replace")
     except Exception:
         return ""
@@ -78,7 +89,8 @@ def processes():
     """[(pid, 命令行)]。拿不到时返回空列表（那就只按锁文件判断）。"""
     out = []
     if WINDOWS:
-        text = _run(["powershell", "-NoProfile", "-Command",
+        # 输出按 UTF-8：不设的话是系统的旧编码，路径里有中文（比如用户名是中文）时命令行读出来是乱的，认不出资料目录
+        text = _run(["powershell", "-NoProfile", "-Command", PS_UTF8 +
                      "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"], 15)
         sep = "\t"
     else:

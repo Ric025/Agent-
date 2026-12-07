@@ -11,7 +11,8 @@ CMD_TIMEOUT = 20
 
 def _run(cmd, timeout=CMD_TIMEOUT):
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+        from ..instance import ps_env       # 从 PowerShell 7 的窗口里启动时，自带的 powershell 要去掉 PSModulePath 才加载得了命令
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=ps_env(),
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -125,7 +126,8 @@ def _mac(info):
 
 # ---------------- Windows ----------------
 
-WIN_PS = ("$ErrorActionPreference='SilentlyContinue';"
+WIN_PS = ("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false;"      # 中文系统上显卡、系统名里有中文
+          "$ErrorActionPreference='SilentlyContinue';"
           "$o=[ordered]@{};"
           "$c=Get-CimInstance Win32_ComputerSystem; $o.maker=$c.Manufacturer; $o.model=$c.Model; $o.mem=$c.TotalPhysicalMemory;"
           "$o.cpu=@(Get-CimInstance Win32_Processor | ForEach-Object { $_.Name.Trim() });"

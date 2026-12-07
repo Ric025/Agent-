@@ -194,8 +194,8 @@ class LearnMixin:
         e = self.make([tc(("skill_load", {"name": "my-way"}))] + steps(5) + [{"content": "对完了"}], fix)
         skmod.save_skill(e.rt.skills, e.cfg.home, "my-way", "对账的做法", BODY, by="user")
         sid = e.start("照老办法对一遍")
-        self.assertTrue(e.wait_status(sid, "done"))
-        self.assertTrue(wait_until(lambda: "空格去掉" in e.rt.skills.get("my-way")["body"], 10))
+        self.assertTrue(e.wait_status(sid, "done", timeout=30))             # 七轮模型调用；Windows 构建机上 5 秒不够
+        self.assertTrue(wait_until(lambda: "空格去掉" in e.rt.skills.get("my-way")["body"], 20))
         self.wait(e)
         ev = e.events(sid, ("skill",))[-1]["payload"]
         self.assertEqual((ev["name"], ev.get("patched"), ev["learned"]), ("my-way", True, True))

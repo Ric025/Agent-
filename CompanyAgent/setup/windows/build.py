@@ -165,7 +165,9 @@ def check_signature(path):
     """核对数字签名：必须有效，而且是 Python 软件基金会签的。"""
     ps = ("$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
           "Write-Output ($s.Status.ToString() + '|' + $s.SignerCertificate.Subject)") % path.replace("'", "''")
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # 去掉 PSModulePath：从 PowerShell 7 里运行这个脚本时，自带的 powershell 5.1 拿着 7 的模块目录加载不了这个命令
+    env = {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     out = r.stdout.decode("utf-8", "replace").strip()
     status, _, subject = out.partition("|")
     if status != "Valid" or SIGNER not in subject:

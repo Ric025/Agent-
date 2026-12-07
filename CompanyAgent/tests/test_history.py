@@ -1,6 +1,6 @@
 """历史回忆（docs/记忆设计.md 4.2、4.3）：msg_fts 索引、启动回填、session_search 工具、/api/search 的底层检索。"""
 from __future__ import annotations
-import json, unittest
+import json, time, unittest
 from helpers import Case
 from agent.tools import REGISTRY, ToolError
 from agent.tools import history
@@ -71,8 +71,11 @@ class History(Case):
 
     def test_snippet_and_limits(self):
         long = "开头" + "很长的内容" * 100 + "关键字在这里" + "后面的内容" * 100
-        sids = [self.task("任务%d" % i, ("u", long), ("u", "关键字在这里 第二条"), ("u", "关键字在这里 第三条"),
-                          ("u", "关键字在这里 第四条")) for i in range(7)]
+        sids = []
+        for i in range(7):
+            sids.append(self.task("任务%d" % i, ("u", long), ("u", "关键字在这里 第二条"), ("u", "关键字在这里 第三条"),
+                                  ("u", "关键字在这里 第四条")))
+            time.sleep(0.03)          # Windows 的时钟一格十几毫秒：连着建的任务"更新时间"会一样，先后就分不出来了
         cur = self.task("当前", ("u", "查一下"))
         r = self.call(cur, query="关键字在这里")
         self.assertEqual(len(r["hits"]), 5)                                    # 最多 5 个任务

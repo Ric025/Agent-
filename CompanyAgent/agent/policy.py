@@ -146,4 +146,7 @@ def resolve(root, rel, write=False):
 
 
 def relpath(root, path):
-    return os.path.relpath(path, os.path.realpath(root)).replace("\\", "/")
+    """path 相对工作区的写法，分隔符一律用正斜杠（给模型和界面看的）。
+    两边都先化成真实路径再算：工作区的路径里有符号链接（macOS 的 /tmp、/var）、Windows 的短文件名（RUNNER~1）时，
+    只化一边会算出一串 ../../ 来（版本 32 在 Windows 上第一次跑测试时发现）。"""
+    return os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace("\\", "/")

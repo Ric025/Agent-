@@ -1,6 +1,6 @@
 """长期记忆（docs/记忆设计.md 第 2、3 节）：agent/memory.py 的全部规则、旧表迁移、系统提示里的样子。"""
 from __future__ import annotations
-import os, shutil, sqlite3, tempfile, unittest
+import os, shutil, sqlite3, tempfile, time, unittest
 from helpers import Case
 from agent.config import Config
 from agent.store import Store
@@ -205,7 +205,9 @@ class LogUndo(Base):
 
     def test_undo_remove_restores_id_and_created(self):
         self.add("第一条")
+        time.sleep(0.03)              # Windows 的时钟一格十几毫秒：连着加的几条"创建时间"会一样，恢复回来的那条就排不回原位
         b = self.add("第二条不同的")["entry"]
+        time.sleep(0.03)
         self.add("第三条再不同")
         r = mem.remove(self.store, self.cfg, self.ws, "user", "第二条", "chat")
         mem.undo(self.store, self.cfg, r["log_id"])

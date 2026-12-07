@@ -41,7 +41,8 @@ class PairingTest(Case):
         self.assertEqual(p.listing()["pending"], [])
         with self.assertRaises(PairingError):
             p.approve("telegram", code)                                    # 码只能用一次
-        self.assertEqual(oct(os.stat(p.path).st_mode & 0o777), "0o600")
+        if os.name == "posix":                                             # Windows 没有这种权限位，靠用户目录本身的权限
+            self.assertEqual(oct(os.stat(p.path).st_mode & 0o777), "0o600")
         self.assertTrue(p.revoke("telegram", "42"))
         self.assertFalse(p.is_approved("telegram", "42"))
         self.assertFalse(p.revoke("telegram", "42"))

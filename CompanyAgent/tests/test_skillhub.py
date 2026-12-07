@@ -416,7 +416,7 @@ class HubFlow(Case):
             f.write(zip_repo(self.repo))
         entry = self.hub.fetch(skillhub.parse_source(zpath))
         self.assertIn("brainstorming", [s["name"] for s in entry["skills"]])
-        self.assertTrue(entry["root"].startswith(os.path.join(self.e.home, skillhub.STAGING)))   # 解在隔离目录里
+        self.assertTrue(os.path.realpath(entry["root"]).startswith(os.path.realpath(os.path.join(self.e.home, skillhub.STAGING))))   # 解在隔离目录里
         one = self.hub.fetch(skillhub.parse_source(os.path.join(self.repo, "skills", "brainstorming", "SKILL.md")))
         self.assertEqual([s["name"] for s in one["skills"]], ["brainstorming"])
         with self.assertRaises(skillhub.HubError):

@@ -60,7 +60,8 @@ class Outside(Case):
         self.assertTrue(policy.is_secret(os.path.join(home, ".ssh", "config")))
         self.assertTrue(policy.is_secret("/some/where/id_ed25519"))
         self.assertTrue(policy.is_secret(os.path.join(home, "Library", "Keychains", "login.keychain-db")))
-        self.assertTrue(policy.is_secret("/data/app/settings.json", extra=("/data/app",)))
+        # is_secret 要的是真实路径（Windows 上 /data/app 会补上盘符）
+        self.assertTrue(policy.is_secret(os.path.realpath("/data/app/settings.json"), extra=("/data/app",)))
         self.assertFalse(policy.is_secret(os.path.join(home, "Documents", "报表.xlsx")))
         self.assertFalse(policy.is_secret(self.target))
 
@@ -74,7 +75,8 @@ class Outside(Case):
         res = e.results(sid)
         self.assertTrue(res[0]["ok"], res[0])
         self.assertIn("1234", res[0]["content"])
-        self.assertIn(self.target, res[0]["content"])          # 结果里写完整路径
+        # 结果里写完整路径（真实路径：Windows 的临时目录常是短文件名 RUNNER~1，结果里是展开后的）
+        self.assertIn(os.path.realpath(self.target), json.loads(res[0]["content"])["path"])
         self.assertIn("外面的报告.txt", res[1]["content"])
         self.assertIn("1234", res[2]["content"])
         self.assertEqual([a["risk"] for a in e.rt.store.actions(sid)], ["read_outside"] * 3)

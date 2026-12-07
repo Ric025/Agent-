@@ -71,6 +71,7 @@ def main(argv=None):
     os.makedirs(OUT, exist_ok=True)
     # 和 start.sh / start.bat 一样：输出和读写文件默认按 UTF-8（Windows 的命令行窗口默认不是，一打印中文就出错）
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1", COMPANYAGENT_SITE="")
+    env["PYTHONPATH"] = os.pathsep.join([APP] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])    # 测试里 import agent
     env.pop("COMPANYAGENT_HOME", None)
     todo, results, lock = list(names), [], threading.Lock()
 
