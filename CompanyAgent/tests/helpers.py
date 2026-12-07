@@ -14,7 +14,14 @@ from agent.llm import MockLLM              # noqa: E402
 from agent.context import validate_messages  # noqa: E402
 
 
+# 慢机器（GitHub 的 Windows 构建机：几个测试同时跑、磁盘慢）上把"等它发生"的时限放宽几倍：CA_TEST_SLOW=3。
+# 等到了就马上返回，所以只影响本来就要失败的情况。5 秒以下的等待多半是"确认它没发生"，不放宽。
+SLOW = max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
+
+
 def wait_until(pred, timeout=5.0, step=0.02):
+    if timeout >= 5:
+        timeout *= SLOW
     end = time.time() + timeout
     while time.time() < end:
         v = pred()
@@ -46,6 +53,9 @@ class Env:
         self.rt = Runtime(self.cfg, lambda: self.mock, app_dir=APP, review_llm_factory=self._review_factory())
         self.ws = self.rt.store.workspaces()[0] if self.rt.store.workspaces() else self.rt.store.add_workspace("测试", self.root)
         self._closed = False
+        if SLOW > 1:                        # 同上：等任务做完的时限放宽
+            wait_idle = self.rt.wait_idle
+            self.rt.wait_idle = lambda sid, timeout=10, *a, **kw: wait_idle(sid, timeout * SLOW if timeout >= 5 else timeout, *a, **kw)
 
     # ---- 便捷 ----
     def new_session(self):

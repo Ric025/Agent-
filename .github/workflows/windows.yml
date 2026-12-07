@@ -80,6 +80,7 @@ jobs:
         working-directory: CompanyAgent
     env:
       PYTHONUTF8: '1'
+      CA_TEST_SLOW: '3'       # 构建机慢：测试里"等它发生"的时限放宽三倍（tests/helpers.py）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -93,7 +94,7 @@ jobs:
           python -m playwright install chromium
       - name: 后端测试
         # test_panel_drag_ui 时好时坏（按住鼠标拖动的时序），不放在这里跑
-        run: python tests\run_all.py --skip panel_drag --details 150
+        run: python tests\run_all.py --jobs 2 --skip panel_drag --details 150
       - name: 界面测试
         if: always()
         run: |

@@ -61,17 +61,18 @@ class Pure(unittest.TestCase):
         prof = os.path.join(d, "app-window", "profile")
         os.makedirs(prof)
         other = os.path.join(d, "app-window", "profile2")
+        me = os.getpid() + 100000         # 假的进程号：不能和这个测试进程自己的撞上（它自己会被跳过）
         procs = [
-            (11, 'chrome --user-data-dir=%s --no-first-run' % prof),                 # 不加引号（macOS、Linux）
-            (12, 'msedge.exe --type=renderer --user-data-dir="%s" --lang=zh-CN' % prof),   # 只把值引起来（浏览器自己起的子进程）
-            (13, '"C:\\Edge\\msedge.exe" --app=http://127.0.0.1:1/ "--user-data-dir=%s" --no-first-run' % prof),   # 整个参数引起来（Windows 上本程序起的主进程）
-            (14, '"C:\\Edge\\msedge.exe" "--user-data-dir=%s"' % prof),                # 同上，后面没有别的参数
-            (21, 'chrome --user-data-dir=%s --no-first-run' % other),
-            (22, 'msedge.exe "--user-data-dir=%s" --no-first-run' % other),
-            (23, 'python -m agent --home %s' % d),
+            (me + 11, 'chrome --user-data-dir=%s --no-first-run' % prof),                 # 不加引号（macOS、Linux）
+            (me + 12, 'msedge.exe --type=renderer --user-data-dir="%s" --lang=zh-CN' % prof),   # 只把值引起来（浏览器自己起的子进程）
+            (me + 13, '"C:\\Edge\\msedge.exe" --app=http://127.0.0.1:1/ "--user-data-dir=%s" --no-first-run' % prof),   # 整个参数引起来（Windows 上本程序起的主进程）
+            (me + 14, '"C:\\Edge\\msedge.exe" "--user-data-dir=%s"' % prof),                # 同上，后面没有别的参数
+            (me + 21, 'chrome --user-data-dir=%s --no-first-run' % other),
+            (me + 22, 'msedge.exe "--user-data-dir=%s" --no-first-run' % other),
+            (me + 23, 'python -m agent --home %s' % d),
         ]
-        self.assertEqual(instance.profile_pids(prof, procs), [11, 12, 13, 14])
-        self.assertEqual(instance.profile_pids(other, procs), [21, 22])
+        self.assertEqual(instance.profile_pids(prof, procs), [me + 11, me + 12, me + 13, me + 14])
+        self.assertEqual(instance.profile_pids(other, procs), [me + 21, me + 22])
 
     def test_is_lock_error(self):
         self.assertTrue(instance.is_lock_error("ERROR:process_singleton_posix.cc:349] Failed to create /x/SingletonLock: File exists (17)"))
