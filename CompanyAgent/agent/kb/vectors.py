@@ -152,6 +152,7 @@ class LangchainVectors:
     def _embeddings(self):
         from langchain_openai import OpenAIEmbeddings
         c = emb.conf(self.svc.cfg)
+        emb._guard(self.svc.cfg, c, "向量模型")
         kw = {"model": c["model"], "base_url": c["base_url"], "api_key": c["api_key"] or "EMPTY",
               "check_embedding_ctx_length": False, "chunk_size": c["batch"]}
         if c["dims"]:
@@ -171,7 +172,12 @@ class LangchainVectors:
             if self._db is None:
                 import chromadb
                 from langchain_chroma import Chroma
-                client = chromadb.PersistentClient(path=os.path.join(self.svc.cfg.home, "chroma"))
+                path = os.path.join(self.svc.cfg.home, "chroma")
+                try:                                            # 不上报使用统计（版本 33；环境变量里也关了）
+                    from chromadb.config import Settings
+                    client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
+                except Exception:
+                    client = chromadb.PersistentClient(path=path)
                 try:
                     name = "companyagent-kb"
                     names = {c if isinstance(c, str) else c.name for c in client.list_collections()}

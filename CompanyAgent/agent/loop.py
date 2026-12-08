@@ -16,6 +16,12 @@ OVERFLOW_NOTE = "模型服务说这次的内容装不下，已经按它实际能
 CANCEL_TEXT = "未执行：用户取消了任务"
 DISABLED_TEXT = "这个工具已被管理员或用户禁用。"
 DENIED_TEXT = "用户拒绝了这个操作。不要换一种方式重试，问用户想怎么做。"
+ORIGINAL_DENIED_TEXT = "用户不让直接改他原有的文件。原文件不要动：把改好的内容另存成新文件（原名后面加“_修改版”），然后告诉用户新文件在哪。"
+
+
+def denied_text(risk):
+    """用户拒绝之后告诉模型的话。直接改原文件被拒绝：不是不做了，是改成另存一份。"""
+    return ORIGINAL_DENIED_TEXT if risk == "original" else DENIED_TEXT
 MISMATCH_TEXT = "未执行：批准的内容和要执行的内容不一致。"
 DRIFT_TEXT = "未执行：执行前情况有变（例如页面换了、文件已经存在），这一步需要先征求用户同意。如果仍要做，请再调用一次。"
 
@@ -277,16 +283,17 @@ class Runner:
         if last["type"] == "assistant_message" and not last["payload"].get("tool_calls"):
             return ("done", None)
         c = self.counters
-        max_steps = self.budget("sub_agent_steps" if self.sub else "max_steps") or 40
-        if not self.sub:
-            # docs/两种模式.md 9.4：深入研究的那一轮步数上限翻倍（不超过 60）
-            max_steps = context.step_limit(max_steps, context.turn_is_deep(events))
-        if c.steps >= max_steps:
+        if self.sub:
+            max_steps = int(context.limit_of(self.budget("sub_agent_steps")) or 10)     # 子代理一直有上限
+        else:
+            # 版本 33：默认不限（0）。设了上限时，深入研究的那一轮翻倍（docs/两种模式.md 9.4）
+            max_steps = context.step_limit(self.budget("max_steps"), context.turn_is_deep(events))
+        if max_steps and c.steps >= max_steps:
             self.notice("已经连续执行了 %d 步，先停下来。看一下进展，需要的话点继续。" % c.steps)
             return ("paused", "步数用尽")
-        minutes = self.budget("max_minutes") or 30
-        if time.time() - c.started - c.waited > minutes * 60:
-            self.notice("这次已经运行超过 %d 分钟，先停下来。需要的话点继续。" % minutes)
+        minutes = context.limit_of(self.budget("max_minutes"))
+        if minutes and time.time() - c.started - c.waited > minutes * 60:
+            self.notice("这次已经运行超过 %g 分钟，先停下来。需要的话点继续。" % minutes)
             return ("paused", "超时")
         return self.think(s["revision"])
 
@@ -443,7 +450,10 @@ class Runner:
         if capability.last_user_has_images(msgs):
             order, why = caps.candidates(need_vision=True)
             if not order:
-                raise LLMError(why, "no_vision")
+                got = capability.read_images(msgs)      # 版本 33：模型看不了图 → 本机文字识别把图里的字读出来，接着做
+                if got is None:
+                    raise LLMError(why, "no_vision")
+                return got
             return msgs
         order, _ = caps.candidates(need_tools=bool(self.specs), sticky=getattr(self.llm, "sticky", 0) or 0)
         eps = caps.endpoints()
@@ -483,7 +493,7 @@ class Runner:
                              extra=r.get("extra"))
                 return None
             if st == "denied":
-                write_result(rt, sid, call, False, DENIED_TEXT if self._was_user_denied(a) else DISABLED_TEXT, a["id"])
+                write_result(rt, sid, call, False, denied_text(a.get("risk")) if self._was_user_denied(a) else DISABLED_TEXT, a["id"])
                 return None
             if st == "voided":
                 write_result(rt, sid, call, False, VOID_TEXT, a["id"])
@@ -615,7 +625,7 @@ class Runner:
         if cur["state"] == "denied":
             store.audit(self.sid, cur, "用户拒绝", "未执行")
             self.set_status("running")
-            write_result(rt, self.sid, call, False, DENIED_TEXT, cur["id"])
+            write_result(rt, self.sid, call, False, denied_text(cur.get("risk")), cur["id"])
             return None
         self.set_status("running")
         return self.execute(cur, call, "用户批准")

@@ -502,7 +502,7 @@ def display_path(store, real, root=None):
     return real
 
 
-WRITE_RISKS = ("create", "overwrite", "delete")
+WRITE_RISKS = ("create", "overwrite", "original", "delete")
 PATH_KEYS = ("path", "src", "dst", "output_path", "out", "target")
 
 

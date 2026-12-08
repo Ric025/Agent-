@@ -62,6 +62,13 @@ def rerank_on(cfg):
     return r["engine"] == "vllm" and bool(r["base_url"]) and bool(r["model"])
 
 
+def _guard(cfg, c, what):
+    """「资料不外传」：向量模型、重排模型收到的是资料的原文，地址在公司外面的不发。"""
+    from .. import egress
+    if egress.keep_inside(cfg) and not egress.is_inside_url(c.get("base_url") or "", egress.inside_hosts(cfg)):
+        raise EmbedError(egress.OUTSIDE_TEXT % (what, egress.host_of(c.get("base_url")) or "地址没填"))
+
+
 def _post(c, path, body, timeout):
     h = {"Content-Type": "application/json"}
     if c.get("api_key"):
@@ -89,6 +96,7 @@ def embed(cfg, texts, query=False, override=None, timeout=TIMEOUT):
     c = conf(cfg, override)
     if not configured(cfg, override):
         raise EmbedError("还没有配置向量模型")
+    _guard(cfg, c, "向量模型")
     texts = [(c["query_prefix"] + t) if query else t for t in texts]
     out = []
     for i in range(0, len(texts), c["batch"]):
@@ -121,6 +129,7 @@ def probe(cfg, override=None):
 def rerank(cfg, query, docs, timeout=TIMEOUT):
     """重排：返回和 docs 一一对应的分数。出错抛 EmbedError。"""
     r = rerank_conf(cfg)
+    _guard(cfg, r, "重排模型")
     j = _post(r, "/rerank", {"model": r["model"], "query": query, "documents": docs, "top_n": len(docs)}, timeout)
     res = j.get("results") if isinstance(j, dict) else None
     if not isinstance(res, list):

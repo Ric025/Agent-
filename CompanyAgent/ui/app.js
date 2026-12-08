@@ -256,7 +256,7 @@
   var RISK_LABEL = {
     none: '无风险', read: '只读', create: '新建', overwrite: '覆盖', delete: '删除',
     exec: '执行代码', external: '对外', memory: '记忆', skill: '技能', web: '网页操作', submit: '提交',
-    read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交'
+    read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交', original: '改你原有的文件'
   };
 
   function str(v) {
@@ -351,7 +351,7 @@
     var t = TOOLS[name];
     if (t) {
       var verb = t[0];
-      if (risk === 'overwrite' && t[2]) verb = t[2];
+      if ((risk === 'overwrite' || risk === 'original') && t[2]) verb = t[2];
       else if (risk === 'create' && t[3]) verb = t[3];
       var target = '';
       try { target = t[1](a); } catch (e) { target = ''; }
@@ -1573,7 +1573,11 @@
    * 返回 {ok, unknown, reason, fallback, name}。什么都不知道时当作能用（老后端、还没取到）。 */
   function featureGate(caps, flags, id) {
     var f = caps && caps.byId ? caps.byId[id] : null;
-    if (f) return { ok: f.ok, unknown: f.unknown, reason: f.ok ? '' : f.reason, fallback: f.ok ? '' : f.fallback, name: f.name };
+    if (f) {
+      var g = { ok: f.ok, unknown: f.unknown, reason: f.ok ? '' : f.reason, fallback: f.ok ? '' : f.fallback, name: f.name };
+      if (f.by_ocr) g.by_ocr = true;       // 版本 33：模型看不了图，本机文字识别顶上
+      return g;
+    }
     if (!(caps && caps.missing) && flags && typeof flags === 'object' && flags[id] === false) {
       return { ok: false, unknown: false, reason: '', fallback: '', name: '' };
     }
@@ -3484,7 +3488,7 @@
     escapeHtml: escapeHtml, unescapeHtml: unescapeHtml, safeUrl: safeUrl, stripThink: stripThink,
     splitFrames: splitFrames, webQueue: webQueue, bindWebPointer: bindWebPointer, openHumanCheck: openHumanCheck, humanCheckDone: humanCheckDone,
     sendHandoffAnswer: sendHandoffAnswer, pickedHandoff: pickedHandoff,
-    modeCompare: modeCompare, takeoverState: takeoverState, takeoverWords: takeoverWords, skillInstallOf: skillInstallOf, skillNames: skillNames, skillSearchOf: skillSearchOf, countText: countText, tokenUsageText: tokenUsageText, notifyFor: notifyFor, versionFiles: versionFiles, versionRows: versionRows, forkToast: forkToast, endpointRows: endpointRows, webErrText: webErrText, busyMode: busyMode, handoffWords: handoffWords,
+    modeCompare: modeCompare, takeoverState: takeoverState, takeoverWords: takeoverWords, skillInstallOf: skillInstallOf, skillNames: skillNames, skillSearchOf: skillSearchOf, countText: countText, tokenUsageText: tokenUsageText, notifyFor: notifyFor, versionFiles: versionFiles, versionRows: versionRows, forkToast: forkToast, endpointRows: endpointRows, webErrText: webErrText, busyMode: busyMode, handoffWords: handoffWords, limitValue: limitValue, hostLines: hostLines, limitChoices: limitChoices,
     normalizeQueue: normalizeQueue, queueLine: queueLine, queueHead: queueHead, queueHeld: queueHeld, stepTiming: stepTiming, busyHint: busyHint,
     normalizeHooks: normalizeHooks, hookCommandText: hookCommandText, parseHookCommand: parseHookCommand, hookWhenText: hookWhenText,
     hookLastText: hookLastText, hookTestText: hookTestText, hookNote: hookNote, hookRuleBody: hookRuleBody,
@@ -6099,6 +6103,7 @@
     var note = isSkill ? '' : {
       'delete': '文件会先移到文件夹里的回收目录（.agent/trash），需要时可以找回。',
       overwrite: '会改动已有的文件。改之前会自动留一份旧版本。',
+      original: '这是你原有的文件，不是助手做出来的。同意：直接改它（改之前留一份旧版本）。不同意：原文件不动，助手把改好的另存成新文件。',
       exec: '会在这台电脑上运行一段代码，最长 2 分钟。',
       external: '会访问公司外部的网络或系统。',
       read_outside: '要读的文件不在当前文件夹里，只读不改。想以后都直接读，把批准方式改成「全放行」。'
@@ -6895,7 +6900,8 @@
     openPop('plus-menu', btn, function (m) {
       m.appendChild(menuItem('添加文件', '表格、文档、PDF 都可以', function () { pickFiles(which); }));
       var img = gate('image_input');
-      var imgItem = menuItem('添加图片', img.ok ? '截图、照片，让它看图' : gateText(img, '看图片附件'), function () { pickImages(which); });
+      var imgItem = menuItem('添加图片', img.ok ? (img.by_ocr ? '截图、照片，本机先认出里面的字' : '截图、照片，让它看图')
+        : gateText(img, '看图片附件'), function () { pickImages(which); });
       if (!img.ok) {
         imgItem.disabled = true;
         imgItem.setAttribute('aria-disabled', 'true');
@@ -11966,8 +11972,16 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       lockSection(mode, locked, ['approval_mode']);
       put('approval', mode);
 
+      // 资料不外传（版本 33；新版后端才有：设置里有 privacy）
+      if (conf.privacy && typeof conf.privacy === 'object') {
+        put('approval', lockSection(privacySection(conf.privacy, d.privacy && d.privacy.outside_models), locked, ['privacy']));
+      }
+
       // 正在做的时候又发了一句：排队还是打断（新版后端才有：设置里有 chat）
       if (conf.chat && typeof conf.chat === 'object') put('chat', busyInputSection(conf.chat));
+
+      // 连续做多久停下来问（版本 33：默认不限）
+      if (conf.budgets && typeof conf.budgets === 'object') put('chat', limitsSection(conf.budgets, conf.browser));
 
       // 操作网页（新版后端才有：设置里有 browser，或者功能列表里有它）
       if ((conf.browser && typeof conf.browser === 'object') || (S.caps && S.caps.byId && S.caps.byId.browser)) {
@@ -12537,6 +12551,89 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     { id: 'steer', label: '插话', desc: '不打断：等它做完手上这一步，就把你说的告诉它，它接着做时会照着调整。这一轮后面没有别的步骤了，就排到下一轮。' },
     { id: 'interrupt', label: '打断', desc: '停下正在做的，马上按你新说的来。还没执行的步骤和等批准的卡片会作废。' }
   ];
+
+  /** 一个上限的选项：0、没填、写得不对都是"不限"（和后端 context.limit_of 一个意思）。 */
+  function limitValue(v) { var n = Number(v); return isFinite(n) && n > 0 ? n : 0; }
+
+  /** 下拉框里的选项：固定的几档；用户在 settings.json 里写了别的数，也给它一档，不悄悄改掉。 */
+  function limitChoices(base, cur, unit) {
+    var list = base.slice();
+    if (cur && list.indexOf(cur) < 0) { list.push(cur); list.sort(function (a, b) { return a - b; }); }
+    return [{ value: 0, text: '不限（推荐）' }].concat(list.map(function (n) { return { value: n, text: n + ' ' + unit }; }));
+  }
+
+  /** 设置页"一口气做多久"：连续做多少步、跑多久之后停下来问要不要继续（版本 33：默认都不限）。改了立刻保存。 */
+  function limitsSection(budgets, browser) {
+    var sec = section('一口气做多久', '默认一直做到做完，比如把一份很长的文件从头读到尾。卡在同一个动作上转圈、连续出错时，它还是会自己停下来；你也随时可以点停止。');
+    function pick(label, cur, choices, save, help) {
+      var sel = h('select', { 'aria-label': label }, choices.map(function (c) { return h('option', { value: String(c.value), text: c.text }); }));
+      sel.value = String(cur);
+      sel.addEventListener('change', guard(function () {
+        var v = Number(sel.value);
+        return save(v).then(function () { cur = v; toast(v ? '改好了。' : '改成不限了。', 'info'); },
+          function (e) { sel.value = String(cur); throw e; });
+      }));
+      return field(label, sel, help);
+    }
+    var steps = limitValue(budgets.max_steps), mins = limitValue(budgets.max_minutes);
+    sec.appendChild(pick('连续做多少步后停下来问我', steps, limitChoices([40, 100, 200], steps, '步'),
+      function (v) { return api('POST', '/api/settings', { budgets: { max_steps: v } }); }));
+    sec.appendChild(pick('一次最多做多久', mins, limitChoices([30, 120], mins, '分钟'),
+      function (v) { return api('POST', '/api/settings', { budgets: { max_minutes: v } }); }, '等你批准、等你回答的时间不算。'));
+    if (browser && typeof browser === 'object') {
+      var acts = limitValue(browser.max_actions);
+      sec.appendChild(pick('一次最多在网页上点、填多少下', acts, limitChoices([40, 100], acts, '下'),
+        function (v) { return api('POST', '/api/settings', { browser: { max_actions: v } }); }));
+    }
+    return sec;
+  }
+
+  /** 「公司自己的网址」一行一个：整理成列表（去空行、去重、小写）。 */
+  function hostLines(text) {
+    var out = [];
+    String(text || '').split(/[\n,，;；\s]+/).forEach(function (x) {
+      x = x.trim().toLowerCase();
+      if (x && out.indexOf(x) < 0) out.push(x);
+    });
+    return out;
+  }
+
+  /** 设置页「资料不外传」（版本 33，agent/egress.py）。默认开着；关掉要再点一次确认。outside：地址在公司外面的模型名。 */
+  function privacySection(p, outside) {
+    p = p && typeof p === 'object' ? p : {};
+    var sec = section('资料不外传', '开着的时候：文件、附件、资料库的内容只发给公司里面的模型；联网搜索只发搜索词，'
+      + '夹带了文件原话的不发；不能往公司外面的网页传文件、填文件里的原话；助手写的脚本只能连公司里面的地址。');
+    var on = p.keep_inside !== false;
+    var box = h('input', { type: 'checkbox', checked: on, 'aria-label': '资料不外传' });
+    var warn = h('p', { class: 'field-help', role: 'note', hidden: on,
+      text: '现在是关着的：对话里的文件内容可能被发到公司外面的模型和网站。' });
+    box.addEventListener('change', guard(function () {
+      var want = box.checked;
+      if (!want && !window.confirm('关掉以后，文件、资料库的内容可以被发到公司外面的模型和网站。确定关掉吗？')) { box.checked = true; return; }
+      return api('POST', '/api/settings', { privacy: { keep_inside: want } }).then(function () {
+        warn.hidden = want;
+        toast(want ? '开着了：资料只在公司里面用。' : '关掉了。', 'info');
+      }, function (e) { box.checked = !want; throw e; });
+    }));
+    sec.appendChild(h('label', { class: 'radio' }, box, h('span', { class: 'radio-text' },
+      h('span', { class: 'radio-label', text: '资料不外传' }),
+      h('span', { class: 'radio-desc', text: '内网地址、本机都算公司里面。公司自己的系统如果用的是公网域名，写在下面。' }))));
+    sec.appendChild(warn);
+    if (outside && outside.length) {
+      sec.appendChild(h('p', { class: 'field-help', role: 'note',
+        text: '这' + (outside.length > 1 ? '几' : '') + '个模型的地址在公司外面，开着的时候不用：' + outside.join('、') }));
+    }
+    var ta = h('textarea', { rows: 3, placeholder: '一行一个，例如\noa.example.com\n*.example.com', 'aria-label': '公司自己的网址' });
+    ta.value = (Array.isArray(p.inside_hosts) ? p.inside_hosts : []).join('\n');
+    sec.appendChild(inlineForm([field('公司自己的网址', ta, '这些网址算公司里面：上面的模型、网页可以收到资料。')], '保存', function () {
+      return api('POST', '/api/settings', { privacy: { inside_hosts: hostLines(ta.value) } }).then(function (r) {
+        var saved = r && r.config && r.config.privacy && r.config.privacy.inside_hosts;
+        if (Array.isArray(saved)) ta.value = saved.join('\n');
+        toast('存好了。', 'info');
+      });
+    }));
+    return sec;
+  }
 
   /** 设置页"它正在做的时候，你又说了一句"：排队还是打断（docs/进度和排队.md）。改了立刻保存。 */
   function busyInputSection(conf) {

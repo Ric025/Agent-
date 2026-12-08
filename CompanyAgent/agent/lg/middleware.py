@@ -16,6 +16,7 @@ TODO_PROMPT = ("# 计划清单\n三步以上的任务，先用 write_todos 列�
                "同一时间只把一项标成 in_progress。简单的一两步任务不要列计划。")
 TODO_DESC = ("写下或更新本任务的计划清单。三步以上的任务先列计划；每完成一步就更新一次（传完整清单）。"
              "每项的状态：pending 未开始，in_progress 正在做，completed 已完成。")
+NO_STEP_LIMIT = 10 ** 9        # 步数不限（budgets.max_steps = 0）时给官方的次数中间件的数
 SUMMARY_PROMPT = context.COMPRESS_PROMPT + "\n\n<messages>\n{messages}\n</messages>"
 APPROVAL_DESC = "这一步需要你批准"
 
@@ -165,11 +166,13 @@ def build(kernel, main_model, fallbacks, summary_model):
     retries = cfg.get("model", "retries", default=2)
     if retries and int(retries) > 0:
         mw.append(_with_failure(ModelRetryMiddleware, max_retries=int(retries), initial_delay=1.0, backoff_factor=2.0))
-    steps = kernel.budget("sub_agent_steps" if sub else "max_steps") or (10 if sub else 40)
-    if not sub:
-        # docs/两种模式.md 9.4：深入研究的那一轮步数上限翻倍（不超过 60）。图在每次任务线程起来时建，
+    if sub:
+        steps = int(context.limit_of(kernel.budget("sub_agent_steps")) or 10)       # 子代理一直有上限
+    else:
+        # 版本 33：默认不限（0）。设了上限时，深入研究的那一轮翻倍（docs/两种模式.md 9.4）。图在每次任务线程起来时建，
         # 所以按建图时账本里最后一条用户发言算（线程还在跑时插进来的 deep 发言要等下一次起线程才生效）
-        steps = context.step_limit(steps, context.turn_is_deep(kernel.store.events(kernel.sid)))
+        steps = context.step_limit(kernel.budget("max_steps"), context.turn_is_deep(kernel.store.events(kernel.sid)))
+    steps = steps or NO_STEP_LIMIT          # 官方的次数中间件要一个数：不限时给一个到不了的数
     mw.append(ModelCallLimitMiddleware(run_limit=int(steps), exit_behavior="error"))
     tool_cap = kernel.budget("max_tool_calls") or int(steps) * 8
     mw.append(ToolCallLimitMiddleware(run_limit=int(tool_cap), exit_behavior="error"))

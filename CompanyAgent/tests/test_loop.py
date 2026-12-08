@@ -61,7 +61,7 @@ class NormalPath(Case):
 class Approvals(Case):
     def test_overwrite_waits_then_runs(self):
         e = self.env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "改好了"}], mode="auto")
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval"))
         self.assertEqual(e.read("a.txt"), "旧")
@@ -82,7 +82,7 @@ class Approvals(Case):
 
     def test_deny_tells_model(self):
         e = self.env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "好的，不改了"}])
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval"))
         aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
@@ -96,7 +96,7 @@ class Approvals(Case):
     def test_always_allow(self):
         e = self.env([tc(("write_file", {"path": "a.txt", "content": "1"})), tc(("write_file", {"path": "a.txt", "content": "2"})),
                       {"content": "好"}])
-        e.write("a.txt", "0")
+        e.write("a.txt", "0", own=True)
         sid = e.start("改两次")
         self.assertTrue(e.wait_status(sid, "waiting_approval"))
         e.rt.decide(e.rt.store.actions(sid, states=("awaiting",))[0]["id"], True, always=True)
@@ -122,7 +122,7 @@ class Approvals(Case):
 
     def test_full_mode_runs_overwrite_and_manual_asks_read(self):
         e = self.env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "好"}], mode="full")
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改")
         e.rt.wait_idle(sid, 5)
         self.assertEqual(e.read("a.txt"), "新")
@@ -162,7 +162,7 @@ class ChangeOfMind(Case):
     def test_change_while_waiting_approval(self):
         e = self.env([tc(("write_file", {"path": "a.txt", "content": "新"}), ("write_file", {"path": "c.txt", "content": "c"})),
                       {"content": "明白，改成写 b"}])
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt 并写 c.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval"))
         aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]

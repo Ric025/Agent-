@@ -221,6 +221,7 @@ def main(argv=None):
     c = Check(out)
     api = Api(home)
     pyw = os.path.join(app, "runtime", "pythonw.exe")
+    pyw_alt = None                              # 第 7 步：自己选的安装位置
     start_menu = os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", a.name + ".lnk")
     desktop = os.path.join(ps("[Environment]::GetFolderPath('Desktop')") or os.path.join(os.environ["USERPROFILE"], "Desktop"), a.name + ".lnk")
 
@@ -258,6 +259,13 @@ def main(argv=None):
         n = sum(len(files) for _, _, files in os.walk(app))
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(app) for f in files)
         c.note("装好之后的大小", "%d 个文件，%.0f MB；安装包 %.0f MB" % (n, size / 1e6, os.path.getsize(installer) / 1e6))
+
+        # ---- 1b. 文字识别（版本 33）：装好的程序读得出图片和扫描件里的字，而且不联网 ----
+        import build as build_mod            # 同一个文件夹里的 build.py：自检用的那段脚本和它一样
+        env = dict(os.environ, **build_mod.OFFLINE)
+        r = subprocess.run([os.path.join(app, "runtime", "python.exe"), "-X", "utf8", "-c", build_mod.OCR_CHECK],
+                           cwd=os.path.join(app, "app"), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        c.ok("图片和扫描件里的字读得出来（本机文字识别，断网也行）", r.returncode == 0, r.stdout.decode("utf-8", "replace").strip()[-400:])
 
         # ---- 2. 点桌面图标 ----
         t = time.time()
@@ -353,6 +361,29 @@ def main(argv=None):
         c.ok("聊天记录和设置还在（卸载不动数据目录）", os.path.isfile(os.path.join(home, "ledger.db")), home)
         time.sleep(2)
         screenshot(out, "6-卸载后")
+
+        # ---- 7. 自己选安装位置（版本 33）：路径里有中文和空格；数据不跟着走；升级不用再选 ----
+        custom = os.path.join(os.path.dirname(out), "verify-app", "我的 程序", "CompanyAgent")
+        shutil.rmtree(os.path.dirname(os.path.dirname(custom)), ignore_errors=True)
+        pyw_alt = os.path.join(custom, "runtime", "pythonw.exe")
+        r = subprocess.run([setup_exe] + SILENT + ["/DIR=" + custom, "/LOG=" + os.path.join(out, "install-custom.log")], timeout=900)
+        c.ok("装到自己选的位置（路径里有中文和空格）", r.returncode == 0 and os.path.isfile(pyw_alt) and not os.path.exists(app), custom)
+        s = shortcut(desktop) if os.path.isfile(desktop) else {}
+        c.ok("图标指向自己选的位置", os.path.normcase(s.get("target") or "") == os.path.normcase(pyw_alt), s or desktop)
+        os.startfile(desktop)
+        st3 = wait(api.state, 180)
+        c.ok("换了安装位置照样启动，聊天记录还在（数据不跟着安装位置走）",
+             bool(st3) and bool(api.call("GET", "/api/sessions/%s" % sid)), "")
+        time.sleep(5)
+        screenshot(out, "7-自己选的位置")
+        pid3 = api.base()[0]
+        r = subprocess.run([setup2] + SILENT + ["/LOG=" + os.path.join(out, "upgrade-custom.log")], timeout=900)
+        c.ok("升级不用再选位置：装回上次选的地方", r.returncode == 0 and os.path.isfile(pyw_alt) and not os.path.exists(app),
+             "退出码 %s" % r.returncode)
+        c.ok("升级前程序被请退出了（自己选的位置）", not pid3 or not alive(pid3))
+        r = subprocess.run([os.path.join(custom, "unins000.exe")] + SILENT + ["/LOG=" + os.path.join(out, "uninstall-custom.log")], timeout=600)
+        c.ok("从自己选的位置卸载干净", r.returncode == 0 and wait(lambda: not os.path.exists(custom), 60),
+             os.listdir(custom) if os.path.isdir(custom) else "")
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -360,11 +391,13 @@ def main(argv=None):
         screenshot(out, "出错时")
     finally:
         # 收拾：不管走到哪一步，别把程序留在这台电脑上跑着
-        if os.path.isfile(pyw):
-            try:
-                subprocess.run([pyw, "-X", "utf8", "-m", "agent", "--stop"], cwd=os.path.join(app, "app"), timeout=120)
-            except Exception:
-                pass
+        for exe in (pyw, pyw_alt):
+            if exe and os.path.isfile(exe):
+                try:
+                    subprocess.run([exe, "-X", "utf8", "-m", "agent", "--stop"],
+                                   cwd=os.path.join(os.path.dirname(os.path.dirname(exe)), "app"), timeout=120)
+                except Exception:
+                    pass
         try:
             shutil.copy2(os.path.join(home, "logs", "app.log"), os.path.join(out, "app.log"))
         except OSError:

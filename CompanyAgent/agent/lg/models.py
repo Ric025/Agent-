@@ -170,7 +170,9 @@ def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None):
     """按一个端点的配置建 ChatOpenAI。参数名见 reference.langchain.com 的 ChatOpenAI 页面。
     window：这个端点实际的上下文窗口（版本 22）；给了就让最大输出不超过它的四分之一。"""
     from langchain_openai import ChatOpenAI
-    from .. import context
+    from .. import context, egress
+    if not egress.endpoint_allowed(ep, cfg):                 # 「资料不外传」：外面的模型，任何路走到这里都不建
+        raise NoModel(egress.OUTSIDE_MODEL % (egress.host_of(ep.get("base_url")) or "地址没填"))
     mc = cfg.get("model") or {}
     kw = dict(model=ep["model"], base_url=ep["base_url"], api_key=ep.get("api_key") or "EMPTY",
               temperature=mc.get("temperature", 0.3), timeout=mc.get("timeout", 180),
@@ -192,6 +194,18 @@ def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None):
 
 class NoModel(Exception):
     pass
+
+
+def _usable(cfg):
+    """填好了、而且能用的端点（「资料不外传」开着时，地址在公司外面的不算）。一个都没有抛 NoModel。"""
+    from .. import egress
+    eps = [e for e in (cfg.get("endpoints") or []) if e.get("base_url") and e.get("model")]
+    if not eps:
+        raise NoModel("没有配置模型端点")
+    ok = [e for e in eps if egress.endpoint_allowed(e, cfg)]
+    if not ok:
+        raise NoModel(egress.OUTSIDE_MODEL % (egress.host_of(eps[0].get("base_url")) or "地址没填"))
+    return ok
 
 
 class ChatAdapter:
@@ -217,9 +231,7 @@ def review_model(rt):
     if getattr(rt, "review_custom", False):
         obj = rt.review_llm_factory()
         return obj if isinstance(obj, BaseChatModel) else ScriptedChatModel(obj)
-    eps = [e for e in (rt.cfg.get("endpoints") or []) if e.get("base_url") and e.get("model")]
-    if not eps:
-        raise NoModel("没有配置模型端点")
+    eps = _usable(rt.cfg)
     return chat_openai(rt.cfg, eps[0], None, streaming=False)
 
 
@@ -234,9 +246,7 @@ def build(rt, kernel):
         if isinstance(obj, BaseChatModel):
             return obj.model_copy(update={"callbacks": cbs}), [], obj
         return ScriptedChatModel(obj, callbacks=cbs), [], ScriptedChatModel(obj)
-    eps = [e for e in (rt.cfg.get("endpoints") or []) if e.get("base_url") and e.get("model")]
-    if not eps:
-        raise NoModel("没有配置模型端点")
+    eps = _usable(rt.cfg)
     from .. import capability
     win = capability.get(rt).context_of(eps[0])
     main = chat_openai(rt.cfg, eps[0], cbs, window=win)

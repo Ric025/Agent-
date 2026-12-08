@@ -38,7 +38,8 @@ SIGNER = "Python Software Foundation"
 # 自检时逐个导入：缺了哪个，对应的功能在用户电脑上就用不了
 MODULES = ("langchain", "langchain_core", "langgraph", "langgraph.checkpoint.sqlite", "langchain_openai", "langchain_mcp_adapters",
            "httpx", "openpyxl", "docx", "pptx", "pypdf", "numpy", "playwright.sync_api", "chromadb", "langchain_chroma",
-           "langchain_classic", "websockets", "pandas", "sqlite3", "ssl", "ctypes")
+           "langchain_classic", "websockets", "pandas", "rapidocr_onnxruntime", "onnxruntime", "cv2", "pypdfium2", "xlrd",
+           "sqlite3", "ssl", "ctypes")
 LAUNCH = ["-X", "utf8", "-m", "agent"]       # 快捷方式里的启动参数（后面再加 --app）。-X utf8：读写文件默认按 UTF-8
 
 
@@ -230,6 +231,49 @@ def precompile(rt, stage):
             fail("程序自己的代码编译不过。")
 
 
+# 文字识别的自检（版本 33）：画一张带字的图，存成图片和只有图的 PDF（就是扫描件），用程序自己的读文件那一套读出来。
+# 跑的时候把代理指到一个连不上的地址：证明识别是离线的，模型在安装包里，不用联网下载。
+OCR_CHECK = r"""
+import os, sys, tempfile
+from PIL import Image, ImageDraw, ImageFont
+from agent import doctext, ocr
+font, cjk = None, False
+for f in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simsun.ttc", r"C:\Windows\Fonts\arial.ttf"):
+    if os.path.isfile(f):
+        font, cjk = ImageFont.truetype(f, 44), "arial" not in f
+        break
+text = "合同编号 HT-2024-0815 金额 120 万元" if cjk else "Contract No. HT-2024-0815 Amount 120"
+im = Image.new("RGB", (1100, 200), "white")
+ImageDraw.Draw(im).text((40, 60), text, fill="black", font=font)
+d = tempfile.mkdtemp()
+png, pdf = os.path.join(d, "scan.png"), os.path.join(d, "scan.pdf")
+im.save(png)
+im.save(pdf)
+if not ocr.available():
+    print("没有文字识别：" + ocr.why_not())
+    sys.exit(2)
+a, b = doctext.read(png).text, doctext.read(pdf).text
+print("图片里认出来的：" + a.strip())
+print("扫描件里认出来的：" + b.strip())
+ok = all("2024" in t and "0815" in t for t in (a, b)) and (not cjk or all("合同" in t for t in (a, b)))
+sys.exit(0 if ok else 3)
+"""
+OFFLINE = {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""}
+
+
+def ocr_self_test(py, stage):
+    """装好的环境里，文字识别真的认得出字，而且不联网。"""
+    env = dict(os.environ, **OFFLINE)
+    env.update({k.lower(): v for k, v in OFFLINE.items()})
+    say("> 文字识别自检（代理指到连不上的地址）")
+    r = subprocess.run([py, "-X", "utf8", "-c", OCR_CHECK], cwd=os.path.join(stage, "app"), env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode != 0:
+        fail("装好的环境里文字识别用不了（退出码 %s）：\n%s" % (r.returncode, out[-3000:]))
+    say("文字识别自检（离线）：\n  " + "\n  ".join(out.strip().splitlines()[-2:]))
+
+
 def self_test(rt, stage, version):
     """用装好的这一套启动一次。"""
     py = os.path.join(rt, "python.exe")
@@ -237,6 +281,7 @@ def self_test(rt, stage, version):
     r = run([py, "-X", "utf8", "-c", code], cwd=os.path.join(stage, "app"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
         fail("装好的环境里有模块导不进来：\n" + r.stdout.decode("utf-8", "replace"))
+    ocr_self_test(py, stage)
     home = os.path.join(os.path.dirname(stage), "selftest-home")
     shutil.rmtree(home, ignore_errors=True)
     log_path = os.path.join(os.path.dirname(stage), "selftest.log")

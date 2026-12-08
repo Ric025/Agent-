@@ -198,9 +198,10 @@ def _count_action(ctx):
     c = _counters(ctx)
     if c is None:
         return
-    limit = int(ctx.cfg.get("browser", "max_actions", default=40) or 40)
+    from ..context import limit_of
+    limit = int(limit_of(ctx.cfg.get("browser", "max_actions", default=0)))     # 0 = 不限（版本 33 起的默认）
     n = getattr(c, "browser_actions", 0)
-    if n >= limit:
+    if limit and n >= limit:
         raise ToolError("这次运行里浏览器动作已经做了 %d 次，先停下来，把进展告诉用户。" % n)
     c.browser_actions = n + 1
 
@@ -695,6 +696,25 @@ def browser_look(ctx, find=None, more=False, image=False):
     return _view(ctx, t, prefix="看了页面。\n", image=image)
 
 
+TYPE_MAX = 500              # 「资料不外传」开着时，往公司外面的网页的一个输入框里最多填这么多字
+
+
+def _keep_inside(ctx, action, url, text):
+    """「资料不外传」（agent/egress.py）：网页在公司外面时，不能往上面传文件，也不能把资料里的原话填进去。
+    公司里面的网页（内网地址、设置里列的公司网址）不受影响。"""
+    from .. import egress
+    cfg = ctx.rt.cfg
+    if action not in ("type", "upload") or not egress.keep_inside(cfg) or egress.is_inside_url(url or "", egress.inside_hosts(cfg)):
+        return
+    host = egress.host_of(url) or "这个网页"
+    if action == "upload":
+        raise ToolError(egress.UPLOAD_TEXT % host)
+    try:
+        egress.check_outgoing(ctx.rt, ctx.sid, text, "往公司外面的网页（%s）里填的字" % host, "", limit=TYPE_MAX)
+    except egress.Blocked as e:
+        raise ToolError(str(e))
+
+
 @tool("browser_do", "在页面上做一个动作，返回结果和新的页面概况",
       {"action": S("click、type、select、key、back、upload 之一", list(ACTIONS)), "ref": S("元素编号，如 e13"),
        "text": S("要填的字、选项、按键名或工作区文件路径"), "submit": {"type": "boolean", "description": "这一步是提交"}},
@@ -727,6 +747,7 @@ def browser_do(ctx, action, ref=None, text=None, submit=False):
     if len(h) >= 2 and all(x[0] == key and x[1] == x[2] == before for x in h[-2:]):
         raise ToolError(LOOP_TEXT)
     _count_action(ctx)
+    _keep_inside(ctx, action, t.url, text)
     path = None
     if action == "upload":
         try:

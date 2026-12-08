@@ -19,7 +19,9 @@ FAKE = {"langchain": ["langchain"], "langchain-core": ["langchain_core"], "langg
         "openpyxl": ["openpyxl"], "python-docx": ["docx"], "python-pptx": ["pptx"], "pypdf": ["pypdf"], "numpy": ["numpy"],
         "playwright": ["playwright"], "langchain-chroma": ["langchain_chroma"], "langchain-classic": ["langchain_classic"],
         "websockets": ["websockets"],      # websockets：多端接入里钉钉、飞书的长连接（版本 28）
-        "pandas": ["pandas"]}              # pandas：数据分析（版本 32）
+        "pandas": ["pandas"],              # pandas：数据分析（版本 32）
+        # 版本 33：本机文字识别、把 PDF 的一页画成图、读旧格式的 Excel
+        "rapidocr-onnxruntime": ["rapidocr_onnxruntime"], "pypdfium2": ["pypdfium2"], "xlrd": ["xlrd"]}
 # 故意没有 chromadb：可选依赖装不上的情况
 
 

@@ -3281,6 +3281,19 @@ test('插话：账本里的 steer 显示成你说的一句，不另起一轮；�
   assert.equal(ui.busyMode('whatever'), 'queue');
 });
 
+test('一口气做多久：0、没填、乱写都是不限；设置里写了别的数也有一档（版本 33）', () => {
+  for (const v of [0, undefined, null, '', 'x', -3, NaN]) assert.equal(ui.limitValue(v), 0);
+  assert.equal(ui.limitValue(40), 40);
+  assert.equal(ui.limitValue('100'), 100);
+  const a = ui.limitChoices([40, 100, 200], 0, '步');
+  assert.deepEqual(a.map(c => c.value), [0, 40, 100, 200]);
+  assert.equal(a[0].text, '不限（推荐）');
+  assert.equal(a[1].text, '40 步');
+  const b = ui.limitChoices([40, 100, 200], 60, '步');                      // 用户自己在配置文件里写的 60
+  assert.deepEqual(b.map(c => c.value), [0, 40, 60, 100, 200]);
+  assert.deepEqual(ui.limitChoices([30, 120], 30, '分钟').map(c => c.value), [0, 30, 120]);
+});
+
 test('交给你做的三种事：人机验证、输密码、输验证码，卡片和状态上的字各不一样', () => {
   assert.equal(ui.handoffWords({ what: 'password' }).need, '需要你自己输入密码');
   assert.equal(ui.handoffWords({ what: 'code' }).wait, '等你输入验证码');
@@ -3431,6 +3444,18 @@ test('找回网页接手只指向选择时的任务和提问，新卡或已暂�
   assert.equal(ui.pickedHandoff(handoffView('original', 32), pick), null);
   view.status = 'paused';
   assert.equal(ui.pickedHandoff(view, pick), null);
+});
+
+test('版本 33：资料不外传——公司自己的网址一行一个；模型看不了图时由本机文字识别顶上', () => {
+  assert.deepEqual(ui.hostLines('OA.Example.com\n*.example-corp.com\n\n oa.example.com , crm.example.com；a.cn'),
+    ['oa.example.com', '*.example-corp.com', 'crm.example.com', 'a.cn']);
+  assert.deepEqual(ui.hostLines(''), []);
+  assert.deepEqual(ui.hostLines(null), []);
+  const c = { byId: { image_input: { ok: true, unknown: false, reason: '', fallback: '', name: '看图片附件', by_ocr: true },
+                      browser: { ok: true, unknown: false, reason: '', fallback: '', name: '操作网页' } } };
+  assert.equal(ui.featureGate(c, null, 'image_input').by_ocr, true);
+  assert.equal('by_ocr' in ui.featureGate(c, null, 'browser'), false);
+  assert.equal(ui.RISK_LABEL ? ui.RISK_LABEL.original : '改你原有的文件', '改你原有的文件');
 });
 
 console.log(`\n${passed} 通过，${failed} 失败`);

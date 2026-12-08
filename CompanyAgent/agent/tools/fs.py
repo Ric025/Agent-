@@ -17,48 +17,22 @@ def _decode(raw):
     return raw.decode("utf-8", "replace")
 
 
+READ_DESC = "直接读出文字：Word/Excel/PPT/PDF/网页/图片/扫描件都行，别写代码解析。长的用 offset 接着读"
+
+
+def read_doc(path, need=None, raw=False):
+    """把文件变成文字（agent/doctext.py）：Word、Excel、PPT、PDF、网页、图片、旧格式都认，扫描件自动做文字识别。
+    返回 doctext.Doc；读不了抛 ToolError，原因直接给用户看。"""
+    from .. import doctext
+    try:
+        return doctext.read(path, need=need, raw=raw)
+    except doctext.DocError as e:
+        raise ToolError(str(e))
+
+
 def extract(path):
     """把文件拆成 [(出处, 文字)]。出处是页码、工作表名等，引用时用。"""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in TEXT_EXT or ext == "":
-        with open(path, "rb") as f:
-            return [("", _decode(f.read()))]
-    if ext == ".docx":
-        import docx
-        d = docx.Document(path)
-        parts = [p.text for p in d.paragraphs if p.text.strip()]
-        for t in d.tables:
-            for r in t.rows:
-                parts.append(" | ".join(c.text.strip() for c in r.cells))
-        return [("", "\n".join(parts))]
-    if ext == ".pdf":
-        import pypdf
-        rd = pypdf.PdfReader(path)
-        return [("第%d页" % (i + 1), (p.extract_text() or "")) for i, p in enumerate(rd.pages)]
-    if ext in (".xlsx", ".xlsm"):
-        import openpyxl
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        out = []
-        for ws in wb.worksheets:
-            lines = []
-            for n, row in enumerate(ws.iter_rows(values_only=True)):
-                if n >= 2000:
-                    lines.append("……（只读取了前 2000 行）")
-                    break
-                if any(c is not None for c in row):
-                    lines.append("\t".join("" if c is None else str(c) for c in row))
-            out.append(("工作表 %s" % ws.title, "\n".join(lines)))
-        wb.close()
-        return out
-    if ext == ".pptx":
-        import pptx
-        prs = pptx.Presentation(path)
-        out = []
-        for i, sl in enumerate(prs.slides):
-            texts = [sh.text_frame.text for sh in sl.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
-            out.append(("第%d张" % (i + 1), "\n".join(texts)))
-        return out
-    raise ToolError("暂不支持读取 %s 类型的文件" % (ext or "这种"))
+    return read_doc(path).segs
 
 
 def file_hash(path):
@@ -92,11 +66,36 @@ def backup(ctx, path):
     return policy.relpath(ctx.root, dst)
 
 
-def write_risk(ctx, args):
+def is_original(ctx, path):
+    """是不是用户原有的文件：这个文件在，而且成品登记里没有它（不是助手写出来、也不是脚本生成的）。
+    助手做出来的文件，用户后来自己改过，还算助手的——接着改不用每次都问，改之前照样留旧版本。"""
+    if not os.path.isfile(path):
+        return False
     try:
-        return "overwrite" if os.path.exists(policy.resolve(ctx.root, args.get("path", ""), write=True)) else "create"
+        rel = policy.relpath(ctx.root, path)
+        return ctx.store.one("SELECT 1 AS x FROM artifacts WHERE workspace_id=? AND path=? LIMIT 1", (ctx.ws["id"], rel)) is None
+    except Exception:
+        return True
+
+
+def path_risk(ctx, raw):
+    """写一个路径的级别：新建 create；改助手自己做的 overwrite；改用户原有的 original（任何批准方式下都先问）。"""
+    try:
+        p = policy.resolve(ctx.root, raw or "", write=True)
     except policy.PathError:
         return "create"
+    if not os.path.exists(p):
+        return "create"
+    return "original" if is_original(ctx, p) else "overwrite"
+
+
+def write_risk(ctx, args):
+    return path_risk(ctx, args.get("path", ""))
+
+
+def move_risk(ctx, args):
+    """挪动、改名：挪的是用户原有的文件 → original；否则和原来一样按 overwrite。"""
+    return "original" if path_risk(ctx, args.get("src", "")) == "original" else "overwrite"
 
 
 def read_risk(*keys, base="read"):
@@ -143,19 +142,81 @@ def list_dir(ctx, path="."):
     return {"path": _shown(ctx, p), "count": len(items), "items": items[:300], "more": max(0, len(items) - 300)}
 
 
-@tool("read_file", "读取文件内容，支持 txt/md/csv/docx/pdf/xlsx/pptx（转成文字）。大文件用 offset 分段读",
+def _sees(ctx):
+    """现在用的模型能不能看图（多模态）。查不出来当不能。"""
+    try:
+        from .. import capability
+        return capability.get(ctx.rt).sees()
+    except Exception:
+        return False
+
+
+def _with_image(out, url):
+    import json
+    from . import WithImage
+    return WithImage(json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str), url)
+
+
+VIEW_NOTE = "图在后面，直接看图"
+
+
+@tool("read_file", READ_DESC,
       {"path": S("文件路径"), "offset": I("从第几个字符开始，默认 0"), "max_chars": I("最多返回多少字符，默认 5000")},
       required=["path"], risk=read_risk("path"), sub_ok=True)
 def read_file(ctx, path, offset=0, max_chars=5000):
+    """图片和扫描件（版本 33）：模型能看图就把图直接给它看（图片文件、PDF 路径后面加 #页码 看那一页）；
+    本机的文字识别（agent/ocr.py）给出的文字一起附上，模型不能看图时只靠它。都没有才说读不出来。"""
+    from .. import doctext
+    path, raw = doctext.split_raw(str(path or ""))        # 路径后面带 #源码：网页文件给源码
+    path, page_no = doctext.split_page(path)              # 路径后面带 #页码：看 PDF 的那一页
     p = _read_path(ctx, path)
     if not os.path.isfile(p):
         raise ToolError("找不到文件：%s" % path)
-    segs = extract(p)
-    text = "\n\n".join(("【%s】\n%s" % (loc, t)) if loc else t for loc, t in segs)
+    ext = os.path.splitext(p)[1].lower()
+    sees = _sees(ctx)
+    offset = max(0, int(offset or 0))
     max_chars = max(200, min(int(max_chars or 5000), 20000))
-    part = text[offset: offset + max_chars]
-    return {"path": _shown(ctx, p), "total_chars": len(text), "offset": offset,
-            "truncated": offset + max_chars < len(text), "text": part}
+    try:
+        if page_no and ext == ".pdf":                     # 看 PDF 的某一页
+            text, url, total = doctext.pdf_page_view(p, page_no)
+            out = {"path": _shown(ctx, p), "page": page_no, "pages": total, "text": text[:max_chars]}
+            if sees and url:
+                out["note"] = "第 %d 页的样子%s" % (page_no, "，" + VIEW_NOTE)
+                return _with_image(out, url)
+            out["note"] = "现在用的模型不能看图，只能给这一页的文字" if not sees else "这一页画不成图"
+            return out
+        if ext in doctext.IMAGE_EXT and sees:             # 图片文件：直接看
+            out = {"path": _shown(ctx, p), "note": "这是一张图片，" + VIEW_NOTE}
+            try:
+                seen = doctext.read_image(p).text         # 有本机文字识别就把认出来的字也附上，方便引用
+                if seen.strip():
+                    out["text"] = seen[:max_chars]
+                    out["note"] += "；text 是本机识别出来的字，以图为准"
+            except doctext.DocError:
+                pass
+            return _with_image(out, doctext.view_url(p))
+    except doctext.DocError as e:
+        raise ToolError(str(e))
+    doc = read_doc(p, need=offset + max_chars, raw=raw)
+    text = doc.text
+    out = {"path": _shown(ctx, p), "total_chars": len(text) if doc.complete else None, "offset": offset,
+           "truncated": offset + max_chars < len(text) or not doc.complete, "text": text[offset: offset + max_chars]}
+    notes = list(doc.notes)
+    unread, scanned = getattr(doc, "unread", None) or [], getattr(doc, "scanned", None) or []
+    if sees and (unread or scanned):
+        notes.append("你能看图：%s#页码（例如 %s#%d）看那一页的原样" % (out["path"], out["path"], (unread or scanned)[0]))
+    if notes:
+        out["note"] = "；".join(notes)
+    if sees and unread and offset == 0:
+        # 没有文字、本机也没认出来的页：把第一页这样的直接给模型看，省一步
+        try:
+            _, url, _ = doctext.pdf_page_view(p, unread[0])
+            if url:
+                out["note"] += "；第 %d 页的图在后面" % unread[0]
+                return _with_image(out, url)
+        except doctext.DocError:
+            pass
+    return out
 
 
 @tool("write_file", "新建或覆盖一个文本文件（txt/md/csv/json 等）。覆盖已有文件前系统会留旧版本",
@@ -171,7 +232,8 @@ def write_file(ctx, path, content):
 
 
 @tool("edit_file", "把文本文件中的一段文字精确替换成另一段。old 必须和原文完全一致且只出现一次",
-      {"path": S("文件路径"), "old": S("原文"), "new": S("替换后的文字")}, risk="overwrite")
+      {"path": S("文件路径"), "old": S("原文"), "new": S("替换后的文字")},
+      risk=lambda ctx, args: "original" if write_risk(ctx, args) == "original" else "overwrite")
 def edit_file(ctx, path, old, new):
     p = policy.resolve(ctx.root, path, write=True)
     if not os.path.isfile(p):
@@ -244,7 +306,7 @@ def search_files(ctx, query, glob=None, path=None):
 
 
 @tool("move_file", "移动或重命名工作区内的文件。目标已存在时会失败",
-      {"src": S("原路径"), "dst": S("新路径")}, risk="overwrite")
+      {"src": S("原路径"), "dst": S("新路径")}, risk=move_risk)
 def move_file(ctx, src, dst):
     a = policy.resolve(ctx.root, src, write=True)
     b = policy.resolve(ctx.root, dst, write=True)

@@ -83,12 +83,21 @@ class Env:
     def results(self, sid):
         return [e["payload"] for e in self.rt.store.events(sid, types=("tool_result",))]
 
-    def write(self, rel, text):
+    def write(self, rel, text, own=False):
+        """在工作区里放一个文件。own=True：算助手自己做出来的（成品登记里有它）；不写的是用户原有的文件——
+        直接改它任何批准方式下都先问（版本 33）。"""
         p = os.path.join(self.root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="") as f:      # newline=""：Windows 上也原样写，不把 \n 换成 \r\n
             f.write(text)
+        if own:
+            self.own(rel)
         return p
+
+    def own(self, rel):
+        import time, uuid
+        self.rt.store.x("INSERT INTO artifacts(id,session_id,workspace_id,path,version,hash,size,note,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                        ("f_" + uuid.uuid4().hex[:12], "", self.ws["id"], rel.replace(os.sep, "/"), 1, "", 0, "测试", time.time()))
 
     def read(self, rel):
         with open(os.path.join(self.root, rel), encoding="utf-8") as f:

@@ -320,6 +320,15 @@ class MCPHttpClient(MCPClient):
         self._post(msg)
 
 
+def check_remote(cfg, name, conf):
+    """「资料不外传」：远程连接器（写了 url 的）在公司外面的不连——调用它的工具时，参数里会带着资料。
+    本机启动的连接器（command）不管：它是这台电脑上的程序。"""
+    from . import egress
+    url = (conf or {}).get("url")
+    if url and egress.keep_inside(cfg) and not egress.is_inside_url(str(url), egress.inside_hosts(cfg)):
+        raise egress.Blocked(egress.OUTSIDE_TEXT % ("连接器「%s」" % name, egress.host_of(str(url))))
+
+
 def client_for(name, conf):
     """按配置造一个连接器：写了 url 的走网址，否则本机启动（command）。"""
     conf = conf or {}

@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from .. import context, policy
-from ..loop import (VOID_TEXT, DENIED_TEXT, UNKNOWN_TEXT, TERMINAL, Counters, Shutdown, action_for, cancel_pending,
+from ..loop import (VOID_TEXT, DENIED_TEXT, denied_text, UNKNOWN_TEXT, TERMINAL, Counters, Shutdown, action_for, cancel_pending,
                     pending_calls, write_result)
 from . import models, tools as lgtools, middleware
 from .kernel import TaskKernel, Abort, ModelUnavailable, LIMIT_ERRORS
@@ -444,7 +444,7 @@ class Runner:
             return ("paused", "模型不可用：%s" % e)
         except Exception as e:
             if type(e).__name__ in LIMIT_ERRORS:
-                steps = context.step_limit(self.kernel.budget("max_steps") or 40,
+                steps = context.step_limit(self.kernel.budget("max_steps"),
                                            context.turn_is_deep(self.store.events(self.sid)))
                 rt.emit(self.sid, "notice", {"text": "已经连续执行了 %d 步，先停下来。看一下进展，需要的话点继续。" % steps})
                 return ("paused", "步数用尽")
@@ -516,7 +516,7 @@ class Runner:
             if a["state"] == "approved" and a["revision"] == s["revision"]:
                 decisions.append({"type": "approve"})
                 continue
-            text = DENIED_TEXT if a["state"] == "denied" else VOID_TEXT
+            text = denied_text(a.get("risk")) if a["state"] == "denied" else VOID_TEXT
             if a["state"] == "denied":
                 store.audit(sid, a, "用户拒绝", "未执行")
             elif a["state"] not in TERMINAL:

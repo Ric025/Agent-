@@ -24,7 +24,8 @@ MAX_BODY = 60 * 1024 * 1024       # 图片以 data URL 传，留足空间
 PREVIEW_CHARS = 20000
 MAX_FILES = 20                    # 一条发言最多附几个文件
 SETTINGS_KEYS = ("display_name", "user_location", "instructions", "endpoints", "model", "approval_mode", "budgets", "web", "mcp_servers", "asr", "memory", "ui",
-                 "browser", "embedding", "rerank", "kb", "skills")
+                 "browser", "embedding", "rerank", "kb", "skills", "privacy")
+INSIDE_HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\Z")
 DOMAIN_RE = re.compile(r"^[a-z0-9.-]{1,253}\Z")
 CAPS_KEYS = ("tools", "vision", "pointing")
 THEME_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")      # \Z：不放过末尾的换行
@@ -839,14 +840,15 @@ def api_preview(h, qs):
     if ext in INLINE_IMAGES:
         return h.send_json({"kind": "image", "text": "", "truncated": False})
     try:
-        segs = fstools.extract(p)
+        doc = fstools.read_doc(p, need=PREVIEW_CHARS)        # 只要预览这么多字：扫描件不用为了预览把整份都认一遍
     except ToolError as e:
         return h.send_json({"kind": "unsupported", "text": str(e) + "，可以下载后查看。", "truncated": False})
     except Exception as e:
         return h.send_json({"kind": "error", "text": "预览失败：%s" % e, "truncated": False})
-    text = "\n\n".join(("【%s】\n%s" % (loc, t)) if loc else t for loc, t in segs)
+    text = doc.text
     kind = "text" if ext in fstools.TEXT_EXT or not ext else ext.lstrip(".")
-    h.send_json({"kind": kind, "text": text[:PREVIEW_CHARS], "truncated": len(text) > PREVIEW_CHARS})
+    h.send_json({"kind": kind, "text": text[:PREVIEW_CHARS], "truncated": len(text) > PREVIEW_CHARS or not doc.complete,
+                 "note": "；".join(doc.notes)})
 
 
 # ---------------- 上传文件、选文件夹（docs/聊天为主的界面.md 1.2、1.3） ----------------
@@ -1698,7 +1700,10 @@ def api_settings(h, qs):
             pc.pop("_offset", None)
     tools = [{"name": t.name, "desc": t.desc, "risk": _risk_name(t), "setting": h.rt.store.tool_setting(t.name) or "default"}
              for t in REGISTRY.values()]
-    h.send_json({"config": conf, "tools": tools})
+    from . import egress, capability
+    outside = [capability.ep_name(e, i) for i, e in enumerate(h.rt.cfg.get("endpoints") or [])
+               if isinstance(e, dict) and e.get("base_url") and not egress.endpoint_inside(e, h.rt.cfg)]
+    h.send_json({"config": conf, "tools": tools, "privacy": {"outside_models": outside}})
 
 
 @route("POST", "/api/settings")
@@ -1712,6 +1717,37 @@ def api_settings_set(h, qs):
             b[k] = fn(h, b[k])
     if "approval_mode" in b and b["approval_mode"] not in ("manual", "auto", "full"):
         raise HTTPError(400, "批准模式只能是 manual、auto 或 full")
+    if "budgets" in b:
+        bd = b["budgets"]
+        if not isinstance(bd, dict):
+            raise HTTPError(400, "budgets 应该是对象")
+        for k in ("max_steps", "max_minutes"):          # 0 = 不限（版本 33）
+            if k in bd and (isinstance(bd[k], bool) or not isinstance(bd[k], (int, float)) or not 0 <= bd[k] <= 1000000):
+                raise HTTPError(400, "budgets.%s 应该是 0（不限）或者一个正数" % k)
+    if "privacy" in b:                               # 版本 33「资料不外传」
+        pv = b["privacy"]
+        if not isinstance(pv, dict) or any(k not in ("keep_inside", "inside_hosts") for k in pv):
+            raise HTTPError(400, "privacy 只能改 keep_inside 和 inside_hosts")
+        if "keep_inside" in pv and not isinstance(pv["keep_inside"], bool):
+            raise HTTPError(400, "privacy.keep_inside 应该是 true 或 false")
+        if "inside_hosts" in pv:
+            hosts = pv["inside_hosts"]
+            if not isinstance(hosts, list) or len(hosts) > 50:
+                raise HTTPError(400, "公司自己的网址最多写 50 个")
+            clean = []
+            for x in hosts:
+                x = str(x or "").strip().lower()
+                if "://" in x:
+                    from . import egress
+                    x = egress.host_of(x)
+                x = x.rstrip(".")
+                if not x:
+                    continue
+                if not INSIDE_HOST_RE.match(x) or "." not in x.lstrip("*."):
+                    raise HTTPError(400, "「%s」不像一个网址。写域名，例如 oa.example.com；一整个公司的域名写 *.example.com" % x)
+                if x not in clean:
+                    clean.append(x)
+            pv["inside_hosts"] = clean
     if "instructions" in b:
         b["instructions"] = clean_instructions(b["instructions"])
     if "user_location" in b:
@@ -2139,11 +2175,16 @@ def _browser_patch(p):
     其余写在配置文件里。"""
     if not isinstance(p, dict):
         raise HTTPError(400, "browser 应该是对象")
-    bad = [k for k in p if k not in ("enabled", "allowed_domains", "blocked_domains", "view", "own")]
+    bad = [k for k in p if k not in ("enabled", "allowed_domains", "blocked_domains", "view", "own", "max_actions")]
     if bad:
-        raise HTTPError(400, "操作网页的设置在这里只能改 enabled、allowed_domains、blocked_domains、view、own，其余写在配置文件里：%s"
+        raise HTTPError(400, "操作网页的设置在这里只能改 enabled、allowed_domains、blocked_domains、view、own、max_actions，其余写在配置文件里：%s"
                         % "、".join(bad))
     out = {}
+    if "max_actions" in p:              # 一次最多在网页上做多少个动作，0 = 不限（版本 33）
+        n = p["max_actions"]
+        if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 100000:
+            raise HTTPError(400, "browser.max_actions 应该是 0（不限）或者一个正整数")
+        out["max_actions"] = n
     if "view" in p:
         if p["view"] not in ("panel", "window", "own"):
             raise HTTPError(400, "browser.view 只能是 panel（在程序里的网页面板看）、window（单独的浏览器窗口）或 own（你自己的 Chrome）")

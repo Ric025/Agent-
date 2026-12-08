@@ -36,6 +36,8 @@ CORE = [
 EXTRA = [
     ("playwright", "playwright", "操作网页"), ("chromadb", "chromadb", "向量存进 Chroma（可选，不装也能语义检索）"),
     ("langchain_chroma", "langchain-chroma", "同上"), ("langchain_classic", "langchain-classic", "同上"),
+    ("rapidocr_onnxruntime", "rapidocr-onnxruntime", "本机文字识别：扫描件、图片里的字（没有时模型能看图就直接看图）"),
+    ("pypdfium2", "pypdfium2", "把 PDF 的一页画成图"), ("xlrd", "xlrd", "读旧格式的 Excel（.xls）"),
 ]
 
 

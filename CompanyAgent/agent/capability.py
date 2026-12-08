@@ -19,8 +19,11 @@ NAMES = dict(FEATURES)
 MIN_CONTEXT = {"browser": 16000, "browser_vision": 16000, "desktop": 24000}
 FALLBACK = {"desktop": "网页上的事可以改用「操作网页」来做。",
             "browser_vision": "可以照常用读页面文字的方式操作网页。",
+            # 走到这句话时：没有模型能看图，本机的文字识别也没有（有的话图会自动换成认出来的字，版本 33）
             "image_input": "可以把图里的内容用文字发来，或者上传文档。"}
+OCR_VIA = "本机文字识别"     # 模型看不了图、本机有文字识别时，"看图片附件"由它顶上：图先认成字再给模型
 PROBE_TIMEOUT = 10
+VISION_PROBE_TIMEOUT = 30   # 第一次看图要加载视觉部分，比普通请求慢
 WATCH_SECONDS = 60          # 后台每隔多久看一眼各端点在不在线
 META_PREFIX = "caps:"
 
@@ -189,6 +192,9 @@ class Capabilities:
         probed = {} if self.mock() else self.stored(ep)
         mockv = {"tools": True, "vision": False, "pointing": False}
         out = {"name": ep_name(ep, i), "model": ep.get("model") or "", "alive": self.is_alive(ep)}
+        from . import egress
+        if not egress.endpoint_allowed(ep, self.cfg):
+            out["outside"] = True           # 在公司外面，「资料不外传」开着：不用它（设置页上写明）
         src = {}
         for c in CAPS:
             if c in own and own[c] is not None:
@@ -249,6 +255,13 @@ class Capabilities:
         out["probed_at"] = max(pas) if pas else None
         return out
 
+    def sees(self):
+        """有没有端点真的能看图（不算本机文字识别顶替的；"未知"算能，和别处一样放行）。"""
+        try:
+            return bool(self._model_check("image_input", self.models())[0])
+        except Exception:
+            return False
+
     # ---- 功能 ----
     def needs(self, fid):
         """功能对模型的要求：(能力列表, 最小上下文)。"""
@@ -306,7 +319,9 @@ class Capabilities:
                 st.update(ok=False, reason_kind=b["reason_kind"], reason=b["reason"])
             else:
                 ok, unk, via, miss = self._model_check(fid, models)
-                if not ok:
+                if not ok and fid == "image_input" and _ocr_ready():
+                    st.update(via=OCR_VIA, by_ocr=True)        # 版本 33：照常收图，图里的字本机认出来给模型
+                elif not ok:
                     _, min_ctx = self.needs(fid)
                     st.update(ok=False, reason_kind="model", reason=model_reason(fid, miss, multi, min_ctx))
                 else:
@@ -389,7 +404,12 @@ class Capabilities:
         eps = self.endpoints()
         if not eps:
             return [], ""
-        live = [i for i, ep in enumerate(eps) if self.is_alive(ep) is not False] or list(range(len(eps)))
+        # 版本 33「资料不外传」：地址在公司外面的模型不用（对话里有文件、资料库的内容，不能发出去）
+        from . import egress
+        allowed = [i for i, ep in enumerate(eps) if egress.endpoint_allowed(ep, self.cfg)]
+        if not allowed:
+            return [], egress.OUTSIDE_MODEL % (egress.host_of(eps[0].get("base_url")) or "地址没填")
+        live = [i for i in allowed if self.is_alive(eps[i]) is not False] or allowed
         vis = [i for i in live if self.qualifies(eps[i], i, vision=need_vision)]
         if need_vision and not vis:
             return [], self.feature("image_input")["reason"] or model_reason("image_input", "vision", self.multi())
@@ -614,6 +634,66 @@ def last_user_has_images(messages):
     return False
 
 
+def _ocr_ready():
+    try:
+        from . import ocr
+        return ocr.available()
+    except Exception:
+        return False
+
+
+READ_NOTE = "图片里的字（本机识别出来的，可能有个别错字）"
+_read_cache = {}
+
+
+def image_text(url):
+    """一张图（data URL）里的字，用本机的文字识别（agent/ocr.py）。没有这个组件返回 None；认不出字返回空字符串。"""
+    import base64, hashlib
+    from . import ocr
+    if not ocr.available():
+        return None
+    k = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()
+    if k not in _read_cache:
+        try:
+            data = base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else None
+            _read_cache[k] = ocr.recognize(data) if data else ""
+        except Exception:
+            _read_cache[k] = ""
+        if len(_read_cache) > 200:
+            _read_cache.pop(next(iter(_read_cache)))
+    return _read_cache[k]
+
+
+def image_note(url):
+    """模型看不了图时，放在图片位置上的那段文字。没有文字识别返回 None。"""
+    t = image_text(url)
+    if t is None:
+        return None
+    return "[%s：\n%s\n]" % (READ_NOTE, t) if t.strip() else "[一张图片：现在用的模型看不了图，本机也没有从图里认出文字]"
+
+
+def read_images(messages):
+    """版本 33：没有模型能看图时，用本机的文字识别把消息里的图换成认出来的字，接着做，不再叫用户自己转成文字。
+    没有文字识别组件返回 None（调用的人照原来的办法：告诉用户看不了图）。"""
+    from . import ocr
+    if not ocr.available():
+        return None
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
+            parts = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    url = (p.get("image_url") or {}).get("url") or ""
+                    parts.append({"type": "text", "text": image_note(url) or "[图片已省略]"})
+                else:
+                    parts.append(p)
+            m = dict(m, content=parts)
+        out.append(m)
+    return out
+
+
 def strip_images(messages, note="[图片已省略：接入的模型看不了图]"):
     out = []
     for m in messages:
@@ -686,7 +766,7 @@ class _Unreachable(Exception):
     pass
 
 
-def _chat(ep, cfg, messages, tools=None, tool_choice=None, max_tokens=200):
+def _chat(ep, cfg, messages, tools=None, tool_choice=None, max_tokens=200, timeout=None):
     """非流式请求一次。返回 (状态码, 回复 message dict 或错误文字)。连不上抛 _Unreachable。"""
     body = {"model": ep.get("model"), "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": False}
     if tools:
@@ -698,7 +778,7 @@ def _chat(ep, cfg, messages, tools=None, tool_choice=None, max_tokens=200):
     req = urllib.request.Request(str(ep.get("base_url") or "").rstrip("/") + "/chat/completions",
                                  data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=_headers(ep))
     try:
-        resp = _opener(ep).open(req, timeout=PROBE_TIMEOUT)
+        resp = _opener(ep).open(req, timeout=timeout or PROBE_TIMEOUT)
         j = json.loads(resp.read().decode("utf-8", "replace"))
         return 200, ((j.get("choices") or [{}])[0].get("message") or {})
     except urllib.error.HTTPError as e:
@@ -737,13 +817,18 @@ def _answer(r):
 def probe_vision(ep, cfg):
     msgs = [{"role": "user", "content": [{"type": "text", "text": "这张图主要是什么颜色？只回答一个词"},
                                          {"type": "image_url", "image_url": {"url": data_url(red_png())}}]}]
-    code, r = _chat(ep, cfg, msgs, max_tokens=50)
+    # 版本 33：字数给到 400、等 30 秒。原来只给 50 个字、等 10 秒：会思考的多模态模型把字数花在思考上，
+    # 正文是空的，就被当成"不能看图"，于是程序叫用户"把图里的内容用文字发来"。
+    code, r = _chat(ep, cfg, msgs, max_tokens=400, timeout=VISION_PROBE_TIMEOUT)
     if 400 <= code < 500:
         return False
-    if code != 200:
+    if code != 200 or not isinstance(r, dict):
         return None
-    a = str((r or {}).get("content") or "") if isinstance(r, dict) else ""
-    return "红" in a or "red" in a.lower()
+    red = lambda a: "红" in a or "red" in a.lower()
+    content = str(r.get("content") or "")
+    if red(content) or red(str(r.get("reasoning_content") or r.get("reasoning") or "")):
+        return True
+    return False if content.strip() else None         # 正文是空的：没答出来，不知道（不当成"不能"）
 
 
 def parse_point(text):
@@ -893,7 +978,10 @@ def probe_endpoint(ep, cfg):
         t = probe_tools(ep, cfg)
         if t is not None:
             out["tools"] = t
-        v = probe_vision(ep, cfg)
+        try:
+            v = probe_vision(ep, cfg)
+        except _Unreachable:
+            v = None                # 看图那一下超时：不知道能不能看，但端点本身是通的（上面的工具探测刚过）
         if v is not None:
             out["vision"] = v
         if v:

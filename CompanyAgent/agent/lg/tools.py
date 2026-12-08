@@ -152,6 +152,8 @@ def mcp_tools(host, ctx):
             cached = ent["tools"] if ent and ent["key"] == key else None
         if cached is None:
             try:
+                from ..mcp import check_remote
+                check_remote(host.rt.cfg, name, conf)        # 「资料不外传」：公司外面的远程连接器不连
                 _client, lts = load_server(name, conf)
                 cached = lts
                 with host.lock:

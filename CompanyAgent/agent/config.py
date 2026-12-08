@@ -27,7 +27,10 @@ DEFAULTS = {
         "caps": {},
     },
     "approval_mode": "auto",       # manual 每步都问 | auto 只读和新建放行 | full 只有删除仍问
-    "budgets": {"max_steps": 40, "max_failures": 4, "max_minutes": 30,
+    # max_steps、max_minutes：连续做多少步、跑多久之后停下来问要不要继续。0 = 不限（版本 33 起的默认；
+    # 以前是 40 步、30 分钟，读一份长文件就会撞上。Hermes、OpenClaw、Codex 默认都不按步数停）。
+    # 卡在同一个动作上转圈（工具分组里的 loop_guard）和连续失败（max_failures）照样会停。
+    "budgets": {"max_steps": 0, "max_failures": 4, "max_minutes": 0,
                 "tool_result_chars": 6000, "sub_agent_steps": 10},
     # 版本 26：子代理并行（照 Hermes 的 delegation.max_concurrent_children）。max_parallel：同时跑几个（两台小型机，默认 3）；
     # max_tasks：一次最多派几个，超了报错让模型分两次派，不悄悄截掉
@@ -79,7 +82,7 @@ DEFAULTS = {
     # view：panel 在程序里的网页面板里看（浏览器不开窗口）· window 单独开一个看得见的浏览器窗口（docs/操控电脑.md 第 9 节）
     # search_url：面板地址栏里输的不是网址时，用它搜（{q} 换成输入的词）
     "browser": {"enabled": True, "allowed_domains": [], "blocked_domains": [], "allow_local": False, "headless": False,
-                "channel": "auto", "executable_path": "", "idle_minutes": 30, "max_actions": 40,
+                "channel": "auto", "executable_path": "", "idle_minutes": 30, "max_actions": 0,
                 "view": "panel", "search_url": "https://www.baidu.com/s?wd={q}",
                 # 版本 30：view = "own" 时用你自己的 Chrome（装扩展、贴配对码，agent/chrome_relay.py）。port：本机中转的端口；
                 # sites：只允许在你的 Chrome 里打开、操作的网站（和上面 allowed_domains 分开，默认空 = 哪个都不行）
@@ -100,7 +103,12 @@ DEFAULTS = {
            "cards": "auto"},
     # 工具按需加载和重复调用检测（docs/借鉴开源项目.md 第 3 节）：lazy 是 auto（上下文小于 64K 时开）· on · off；
     # loop_guard 是同一个调用、同样的结果连续几次就拦下（0 表示不拦）
-    "tools": {"lazy": "auto", "loop_guard": 3},
+    # script_guard（版本 33）：run_python 的脚本在护栏里跑（agent/scriptguard/run.py）：用户原有的文件改不了、不能启动别的程序。
+    "tools": {"lazy": "auto", "loop_guard": 3, "script_guard": True},
+    # 版本 33「资料不外传」（agent/egress.py）。keep_inside：文件、附件、资料库的内容只发给公司里面的模型，联网搜索、
+    # 网页、脚本都不能把它们带出去。inside_hosts：公司自己的网址（域名在公网上、但是公司的系统），例如 "*.example-corp.com"。
+    # allow_chat_platforms：允许把回答发到公司外面的聊天平台（钉钉、飞书、Telegram 的服务器）；只能在配置文件里写。
+    "privacy": {"keep_inside": True, "inside_hosts": [], "allow_chat_platforms": False},
     # 公司共享目录（docs/借鉴开源项目.md 第 5 节）：dir 是共享盘上的一个文件夹，空着就是没用；多久看一次有没有更新（分钟）
     "shared": {"dir": "", "sync_minutes": 30},
 }

@@ -281,6 +281,10 @@ def transcribe(cfg, wav_bytes, language=None):
         raise ASRError(409, "不认识的识别方式「%s」。请到「设置 → 语音识别」里重新选择。" % engine)
     if engine == "off":
         raise ASRError(409, MSG_OFF)
+    if c.get("base_url") and engine != "sherpa":
+        from . import egress                     # 「资料不外传」：录音不发到公司外面的识别服务（本机识别不受影响）
+        if egress.keep_inside(cfg) and not egress.is_inside_url(c["base_url"], egress.inside_hosts(cfg)):
+            raise ASRError(409, egress.OUTSIDE_TEXT % ("语音识别服务", egress.host_of(c["base_url"])))
     audio_seconds = check_wav(wav_bytes, c["max_seconds"])[0]
     lang = norm_language(language if language not in (None, "") else c.get("language"))
     if lang is None:

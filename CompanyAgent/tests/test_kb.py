@@ -170,7 +170,7 @@ class Parse(unittest.TestCase):
         make_pdf(self.p("scan.pdf"), [[], []])
         with self.assertRaises(docparse.ParseError) as cm:
             docparse.parse_file(self.p("scan.pdf"))
-        self.assertEqual(str(cm.exception), "这份 PDF 是扫描件，读不出文字")
+        self.assertTrue(str(cm.exception).startswith("这份 PDF 是扫描件，读不出文字"))
 
     def test_pptx_one_part_per_slide(self):
         make_pptx(self.p("deck.pptx"))
@@ -344,7 +344,7 @@ class Ingest(KBEnv):
         self.assertEqual(docs["三季度经营汇报.pptx"]["path"], "汇报/三季度经营汇报.pptx")
         self.assertEqual(docs["坏文件.docx"]["status"], "failed")
         self.assertIn("读不出来", docs["坏文件.docx"]["error"])
-        self.assertEqual(docs["扫描件.pdf"]["error"], "这份 PDF 是扫描件，读不出文字")
+        self.assertTrue(docs["扫描件.pdf"]["error"].startswith("这份 PDF 是扫描件，读不出文字"))   # 后面跟着原因（版本 33）
         self.assertEqual((docs[SOP]["kind"], docs[SOP]["family"], docs[SOP]["version_label"]), ("doc", "差旅管理办法", "2026 版"))
         sm = kbm.summary(self.e.rt.kb, kbm.library(store, lib["id"]))
         self.assertEqual((sm["docs"], sm["failed"], sm["state"]), (4, 2, "ready"))

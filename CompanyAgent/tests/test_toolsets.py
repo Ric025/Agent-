@@ -373,7 +373,7 @@ class GuardInRun(Case):
     def test_changing_results_pass(self):
         e = self.env([tc(("read_file", {"path": "a.txt"})), tc(("write_file", {"path": "a.txt", "content": "2"})),
                       tc(("read_file", {"path": "a.txt"})), tc(("read_file", {"path": "a.txt"})), {"content": "好"}], mode="full")
-        e.write("a.txt", "1")
+        e.write("a.txt", "1", own=True)
         sid = e.start("x")
         self.assertTrue(e.rt.wait_idle(sid, 5))
         self.assertEqual(e.status(sid), "done")

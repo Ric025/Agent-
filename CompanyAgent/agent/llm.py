@@ -267,6 +267,9 @@ class OpenAIClient:
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if ep.get("api_key"):
             headers["Authorization"] = "Bearer " + ep["api_key"]
+        from . import egress
+        if not egress.endpoint_allowed(ep, self.cfg):        # 「资料不外传」：外面的模型，任何路走到这里都不发
+            raise LLMError(egress.OUTSIDE_MODEL % (egress.host_of(ep.get("base_url")) or "地址没填"), "blocked")
         req = urllib.request.Request(ep["base_url"].rstrip("/") + "/chat/completions",
                                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers)
         # 内网端点不走系统代理

@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from .. import context, hooks, policy
 from ..loop import OVERFLOW_NOTE
-from ..loop import (UNKNOWN_TEXT, VOID_TEXT, DISABLED_TEXT, DENIED_TEXT, MISMATCH_TEXT, TERMINAL, Counters,
+from ..loop import (UNKNOWN_TEXT, VOID_TEXT, DISABLED_TEXT, DENIED_TEXT, denied_text, MISMATCH_TEXT, TERMINAL, Counters,
                     action_for, Shutdown, with_display)
 from .. import capability, pageview
 from ..llm import LLMError
@@ -178,9 +178,9 @@ class TaskKernel:
         if c.failures >= (self.budget("max_failures") or 4):
             raise Abort("stop", "paused", "连续失败")
         if model and not self.sub:
-            minutes = self.budget("max_minutes") or 30
-            if time.time() - c.started - c.waited > minutes * 60:
-                self.notice("这次已经运行超过 %d 分钟，先停下来。需要的话点继续。" % minutes)
+            minutes = context.limit_of(self.budget("max_minutes"))          # 0 = 不限（版本 33 起的默认）
+            if minutes and time.time() - c.started - c.waited > minutes * 60:
+                self.notice("这次已经运行超过 %g 分钟，先停下来。需要的话点继续。" % minutes)
                 raise Abort("stop", "paused", "超时")
 
     # ---- 账本查询 ----
@@ -426,7 +426,7 @@ class TaskKernel:
                                        truncated=bool(r.get("truncated")), extra=r.get("extra"))
                 if st == "denied":
                     by_setting = isinstance(a.get("result"), dict) and a["result"].get("by") == "setting"
-                    return self.finish(call, False, DISABLED_TEXT if by_setting else DENIED_TEXT, a)
+                    return self.finish(call, False, DISABLED_TEXT if by_setting else denied_text((a or {}).get("risk")), a)
                 if st == "voided":
                     return self.finish(call, False, VOID_TEXT, a)
                 if st == "awaiting":
@@ -624,6 +624,7 @@ class TaskKernel:
         told = self.vision_gate(req, rev, input_id)
         if told is not None:
             return told
+        req = self.read_for_blind(req)
         req = self.choose_model(req)
         while True:
             resp = self.call_model_fit(handler, req)
@@ -846,29 +847,33 @@ class TaskKernel:
 
     def prune_pages(self, request):
         """浏览器和桌面的结果只留最近一次的全文，更早的换成一行；最近一次带截图时，后面跟一条带图的用户消息。
+        读文件带回来的图（图片文件、扫描件的一页，版本 33）同样：只有最近一次的给模型看。
         只改这次请求，不改检查点（docs/操控电脑.md 2.3）。"""
         msgs, changed, last = self.slim(request.messages)
-        if last is None:
+        view = None
+        for i in range(len(msgs) - 1, -1, -1):
+            m = msgs[i]
+            if isinstance(m, ToolMessage) and not pageview.is_page_tool(m.name) \
+                    and (self.result_of(m.tool_call_id) or {}).get("image"):
+                view = i
+                break
+        inserts = []
+        for i, caption in ((last, "（上面那一步的截图）"), (view, context.VIEW_CAPTION)):
+            if i is None:
+                continue
+            r = self.result_of(msgs[i].tool_call_id) or {}
+            if r.get("image"):
+                j = i + 1
+                while j < len(msgs) and isinstance(msgs[j], ToolMessage):
+                    j += 1
+                inserts.append((j, r["image"], caption))        # 图放在这一组工具结果之后（插在下一条消息之前）
+        if not inserts:
             return request.override(messages=msgs) if changed else request
-        out = []
-        for i, m in enumerate(msgs):
-            out.append(m)
-            if i == last:
-                r = self.result_of(m.tool_call_id) or {}
-                if r.get("image"):
-                    j = i + 1
-                    while j < len(msgs) and isinstance(msgs[j], ToolMessage):
-                        j += 1
-                    # 截图放在这一组工具结果之后（插在下一条消息之前）
-                    self._pending_shot = (j, r["image"])
-        shot = getattr(self, "_pending_shot", None)
-        self._pending_shot = None
-        if shot:
-            j, url = shot
-            out.insert(j, HumanMessage(content=[{"type": "text", "text": "（上面那一步的截图）"},
+        out = list(msgs)
+        for j, url, caption in sorted(inserts, key=lambda t: t[0], reverse=True):
+            out.insert(j, HumanMessage(content=[{"type": "text", "text": caption},
                                                 {"type": "image_url", "image_url": {"url": url}}]))
-            changed = True
-        return request.override(messages=out) if changed else request
+        return request.override(messages=out)
 
     def strip_images(self, request):
         msgs = []
@@ -876,6 +881,37 @@ class TaskKernel:
             if isinstance(m, HumanMessage) and self._has_image(m):
                 m = m.model_copy(update={"content": [b if not (isinstance(b, dict) and b.get("type") in ("image_url", "image"))
                                                      else {"type": "text", "text": "[图片已省略]"} for b in m.content]})
+            msgs.append(m)
+        return request.override(messages=msgs)
+
+    def read_for_blind(self, request):
+        """版本 33：最新的消息带图、没有端点能看图：用本机的文字识别把图换成认出来的字，接着做。
+        没有文字识别组件时不动（vision_gate 已经用原话告诉用户了）。"""
+        last_h = next((m for m in reversed(request.messages) if isinstance(m, (HumanMessage, AIMessage))), None)
+        if not (isinstance(last_h, HumanMessage) and self._has_image(last_h)):
+            return request
+        if capability.get(self.rt).candidates(need_vision=True)[0]:
+            return request
+        return self.read_images(request) or request
+
+    def read_images(self, request):
+        """消息里的图换成本机文字识别认出来的字。没有文字识别组件返回 None。"""
+        from .. import ocr
+        if not ocr.available():
+            return None
+        msgs = []
+        for m in request.messages:
+            if isinstance(m, HumanMessage) and self._has_image(m):
+                parts = []
+                for b in m.content:
+                    if isinstance(b, dict) and b.get("type") == "image_url":
+                        url = (b.get("image_url") or {}).get("url") if isinstance(b.get("image_url"), dict) else b.get("image_url")
+                        parts.append({"type": "text", "text": capability.image_note(str(url or "")) or "[图片已省略]"})
+                    elif isinstance(b, dict) and b.get("type") == "image":
+                        parts.append({"type": "text", "text": "[图片已省略]"})
+                    else:
+                        parts.append(b)
+                m = m.model_copy(update={"content": parts})
             msgs.append(m)
         return request.override(messages=msgs)
 
@@ -892,6 +928,9 @@ class TaskKernel:
         order, why = capability.get(self.rt).candidates(need_vision=True)
         if order:
             return None
+        from .. import ocr
+        if ocr.available():
+            return None             # 版本 33：有本机的文字识别，choose_model 会把图换成认出来的字，接着做
         last_h = next((m for m in reversed(msgs) if isinstance(m, (HumanMessage, AIMessage))), None)
         if not (isinstance(last_h, HumanMessage) and self._has_image(last_h)):
             return None

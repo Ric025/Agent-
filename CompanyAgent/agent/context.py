@@ -8,6 +8,7 @@ import json, math, os, re, time
 CHAT_TYPES = ("user_message", "assistant_message", "tool_result")
 SUMMARY_PREFIX = "【此前进展摘要，由系统整理】\n"
 KEEP_IMAGES = 3
+VIEW_CAPTION = "（上面那一步读到的图）"       # 读文件带回来的图放在用户消息里给模型看时，前面这句话
 
 MAIN_PROMPT = """你是「{display_name}」，运行在员工电脑上的办公 Agent。用户通常是公司的管理者：先给结论，说人话，简短。
 
@@ -23,6 +24,8 @@ MAIN_PROMPT = """你是「{display_name}」，运行在员工电脑上的办公 
 - 数字、金额、行数、单号一律引用工具返回的原值，不要心算，不要改写。
 - 资料里查不到就明说查不到，不要编造。区分"资料明确写了"和"我的推测"。
 - 删除、覆盖、运行代码、对外发送会先征求用户同意。被拒绝后不要换个办法绕过去，问用户想怎么做。
+- 用户原有的文件不要直接改：改好的另存成新文件（原名后面加“_修改版”），原文件留着。用户明说要改原文件时才改。
+- 读文件一律用 read_file、excel_read：Word、Excel、PPT、PDF、网页、图片、扫描件都能直接读，不要写脚本解析，也不要叫用户先转格式。
 - 工具报错时读错误信息、改正参数再试；同一个错误连续两次就停下来告诉用户。
 - 能自己判断的不要问用户。用户在哪、现在几点、指的是哪个文件（只有一个像的）、要什么格式，按"当前环境"、记忆和上下文里最可能的先做，并用一句话说明你是按什么判断的，方便用户纠正。判断不了，而且做错了难挽回（改或删文件、提交、对外发送）或者几种可能差别很大，才提问。
 - 路径默认相对于工作区根目录；工作区以外的文件写完整路径（例如 ~/Documents/报表.xlsx）。
@@ -372,12 +375,20 @@ def turn_is_deep(events):
     return False
 
 
-def step_limit(base, deep):
-    """这一轮的步数上限：深入研究翻倍，不超过 60（本来就超过 60 的不降）。"""
+def limit_of(v):
+    """设置里的一个上限（步数、分钟数、次数）：0、没填、写得不对都当"不限"，返回 0（版本 33）。"""
     try:
-        b = int(base or 40)
+        n = float(v or 0)
     except (TypeError, ValueError):
-        b = 40
+        return 0
+    return n if n > 0 else 0
+
+
+def step_limit(base, deep):
+    """这一轮的步数上限，0 = 不限。设了上限时：深入研究翻倍，不超过 60（本来就超过 60 的不降）。"""
+    b = int(limit_of(base))
+    if not b:
+        return 0
     return max(b, min(b * 2, DEEP_STEPS_MAX)) if deep else b
 
 
@@ -448,11 +459,14 @@ def project_events(evs, summary_text=None):
             results.setdefault(e["payload"].get("call_id"), e["payload"])
     # 浏览器和桌面的结果：只有最近一次的给全文，更早的换成一行（docs/操控电脑.md 2.3）
     last_page = None
+    last_view = None        # 版本 33：读文件带回来的图（图片文件、扫描件的一页）也只有最近一次的给模型看
     for e in evs:
         if e["type"] == "assistant_message":
             for c in e["payload"].get("tool_calls") or []:
                 if pageview.is_page_tool(c.get("name")) and c.get("id") in results:
                     last_page = c["id"]
+                elif c.get("id") in results and results[c["id"]].get("image"):
+                    last_view = c["id"]
     # 资料检索的结果：只有最近两次是全文，更早的换成一行（docs/两种模式.md 3.2）
     kb_keep = pageview.recent_kb_calls(evs, results)
     web_keep = pageview.recent_web_calls(evs, results)          # 读网页的正文：同样只留最近两次（版本 29）
@@ -482,7 +496,7 @@ def project_events(evs, summary_text=None):
             msgs.append({"role": "assistant", "content": p.get("content") or None,
                          "tool_calls": [{"id": c["id"], "type": "function",
                                          "function": {"name": c.get("name") or "", "arguments": _args_json(c)}} for c in calls]})
-            shot = None
+            shot = view = None
             for c in calls:
                 r = results.get(c["id"])
                 # 正常情况下每个调用都有结果；没有时补一句占位，保证消息顺序合法
@@ -496,11 +510,16 @@ def project_events(evs, summary_text=None):
                         body = pageview.omitted(body)
                     elif r.get("image"):
                         shot = r["image"]
+                elif r and r.get("image") and c["id"] == last_view:
+                    view = r["image"]
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": body})
             if shot:
                 # 截图只能放在用户消息里给模型看：紧跟在这一组工具结果后面
                 msgs.append({"role": "user", "content": [{"type": "text", "text": "（上面那一步的截图）"},
                                                           {"type": "image_url", "image_url": {"url": shot}}]})
+            if view:
+                msgs.append({"role": "user", "content": [{"type": "text", "text": VIEW_CAPTION},
+                                                          {"type": "image_url", "image_url": {"url": view}}]})
     out = []
     for m in msgs:
         if out and m["role"] == "user" and out[-1]["role"] == "user":

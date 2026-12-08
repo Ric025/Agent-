@@ -46,6 +46,12 @@ class Adapter:
     NAME, LABEL, MAX_LEN = "", "", 3500
     FIELDS = []          # [{"key", "label", "secret": bool, "required": bool, "hint"}]：设置页照这个画
 
+    @classmethod
+    def api_base(cls, conf):
+        """助手的回答发到哪台服务器（网址）。「资料不外传」开着时，在公司外面的平台不启动（gateway.outside）。
+        真的平台都要写；只有测试里不连任何服务器的假平台留空。"""
+        return ""
+
     def __init__(self, gw, conf):
         self.gw, self.conf = gw, dict(conf or {})
         self.state, self.error, self.detail = "off", "", ""
@@ -112,6 +118,10 @@ class Telegram(Adapter):
     FIELDS = [{"key": "token", "label": "机器人的 token", "secret": True, "required": True,
                "hint": "在 Telegram 里找 @BotFather，发 /newbot 建一个机器人，它会给一串 token"},
               {"key": "base_url", "label": "接口地址", "hint": "一般不填。公司有自己的 Bot API 服务或者要走转发时才填"}]
+
+    @classmethod
+    def api_base(cls, conf):
+        return (conf.get("base_url") or "https://api.telegram.org")
 
     def api(self, method, body=None, timeout=20):
         base = (self.conf.get("base_url") or "https://api.telegram.org").rstrip("/")
@@ -181,6 +191,10 @@ class DingTalk(Adapter):
                "hint": "钉钉开放平台 → 应用开发 → 企业内部应用 → 建一个应用，加“机器人”能力，消息接收模式选 Stream"},
               {"key": "client_secret", "label": "Client Secret（AppSecret）", "secret": True, "required": True},
               {"key": "open_api", "label": "接口地址", "hint": "一般不填"}]
+
+    @classmethod
+    def api_base(cls, conf):
+        return "https://api.dingtalk.com"
 
     def __init__(self, gw, conf):
         super().__init__(gw, conf)
@@ -354,6 +368,10 @@ class Feishu(Adapter):
                "hint": "飞书开放平台 → 建一个企业自建应用，加“机器人”能力；事件订阅选“使用长连接接收事件”，订阅“接收消息”；开通读取和发送消息的权限"},
               {"key": "app_secret", "label": "App Secret", "secret": True, "required": True},
               {"key": "domain", "label": "开放平台地址", "hint": "一般不填（默认 https://open.feishu.cn；海外版 Lark 填 https://open.larksuite.com）"}]
+
+    @classmethod
+    def api_base(cls, conf):
+        return (conf.get("domain") or "https://open.feishu.cn")
 
     def __init__(self, gw, conf):
         super().__init__(gw, conf)

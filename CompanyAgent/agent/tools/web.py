@@ -23,6 +23,18 @@ def site_risk(ctx, host):
     return "read" if ws.get("egress") == "open" else "external"
 
 
+SEARCH_HINT = "换成几个关键词再搜，不要把文件里的句子放进去。"
+
+
+def _outgoing(check):
+    """「资料不外传」（agent/egress.py）：搜索词、网址要发到公司外面去，夹带了资料原话的不发。"""
+    from .. import egress
+    try:
+        check(egress)
+    except egress.Blocked as e:
+        raise ToolError(str(e))
+
+
 def assess_fetch(ctx, args):
     from .. import webread, browser as bmod
     url, why = webread.check(args.get("url"), ctx.cfg, getattr(ctx.rt, "http_port", None), resolve=False)
@@ -63,6 +75,7 @@ def web_fetch(ctx, url, part=1, find=None):
     a = assess_fetch(ctx, {"url": url})
     if a["refuse"]:
         raise ToolError(a["refuse"])
+    _outgoing(lambda eg: eg.check_fetch(ctx.rt, ctx.sid, a["url"]))
     try:
         doc = webread.read(a["url"], ctx.cfg, getattr(ctx.rt, "http_port", None))
     except webread.ReadError as e:
@@ -81,6 +94,7 @@ def _gh_on(ctx):
       required=["query"], risk="external", enabled=_gh_on, sub_ok=True)
 def github_search(ctx, query, sort="stars"):
     from .. import skillhub
+    _outgoing(lambda eg: eg.check_outgoing(ctx.rt, ctx.sid, query, "搜索词", SEARCH_HINT))
     try:
         res = skillhub.search_repos(query, skillhub.allowed_hosts(ctx.cfg), limit=8, sort=sort or "stars", api=skillhub.api_base(ctx.cfg))
     except skillhub.HubError as e:
@@ -97,6 +111,7 @@ def _search_on(ctx):
 @tool("web_search", "联网搜索：只发出搜索词，返回标题、网址和摘要。要看正文用 web_fetch", {"query": S("搜索词")}, risk="external", enabled=_search_on, sub_ok=True)
 def web_search(ctx, query):
     from .. import websearch
+    _outgoing(lambda eg: eg.check_outgoing(ctx.rt, ctx.sid, query, "搜索词", SEARCH_HINT))
     try:
         r = websearch.search(ctx.cfg, query)
     except websearch.SearchError as e:

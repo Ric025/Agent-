@@ -53,6 +53,8 @@ class Contents(unittest.TestCase):
 
     def test_program_parts(self):
         rels = [r.replace(os.sep, "/") for r, _ in build.app_files()]
+        for must in ("agent/scriptguard/run.py", "agent/egress.py", "agent/ocr.py", "agent/doctext.py", "agent/oldformats.py"):   # 版本 33
+            self.assertIn(must, rels)
         for must in ("agent/__main__.py", "agent/appwin.py", "agent/templates.json", "ui/index.html", "ui/app.js", "ui/starting.html",
                      "chrome-extension/manifest.json", "docs/安装到公司电脑.md", "site.example.json"):
             self.assertIn(must, rels)
@@ -88,7 +90,8 @@ class Contents(unittest.TestCase):
         for f in files:
             self.assertTrue(os.path.isfile(f))
         text = "".join(read("setup", os.path.basename(f)) for f in files)
-        for pkg in ("langchain", "langgraph", "playwright", "openpyxl", "python-docx", "python-pptx", "pypdf", "websockets", "pandas"):
+        for pkg in ("langchain", "langgraph", "playwright", "openpyxl", "python-docx", "python-pptx", "pypdf", "websockets", "pandas",
+                    "rapidocr-onnxruntime", "pypdfium2", "xlrd"):
             self.assertRegex(text, r"(?m)^%s\b" % re.escape(pkg))
 
     def test_self_test_imports_cover_requirements(self):
@@ -98,7 +101,7 @@ class Contents(unittest.TestCase):
                 "langchain-mcp-adapters": "langchain_mcp_adapters", "httpx": "httpx", "openpyxl": "openpyxl", "python-docx": "docx",
                 "python-pptx": "pptx", "pypdf": "pypdf", "numpy": "numpy", "playwright": "playwright.sync_api", "chromadb": "chromadb",
                 "langchain-chroma": "langchain_chroma", "langchain-classic": "langchain_classic", "websockets": "websockets",
-                "pandas": "pandas"}
+                "pandas": "pandas", "rapidocr-onnxruntime": "rapidocr_onnxruntime", "pypdfium2": "pypdfium2", "xlrd": "xlrd"}
         names = []
         for f in build.requirement_files():
             for line in read("setup", os.path.basename(f)).splitlines():
@@ -196,6 +199,31 @@ class Installer(unittest.TestCase):
         self.assertNotIn("{commonpf", self.iss.lower())
         self.assertNotIn("HKLM", self.iss)
         self.assertNotIn("[Registry]", self.iss)
+
+    def test_install_location_can_be_chosen(self):
+        """版本 33：用户说"安装路径不可以选择，变成安装路径可以选择"。第一次安装出选位置那一页，升级装回原处。"""
+        self.assertEqual(self.setting("DisableDirPage"), "auto")
+        self.assertEqual(self.setting("UsePreviousAppDir"), "yes")
+        self.assertEqual(self.setting("AppendDefaultDirName"), "yes")
+        code = self.iss[self.iss.index("[Code]"):]
+        for want in ("function NextButtonClick(CurPageID: Integer): Boolean;", "wpSelectDir", "WizardSilent()", "function CanWriteTo(",
+                     "function FolderIsEmpty(", "function IsOurFolder(", "这个位置写不进去", "已经有别的东西了"):
+            self.assertIn(want, code)
+        # 升级时要清掉的子文件夹都在 {app} 下面：换了位置也跟着走，不会写死默认路径
+        for m in re.findall(r'(?m)^Type: filesandordirs; Name: "([^"]+)"', self.iss):
+            self.assertTrue(m.startswith("{app}\\"), m)
+        v = read("setup", "windows", "verify.py")
+        self.assertIn('"/DIR=" + custom', v)
+        self.assertIn("我的 程序", v)                                         # 路径里有中文和空格
+
+    def test_ocr_is_checked_offline(self):
+        """版本 33：安装包里的文字识别在构建时、装好以后各验一次，而且把代理指到连不上的地址（证明不联网）。"""
+        compile(build.OCR_CHECK, "ocr_check", "exec")
+        self.assertEqual(set(build.OFFLINE), {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+        self.assertIn("ocr_self_test(py, stage)", read("setup", "windows", "build.py"))
+        self.assertIn("build_mod.OCR_CHECK", read("setup", "windows", "verify.py"))
+        for mod in ("rapidocr_onnxruntime", "onnxruntime", "cv2", "pypdfium2", "xlrd"):
+            self.assertIn(mod, build.MODULES)
 
     def test_app_id_is_fixed(self):
         # 改了它，新版本就装成另一个程序，旧的不会被替换

@@ -10,12 +10,14 @@ import os
 RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": "覆盖", "delete": "删除",
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
               "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
-              "own_submit": "在你的 Chrome 里提交"}
+              "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件"}
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
 
 
 # 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
-ALWAYS_ASK = ("delete", "own_submit")
+# original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
+# 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
+ALWAYS_ASK = ("delete", "own_submit", "original")
 
 
 def always_asks(risk):
@@ -58,7 +60,7 @@ def decide(risk, mode="auto", setting=None):
         return "allow" if setting == "allow" else "ask"
     if risk == "own_submit":
         return "ask"            # 版本 30：在你自己的 Chrome 里提交、发送、上传，任何批准方式下都先问（用的是你登录着的账号）
-    if risk == "delete":
+    if risk in ("delete", "original"):
         return "ask"
     if setting == "allow":
         return "allow"

@@ -98,7 +98,7 @@ class LGNormalPath(Case):
 class LGApprovals(Case):
     def test_overwrite_waits_then_runs(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "改好了"}], mode="auto")
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
         self.assertEqual(e.read("a.txt"), "旧")
@@ -127,7 +127,7 @@ class LGApprovals(Case):
 
     def test_deny_tells_model(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "好的，不改了"}])
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
         aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
@@ -142,7 +142,7 @@ class LGApprovals(Case):
     def test_always_allow(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "1"})), tc(("write_file", {"path": "a.txt", "content": "2"})),
                          {"content": "好"}])
-        e.write("a.txt", "0")
+        e.write("a.txt", "0", own=True)
         sid = e.start("改两次")
         self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
         e.rt.decide(e.rt.store.actions(sid, states=("awaiting",))[0]["id"], True, always=True)
@@ -168,7 +168,7 @@ class LGApprovals(Case):
 
     def test_full_mode_runs_overwrite_and_manual_asks_read(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "新"})), {"content": "好"}], mode="full")
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改")
         self.assertTrue(e.rt.wait_idle(sid, 10))
         self.assertEqual(e.read("a.txt"), "新")
@@ -183,8 +183,8 @@ class LGApprovals(Case):
     def test_two_approvals_in_one_reply(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "A"}), ("write_file", {"path": "b.txt", "content": "B"})),
                          {"content": "好"}])
-        e.write("a.txt", "0")
-        e.write("b.txt", "0")
+        e.write("a.txt", "0", own=True)
+        e.write("b.txt", "0", own=True)
         sid = e.start("改两个")
         self.assertTrue(wait_until(lambda: len(e.rt.store.actions(sid, states=("awaiting",))) == 2, 10))
         a1, a2 = e.rt.store.actions(sid, states=("awaiting",))
@@ -202,8 +202,8 @@ class LGApprovals(Case):
     def test_always_allow_covers_same_batch(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "A"}), ("write_file", {"path": "b.txt", "content": "B"})),
                          {"content": "好"}])
-        e.write("a.txt", "0")
-        e.write("b.txt", "0")
+        e.write("a.txt", "0", own=True)
+        e.write("b.txt", "0", own=True)
         sid = e.start("改两个")
         self.assertTrue(wait_until(lambda: len(e.rt.store.actions(sid, states=("awaiting",))) == 2, 10))
         a1 = e.rt.store.actions(sid, states=("awaiting",))[0]
@@ -237,7 +237,7 @@ class LGChangeOfMind(Case):
     def test_change_while_waiting_approval(self):
         e = self.lg_env([tc(("write_file", {"path": "a.txt", "content": "新"}), ("write_file", {"path": "c.txt", "content": "c"})),
                          {"content": "明白，改成写 b"}])
-        e.write("a.txt", "旧")
+        e.write("a.txt", "旧", own=True)
         sid = e.start("改 a.txt 并写 c.txt")
         self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
         aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]

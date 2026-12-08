@@ -100,6 +100,9 @@ class Runtime:
     def __init__(self, cfg, llm_factory=None, app_dir=None, review_llm_factory=None):
         self.cfg = cfg
         self.app_dir = app_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        # 文字识别认过的结果、旧格式转好的文件放这里（版本 33，agent/ocr.py）：同一个文件不用重认
+        from . import ocr
+        ocr.CACHE_DIR = os.path.join(cfg.home, "cache", "ocr")
         self.store = Store(cfg.home)
         toolreg.load_all()
         # 公司共享目录（docs/借鉴开源项目.md 第 5 节）：先用本机上次同步的缓存把下发的设置叠加上（不碰共享盘，很快），
@@ -1388,7 +1391,8 @@ class Runtime:
             if ent and ent.get("client"):
                 ent["client"].close()
             try:
-                from .mcp import client_for
+                from .mcp import client_for, check_remote
+                check_remote(self.cfg, name, conf)
                 c = client_for(name, conf)          # 写了 url 的是远程连接器（版本 21），否则本机启动
                 c.start()
                 self._mcp[name] = {"key": key, "client": c, "failed_at": 0}

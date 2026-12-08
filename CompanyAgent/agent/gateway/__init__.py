@@ -86,6 +86,19 @@ class Gateway:
     def enabled(self):
         return bool(self.conf().get("enabled"))
 
+    def outside(self, name, cls, conf):
+        """「资料不外传」（agent/egress.py）开着、这个聊天平台的服务器又在公司外面：返回不启动的原因；否则空串。
+        自己部署在内网的（飞书私有化、自建的 Telegram 接口）地址在里面，照常用。
+        确实要用外面的平台：配置里写 privacy.allow_chat_platforms = true（由公司决定）。"""
+        from .. import egress
+        cfg = self.rt.cfg
+        if not egress.keep_inside(cfg) or cfg.get("privacy", "allow_chat_platforms", default=False) is True:
+            return ""
+        base = cls.api_base(conf)           # 这个平台的回答发到哪台服务器（platforms.py 里每个平台自己说）
+        if not base or egress.is_inside_url(base, egress.inside_hosts(cfg)):
+            return ""
+        return egress.CHAT_TEXT % cls.LABEL
+
     # ---------------- 启停 ----------------
     def start(self):
         """启动：开着的、填好了的平台各起一个适配器；再起一条线程把助手的回答送回聊天里。"""
@@ -94,9 +107,14 @@ class Gateway:
             if self.started or not self.enabled() or self.rt.closing:
                 return
             self.started = True
+            self.refused = {}
             for name, cls in platforms.ADAPTERS.items():
                 conf = self.platform_conf(name)
                 if not conf.get("enabled"):
+                    continue
+                why = self.outside(name, cls, conf)
+                if why:
+                    self.refused[name] = why            # 「资料不外传」：这个平台的服务器在公司外面，不启动
                     continue
                 ad = cls(self, conf)
                 self.adapters[name] = ad
@@ -138,7 +156,8 @@ class Gateway:
             ad = self.adapters.get(name)
             out.append({"platform": name, "label": cls.LABEL, "enabled": bool(conf.get("enabled")),
                         "configured": all(conf.get(f["key"]) for f in cls.FIELDS if f.get("required")),
-                        "state": ad.state if ad is not None else "off", "error": ad.error if ad is not None else "",
+                        "state": ad.state if ad is not None else ("error" if name in getattr(self, "refused", {}) else "off"),
+                        "error": ad.error if ad is not None else getattr(self, "refused", {}).get(name, ""),
                         "detail": ad.detail if ad is not None else "",
                         "allowed_users": [str(x) for x in (conf.get("allowed_users") or [])]})
         return out

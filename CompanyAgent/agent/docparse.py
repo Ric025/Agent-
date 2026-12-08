@@ -21,11 +21,14 @@ OVERLAP_MAX = 80                # 重叠的那一句最多多少 token
 EXCEL_MAX_ROWS = 20000
 HEAD_MAX_CHARS = 40
 
-DOC_EXT = {".docx", ".pdf"}
+# 版本 33：多认网页、旧格式（.doc/.ppt/.rtf/.odt/.xls，要这台电脑上有能转换的程序或组件）；扫描件 PDF、文档里的图片做文字识别。
+# 单独的图片文件不自动收（一个资料文件夹里常有很多和内容无关的图）。
+DOC_EXT = {".docx", ".pdf", ".doc", ".rtf", ".odt", ".wps"}
 TEXT_EXT = {".txt", ".md", ".markdown"}
-SHEET_EXT = {".xlsx", ".xlsm", ".csv"}
-SLIDE_EXT = {".pptx"}
-SUPPORTED = DOC_EXT | TEXT_EXT | SHEET_EXT | SLIDE_EXT
+HTML_EXT = {".html", ".htm"}
+SHEET_EXT = {".xlsx", ".xlsm", ".csv", ".xls"}
+SLIDE_EXT = {".pptx", ".ppt", ".pps", ".odp"}
+SUPPORTED = DOC_EXT | TEXT_EXT | HTML_EXT | SHEET_EXT | SLIDE_EXT
 
 
 class ParseError(Exception):
@@ -312,9 +315,11 @@ def _outline_level(p):
 
 def parse_docx(path):
     import docx
+    from . import doctext
     d = docx.Document(path)
     b = _Builder()
     chars = 0
+    pics = doctext._Pictures(path)          # 文档里的图片（截图、扫描页）：认出里面的字，接在所在的那一段后面
     for blk in _iter_docx_blocks(d):
         if blk.__class__.__name__ == "Table":
             for r in blk.rows:
@@ -328,7 +333,11 @@ def parse_docx(path):
                 b.para(line)
             continue
         text = blk.text.strip()
+        seen = [t for t in (pics.text(x) for x in doctext._docx_blobs(blk, d)) if t]
         if not text:
+            for t in seen:
+                chars += len(t)
+                b.block("图片里的字：" + t)
             continue
         chars += len(text)
         rank = None
@@ -342,19 +351,30 @@ def parse_docx(path):
             b.heading(text, rank=rank)
         else:
             b.block(text)
-    return b.build(), {"chars": chars}
+        for t in seen:
+            chars += len(t)
+            b.block("图片里的字：" + t)
+    return b.build(), {"chars": chars, "ocr_images": pics.count}
 
 
 def parse_pdf(path):
     import pypdf
+    from . import doctext, ocr
     rd = pypdf.PdfReader(path)
     b = _Builder()
-    total = 0
+    total, by_ocr, why = 0, 0, ""
     for i, page in enumerate(rd.pages):
         try:
             text = page.extract_text() or ""
         except Exception:
             text = ""
+        if len(re.sub(r"\s", "", text)) < doctext.PAGE_MIN_CHARS:      # 没有文字的页（扫描件）：认图（版本 33）
+            try:
+                seen = ocr.pdf_page_text(path, i, page)
+                if len(seen.strip()) > len(text.strip()):
+                    text, by_ocr = seen, by_ocr + 1
+            except ocr.OcrError as e:
+                why = str(e)
         total += len(re.sub(r"\s", "", text))
         b.set_page(i + 1)
         para = []
@@ -380,8 +400,8 @@ def parse_pdf(path):
                 flush()
         flush()
     if len(rd.pages) and total < 10:
-        raise ParseError("这份 PDF 是扫描件，读不出文字")
-    return b.build(), {"pages": len(rd.pages)}
+        raise ParseError("这份 PDF 是扫描件，读不出文字" + ("（%s）" % why if why else ""))
+    return b.build(), {"pages": len(rd.pages), "ocr_pages": by_ocr}
 
 
 def _shape_texts(shapes, title_shape):
@@ -411,8 +431,10 @@ def _shape_texts(shapes, title_shape):
 
 def parse_pptx(path):
     import pptx
+    from . import doctext
     prs = pptx.Presentation(path)
     out = []
+    pics = doctext._Pictures(path)          # 整页是一张截图的幻灯片很常见：认出图片里的字（版本 33）
     for i, sl in enumerate(prs.slides):
         title_shape = sl.shapes.title if sl.shapes.title is not None else None
         title = title_shape.text_frame.text.strip().replace("\n", " ") if title_shape is not None and title_shape.has_text_frame else ""
@@ -431,6 +453,10 @@ def parse_pptx(path):
         body += lines
         for t in tables:
             body.append("表格：\n" + t)
+        for blob in doctext._slide_blobs(sl.shapes):
+            seen = pics.text(blob)
+            if seen:
+                body.append("图片里的字：\n" + seen)
         if notes:
             body.append("备注：" + notes)
         text = "\n".join(body).strip()
@@ -573,6 +599,41 @@ def parse_xlsx(path):
     return out, {"sheets": sheets, "rows": total, "qa": bool(sheets) and qa_sheets == sheets}
 
 
+def parse_xls(path):
+    """旧格式的 Excel（.xls）：用 xlrd 读，之后和 .xlsx 一样切。"""
+    try:
+        import xlrd
+    except ImportError:
+        raise ParseError("旧格式的 Excel（.xls）要 xlrd 组件才能读；或者另存为 .xlsx")
+    wb = xlrd.open_workbook(path)
+    out, total, qa_sheets, sheets = [], 0, 0, 0
+    for sh in wb.sheets():
+        rows = []
+        for r in range(min(sh.nrows, EXCEL_MAX_ROWS)):
+            vals = []
+            for c in range(sh.ncols):
+                cell = sh.cell(r, c)
+                v = cell.value
+                if cell.ctype == 3:
+                    try:
+                        v = xlrd.xldate_as_datetime(v, wb.datemode)
+                    except Exception:
+                        pass
+                elif cell.ctype in (0, 6):
+                    v = None
+                vals.append(v)
+            rows.append((r + 1, tuple(vals)))
+        rows = _trim_rows(rows)
+        if not rows:
+            continue
+        sheets += 1
+        total += max(0, len(rows) - 1)
+        secs, qa = _table_sections(sh.name, rows, "工作表「%s」" % sh.name)
+        qa_sheets += 1 if qa else 0
+        out += secs
+    return out, {"sheets": sheets, "rows": total, "qa": bool(sheets) and qa_sheets == sheets}
+
+
 def parse_csv(path):
     text = _read_text(path)
     try:
@@ -590,6 +651,34 @@ def parse_file(path):
     """一个文件 → {"kind", "meta", "sections", "tokens"}。读不出来抛 ParseError 或底层库的异常。"""
     ext = os.path.splitext(path)[1].lower()
     meta = {}
+    if ext in (".doc", ".rtf", ".odt", ".wps", ".ppt", ".pps", ".odp"):
+        # 旧格式：自己解析，直接读出文字（agent/oldformats.py）；不打开 Office。读不了就说明原因
+        from . import doctext
+        try:
+            doc = doctext.read_old(path)
+        except doctext.DocError as e:
+            raise ParseError(str(e))
+        if doc.kind == "slides":
+            secs = []
+            for label, body in doc.segs:
+                for sec in parse_text(body, markdown=False):
+                    sec["loc"] = label if not sec.get("loc") else "%s · %s" % (label, sec["loc"])
+                    secs.append(sec)
+            meta = {"slides": len(doc.segs)}
+            return {"kind": "slides", "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+        text = doc.text
+        secs = parse_text(text, markdown=True)
+        return {"kind": "text", "meta": {"chars": len(text)}, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+    if ext in HTML_EXT:
+        from . import doctext
+        text = doctext.read_html(path).text
+        secs = parse_text(text, markdown=True)
+        meta = {"chars": len(text)}
+        return {"kind": "text", "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+    if ext == ".xls":
+        secs, meta = parse_xls(path)
+        kind = "qa" if meta.pop("qa", False) else "sheet"
+        return {"kind": kind, "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
     if ext == ".docx":
         secs, meta = parse_docx(path)
     elif ext == ".pdf":
