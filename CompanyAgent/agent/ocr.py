@@ -46,14 +46,45 @@ def _load():
     return None
 
 
+_found = None               # 这台电脑上装没装文字识别的包（只查一次）
+
+
+def _installed():
+    """装没装这个包。只看有没有，不把它加载起来：加载要两三秒（三个模型），不能为了回答"有没有"就让界面等。"""
+    global _found
+    if _found is None:
+        import importlib.util
+        _found = False
+        for name in ("rapidocr_onnxruntime", "rapidocr"):
+            try:
+                if importlib.util.find_spec(name) is not None:
+                    _found = True
+                    break
+            except (ImportError, ValueError):
+                continue
+    return _found
+
+
 def available():
+    """有没有文字识别可用。真正加载放在第一次认字的时候；那时候加载不起来，以后这里就回答没有。"""
+    if _engine is not None:
+        return True
+    if _failed:
+        return False
+    return _installed()
+
+
+def disable(reason="没有装文字识别组件"):
+    """当成没有这个组件（测试用：不管这台电脑上装没装，结果都一样）。"""
+    global _engine, _failed
     with _lock:
-        return _load() is not None
+        _engine, _failed = None, reason
+        _memory.clear()
 
 
 def why_not():
     """没有这个组件时给用户看的一句话；有的话是空字符串。"""
-    return "" if available() else (_failed or "没有装文字识别组件")
+    return "" if available() else (_failed or "没有装文字识别组件（rapidocr-onnxruntime）")
 
 
 def reset(engine=None):

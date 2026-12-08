@@ -65,6 +65,8 @@ def rerank_on(cfg):
 def _guard(cfg, c, what):
     """「资料不外传」：向量模型、重排模型收到的是资料的原文，地址在公司外面的不发。"""
     from .. import egress
+    if not c.get("base_url"):
+        return                      # 没填地址：什么都发不出去，交给"还没有配置"那句话去说
     if egress.keep_inside(cfg) and not egress.is_inside_url(c.get("base_url") or "", egress.inside_hosts(cfg)):
         raise EmbedError(egress.OUTSIDE_TEXT % (what, egress.host_of(c.get("base_url")) or "地址没填"))
 

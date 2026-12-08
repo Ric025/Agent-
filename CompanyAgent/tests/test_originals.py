@@ -256,6 +256,27 @@ class ScriptGuard(Case):
         self.assertEqual(r["exit_code"], 0, r["stderr"])
         self.assertEqual(self.e.read("预算.csv"), "x")
 
+    def test_windows_process_creation_quirk(self):
+        """Windows + Python 3.12：真正起进程那一下的审计事件，命令行给的是乱码（实测是 "\x02"）。
+        subprocess 判过的放行一次；没经过 subprocess 的，给了程序路径按路径判，没给就不让起。"""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_ca_guard_under_test", compute.GUARD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        g = mod.Guard({"root": self.e.root})
+        g.on_program(None, r"C:\hostedtoolcache\Python\3.12.10\x64\python.exe -c print(1)")      # subprocess 那一关：是 Python，放行
+        g.on_create_process(None, "\x02")                                                           # 跟着的这一下：放行一次
+        with self.assertRaises(PermissionError):
+            g.on_create_process(None, "\x02")                                                       # 没经过 subprocess 的：不让起
+        g.on_create_process(r"C:\Users\张 三\AppData\Local\Programs\CompanyAgent\runtime\python.exe", "\x02")    # 多进程：给了路径
+        with self.assertRaises(PermissionError):
+            g.on_create_process(r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE", "\x02")
+        with self.assertRaises(PermissionError):
+            g.on_program(None, r'"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE" /e')
+        g.on_program(None, r'"C:\Users\张 三\AppData\Local\Programs\CompanyAgent\runtime\python.exe" -c "print(1)"')   # 路径里有空格
+        self.assertEqual(mod.first_word(r'"C:\a b\python.exe" -c x'), r"C:\a b\python.exe")
+        self.assertEqual(mod.first_word("uname -p"), "uname")
+
     def test_guard_file_stands_alone(self):
         """护栏是单独一个文件，只用标准库：脚本里 import 不到程序自己的模块，也不会被它们重名的模块干扰。"""
         with open(compute.GUARD, encoding="utf-8") as f:

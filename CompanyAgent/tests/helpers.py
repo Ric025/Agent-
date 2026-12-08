@@ -136,10 +136,20 @@ HAS_LG = _has_lg()
 LG_SKIP = "没有安装 LangChain / LangGraph（运行 tests/run_lg_tests.sh 会建虚拟环境装好再测）"
 
 
+def no_ocr():
+    """测试里默认当成没有本机文字识别（版本 33）：不管这台电脑上装没装，结果都一样。要用的测试自己换上假的引擎（ocr.reset）。"""
+    from agent import ocr
+    ocr.disable("没有装文字识别组件（测试）")
+
+
+no_ocr()
+
+
 class Case(unittest.TestCase):
     """每个测试结束时关掉运行时、删临时目录，并检查假模型收到的每次请求消息顺序都合法。"""
 
     def setUp(self):
+        no_ocr()
         self.envs = []
 
     def env(self, *a, **kw):

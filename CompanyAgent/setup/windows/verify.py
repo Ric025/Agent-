@@ -10,7 +10,7 @@ GitHub 的构建机每次做完安装包都跑它；公司 IT 自己做安装包
 每一步的结果写在 <out>\\verify-report.json，截图在 <out>\\*.png，安装记录在 <out>\\*.log。退出码：0 全部通过，1 有没通过的。
 """
 from __future__ import annotations
-import argparse, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -50,14 +50,34 @@ def ps(script, timeout=60):
 
 
 def shortcut(path):
-    """快捷方式指向哪儿：{target, args, dir, icon}。"""
+    """快捷方式指向哪儿：{target, args, dir, icon}。
+    WScript.Shell 读出来的路径是按系统的本地编码给的：英文系统上路径里的中文会变成问号。所以再用 Shell.Application 读一遍
+    （它给的是完整的 Unicode），读到了就用它的。"""
+    quoted = path.replace("'", "''")
     out = ps("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); "
-             "@{target=$s.TargetPath; args=$s.Arguments; dir=$s.WorkingDirectory; icon=$s.IconLocation} | ConvertTo-Json -Compress"
-             % path.replace("'", "''"))
+             "@{target=$s.TargetPath; args=$s.Arguments; dir=$s.WorkingDirectory; icon=$s.IconLocation} | ConvertTo-Json -Compress" % quoted)
     try:
-        return json.loads(out)
+        got = json.loads(out)
     except ValueError:
-        return {}
+        got = {}
+    out = ps("$f = Get-Item -LiteralPath '%s'; $l = (New-Object -ComObject Shell.Application).NameSpace($f.DirectoryName).ParseName($f.Name).GetLink; "
+             "@{target=$l.Path; args=$l.Arguments; dir=$l.WorkingDirectory} | ConvertTo-Json -Compress" % quoted)
+    try:
+        better = json.loads(out)
+    except ValueError:
+        better = {}
+    for k in ("target", "args", "dir"):
+        if better.get(k):
+            got[k] = better[k]
+    return got
+
+
+def same_path(got, want):
+    """两个路径是不是同一个。got 里有问号时（见 shortcut 的说明），问号当成"任意一个字"。"""
+    got, want = os.path.normcase(got or ""), os.path.normcase(want or "")
+    if "?" not in got:
+        return got == want
+    return re.fullmatch("".join("." if ch == "?" else re.escape(ch) for ch in got), want) is not None
 
 
 SHOTS = []
@@ -369,7 +389,7 @@ def main(argv=None):
         r = subprocess.run([setup_exe] + SILENT + ["/DIR=" + custom, "/LOG=" + os.path.join(out, "install-custom.log")], timeout=900)
         c.ok("装到自己选的位置（路径里有中文和空格）", r.returncode == 0 and os.path.isfile(pyw_alt) and not os.path.exists(app), custom)
         s = shortcut(desktop) if os.path.isfile(desktop) else {}
-        c.ok("图标指向自己选的位置", os.path.normcase(s.get("target") or "") == os.path.normcase(pyw_alt), s or desktop)
+        c.ok("图标指向自己选的位置", same_path(s.get("target"), pyw_alt), s or desktop)
         os.startfile(desktop)
         st3 = wait(api.state, 180)
         c.ok("换了安装位置照样启动，聊天记录还在（数据不跟着安装位置走）",

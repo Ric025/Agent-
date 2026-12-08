@@ -5,7 +5,7 @@
 不能看图就用本机的文字识别（离线），两样都没有才明说读不出来。任何时候都不叫用户自己去转。"""
 from __future__ import annotations
 import base64, io, json, os, re, shutil, unittest, zipfile
-from helpers import ApiCase, Case, HAS_LG, LG_SKIP
+from helpers import ApiCase, Case, HAS_LG, LG_SKIP, no_ocr
 from test_kb import make_pdf
 from agent import capability, context, docparse, doctext, ocr, oldformats
 from agent.loop import Runner
@@ -43,11 +43,6 @@ class FakeOCR:
         return ([[[[10, 10], [300, 10], [300, 40], [10, 40]], self.text, 0.97]], 0.01)
 
 
-def no_ocr():
-    ocr.reset()
-    ocr._failed = "没有装文字识别组件（测试）"
-
-
 def png(w=400, h=120, text="", color=(255, 255, 255)):
     im = Image.new("RGB", (w, h), color)
     if text:
@@ -80,7 +75,7 @@ class OcrCase(Case):
 
     def tearDown(self):
         ocr.CACHE_DIR = self.old_cache
-        ocr.reset()
+        no_ocr()
         capability._read_cache.clear()
         super().tearDown()
 
@@ -130,6 +125,23 @@ class Cache(OcrCase):
         self.assertIn("没有装文字识别组件", ocr.why_not())
         with self.assertRaises(ocr.OcrError):
             ocr.recognize(b"x")
+
+    def test_asking_whether_it_exists_does_not_load_it(self):
+        """问"有没有文字识别"不能把它加载起来（要两三秒）：界面每次取状态都会问。"""
+        old = (ocr._found, ocr._load)
+        loads = []
+        ocr._load = lambda: loads.append(1)
+        try:
+            ocr.reset()
+            ocr._found = True                               # 装了
+            self.assertTrue(ocr.available())
+            self.assertEqual(ocr.why_not(), "")
+            ocr._found = False                              # 没装
+            self.assertFalse(ocr.available())
+            self.assertIn("rapidocr-onnxruntime", ocr.why_not())
+            self.assertEqual(loads, [])
+        finally:
+            ocr._found, ocr._load = old
 
 
 class Formats(OcrCase):
@@ -614,7 +626,7 @@ class Preview(ApiCase):
             from urllib.parse import quote
             code, r = self.req("GET", "/api/preview?workspace=%s&path=%s" % (ws, quote("扫描.pdf")))
         finally:
-            ocr.reset()
+            no_ocr()
         self.assertEqual(code, 200, r)
         self.assertIn("Cover page", r["text"])
         self.assertIn("第 2 页没有文字", r.get("note") or "")

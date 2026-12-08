@@ -37,6 +37,14 @@ SECRET_TEXT = "这是存放密码、密钥或登录状态的地方，为了安�
 BROWSER_TEXT = "脚本里不能打开浏览器。要看网页用 web_fetch 或 browser_open。"
 
 
+def program_name(path):
+    """路径 → 程序名（小写，不带 .exe）。两种斜杠都认。"""
+    if isinstance(path, bytes):
+        path = os.fsdecode(path)
+    name = str(path or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
 def first_word(cmd):
     """一行命令里的程序名（路径里有空格时是带引号的）。"""
     cmd = str(cmd or "").strip()
@@ -65,6 +73,7 @@ class Guard:
         self.ok_ips = set()
         self.home = norm(os.path.expanduser("~"))
         self.created, self.blocked = [], []
+        self.passed = 0                 # subprocess 那一关放行了、还没真正起进程的次数（见 on_create_process）
         self.made = set()
         self.inside_only = bool(rules.get("inside_only"))
         self.inside_hosts = list(rules.get("inside_hosts") or [])
@@ -156,12 +165,10 @@ class Guard:
 
     # ---- 程序 ----
     def program_ok(self, exe, args):
-        name = os.path.basename(str(exe or "")).lower()
-        name = name[:-4] if name.endswith(".exe") else name
+        name = program_name(exe)
         if not name and args:
             first = first_word(args) if isinstance(args, str) else (args[0] if args else "")
-            name = os.path.basename(os.fsdecode(first) if isinstance(first, bytes) else str(first)).lower()
-            name = name[:-4] if name.endswith(".exe") else name
+            name = program_name(first)
         if name in self.python or name in HARMLESS_PROGRAMS:
             return True, name
         if name in SHELLS:
@@ -176,6 +183,23 @@ class Guard:
 
     def on_program(self, exe, args=None):
         ok, name = self.program_ok(exe, args)
+        if not ok:
+            self.blocked.append({"what": "program", "path": str(name)})
+            raise PermissionError(PROGRAM_TEXT % name)
+        self.passed += 1
+
+    def on_create_process(self, app, cmd):
+        """Windows 上真正起进程的那一下（_winapi.CreateProcess）。
+        subprocess 走到这里之前已经在 on_program 里判过了，这里放行一次。Python 3.12 的这个审计事件有个毛病：
+        命令行那一项给的是乱码（把对象的地址当成了字符串），所以没给程序路径时不能拿命令行来判——
+        没有先经过 subprocess 的（直接调 _winapi 的），给了程序路径就按路径判，没给就不让起。"""
+        if app:
+            ok, name = self.program_ok(app, None)
+        elif self.passed > 0:
+            self.passed -= 1
+            return
+        else:
+            ok, name = False, "没说是哪个程序"
         if not ok:
             self.blocked.append({"what": "program", "path": str(name)})
             raise PermissionError(PROGRAM_TEXT % name)
@@ -264,7 +288,7 @@ EVENTS = {
     "os.posix_spawn": lambda g, a: g.on_program(a[0], a[1]),
     "os.spawn": lambda g, a: g.on_program(a[1], a[2]),
     "os.startfile": lambda g, a: g.on_program(a[0], None),
-    "_winapi.CreateProcess": lambda g, a: g.on_program(a[0], a[1]),
+    "_winapi.CreateProcess": lambda g, a: g.on_create_process(a[0], a[1]),
     "pty.spawn": lambda g, a: g.on_program(None, a[0]),
     "socket.connect": lambda g, a: g.on_connect(a[1]),
     "socket.sendto": lambda g, a: g.on_connect(a[1]),
