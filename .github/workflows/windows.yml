@@ -111,7 +111,8 @@ jobs:
 
   release:
     name: 发布安装包
-    needs: package
+    # 版本 33 之后：安装包装得上、全部测试也过了，才发布（原来只看安装包；0.33.0 发布时有一个和它无关的测试因为机器慢超时）
+    needs: [package, tests]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from helpers import ApiCase, Case, HAS_LG, LG_SKIP, wait_until
+from helpers import ApiCase, Case, HAS_LG, LG_SKIP, SLOW, wait_until       # SLOW：慢的构建机上等久一点（CA_TEST_SLOW）
 from agent.hooks import HookDenied
 from agent.loop import open_question
 from agent.tools import ToolError
@@ -65,12 +65,12 @@ class CardAnswer(ApiCase):
         check = server.check_libraries
         def delayed(*args):
             validating.set()
-            self.assertTrue(proceed.wait(5))
+            self.assertTrue(proceed.wait(5 * SLOW))
             return check(*args)
         with ThreadPoolExecutor(1) as pool, patch.object(server, "check_libraries", side_effect=delayed):
             editing = pool.submit(self.req, "PATCH", "/api/sessions/" + self.sid, {"libraries": []})
             try:
-                self.assertTrue(validating.wait(3))
+                self.assertTrue(validating.wait(3 * SLOW))
                 card = self.rt.create_handoff(self.sid, {"call_id": "web-check", "options": [HANDOFF_DONE]})
             finally:
                 proceed.set()
@@ -86,13 +86,13 @@ class CardAnswer(ApiCase):
 
         def delayed_hook(*args):
             inside.set()
-            self.assertTrue(release.wait(4))
+            self.assertTrue(release.wait(4 * SLOW))
             return "【钩子补充】本周结账"
 
         with ThreadPoolExecutor(2) as pool, patch.object(self.rt.hooks, "user_message", side_effect=delayed_hook) as hook:
             first = pool.submit(self.post, card)
             try:
-                self.assertTrue(inside.wait(3))
+                self.assertTrue(inside.wait(3 * SLOW))
                 second = pool.submit(self.post, dict(card, text=HANDOFF_GIVEUP))
             finally:
                 release.set()
@@ -109,13 +109,13 @@ class CardAnswer(ApiCase):
 
         def delayed_hook(*args):
             inside.set()
-            self.assertTrue(release.wait(4))
+            self.assertTrue(release.wait(4 * SLOW))
             raise HookDenied("这张卡已自动收起，稍后完成的钩子不能再影响它")
 
         with ThreadPoolExecutor(1) as pool, patch.object(self.rt.hooks, "user_message", side_effect=delayed_hook):
             click = pool.submit(self.post, card)
             try:
-                self.assertTrue(inside.wait(3))
+                self.assertTrue(inside.wait(3 * SLOW))
                 with self.rt.cv:
                     self.rt.emit(self.sid, "answer", {**card, "text": "", "tab_closed": True})
             finally:
@@ -179,14 +179,14 @@ class LiveResume(ApiCase):
 
         def interrupted(*args):
             thinking.set()
-            finish_old_request.wait(10)
+            finish_old_request.wait(10 * SLOW)
             return {"content": "过期回复"}
 
         self.e.mock.script[:] = [{"tool_calls": [("browser_open", {"url": site.url("/table")})]}, interrupted,
                                  {"content": "原任务接着处理"}, {"content": "已处理补充材料"}]
         rt = self.e.rt
         sid = self.e.start("查阅本机办公页")
-        self.assertTrue(thinking.wait(10))
+        self.assertTrue(thinking.wait(10 * SLOW))
         path = "/api/sessions/" + sid
         m = browser.get(rt)
         with patch.object(m, "verify_handoff", wraps=m.verify_handoff) as read:
@@ -291,7 +291,7 @@ class ShutdownRecovery(Case):
 
             with patch.object(bmod.get(rt), "verify_handoff", side_effect=interrupted_read):
                 self.assertTrue(rt.answer_handoff(sid, q["seq"], q["payload"]["call_id"], HANDOFF_DONE))
-                self.assertTrue(reading.wait(4))
+                self.assertTrue(reading.wait(4 * SLOW))
                 e.restart()
         else:
             e.restart()
