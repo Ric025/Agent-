@@ -282,23 +282,27 @@ class NothingPrefilled(unittest.TestCase):
     def test_no_machine_names_or_models_in_the_program(self):
         """程序自己的文件里（代码、界面、安装脚本、样例配置）没有哪台测试机的名字、模型名。"""
         bad = ("GX10", "Qwen3.8", "FP4-Local", "Flash-Next")
+        # 这台电脑自己留下的记录（不进 git、不进安装包）：里面写着这台电脑接的是哪个模型，不算程序的一部分
+        local_only = {"site.json", "安装记录.txt", "环境检查结果.txt", "新内核自检.txt", "mirror.env"}
         hits = []
+
+        def scan(path, shown):
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                return
+            hits.extend("%s: %s" % (shown, b) for b in bad if b in text)
         for top in ("agent", "ui", "setup"):
             for d, dirs, files in os.walk(os.path.join(APP, top)):
-                dirs[:] = [x for x in dirs if x not in ("__pycache__", "vendor", "node_modules", ".tools")]
+                dirs[:] = [x for x in dirs if x not in ("__pycache__", "vendor", "node_modules", ".tools", "build", "dist")]
                 for name in files:
-                    if not name.endswith((".py", ".js", ".html", ".css", ".json", ".iss", ".bat", ".sh", ".md", ".txt", ".ps1")):
+                    if name in local_only or not name.endswith((".py", ".js", ".html", ".css", ".json", ".iss", ".bat", ".sh", ".md", ".txt", ".ps1")):
                         continue
-                    try:
-                        text = open(os.path.join(d, name), encoding="utf-8", errors="ignore").read()
-                    except OSError:
-                        continue
-                    hits += ["%s: %s" % (os.path.join(d, name), b) for b in bad if b in text]
+                    scan(os.path.join(d, name), os.path.join(d, name))
         for name in ("site.example.json", "start.sh", "start.bat", "README.md"):
-            p = os.path.join(APP, name)
-            if os.path.isfile(p):
-                text = open(p, encoding="utf-8", errors="ignore").read()
-                hits += ["%s: %s" % (name, b) for b in bad if b in text]
+            if os.path.isfile(os.path.join(APP, name)):
+                scan(os.path.join(APP, name), name)
         self.assertEqual(hits, [])
 
     def test_voice_needs_a_model_name(self):
@@ -370,8 +374,8 @@ class OldSettingsFiles(unittest.TestCase):
         c.update({"budgets": {"max_steps": 40}})                         # 之后用户自己又选回 40 步
         c2 = Config(self.home)
         self.assertEqual(c2.get("budgets", "max_steps"), 40)             # 这是他自己选的：不再动
-        self.assertEqual(json.load(open(os.path.join(self.home, "settings.json"), encoding="utf-8"))["settings_version"],
-                         config_mod.SETTINGS_VERSION)
+        with open(os.path.join(self.home, "settings.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["settings_version"], config_mod.SETTINGS_VERSION)
 
     def test_a_file_from_the_previous_version_only_gets_this_versions_changes(self):
         self.old_file(settings_version=33, budgets={"max_steps": 40, "tool_result_chars": 6000})
