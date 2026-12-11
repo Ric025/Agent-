@@ -136,6 +136,11 @@ class TaskKernel:
         self.endpoint_callbacks = None
         self.sticky = 0                  # 这次运行换到的端点：只往上换（docs/操控电脑.md 7.3）
         self.switch_noted = False
+        if not sub:
+            try:
+                capability.get(self.rt).note_outside(self.sid)      # 排在前面的模型在公司外面没用上：说一句（版本 34）
+            except Exception:
+                pass
 
     # ================= 小工具 =================
     def live(self):
@@ -226,7 +231,11 @@ class TaskKernel:
             p["truncated"] = True
         img = self.images.pop(cid, None)
         if img and ok:
-            p["image"] = img
+            imgs = [i for i in (img if isinstance(img, (list, tuple)) else [img]) if i]
+            if imgs:
+                p["image"] = imgs[0]
+            if len(imgs) > 1:
+                p["images"] = imgs           # 版本 34：读文件一次可以带几张
         ext = self.extras.pop(cid, None) or extra
         if ext and ok:
             for k, v in ext.items():
@@ -514,7 +523,7 @@ class TaskKernel:
                                                         "args": a["args"]}, tool, self.ctx, a["args"]))
         self.host.set_inflight(sid, cid, True)
         self.ctx.call_id, self.ctx.action_id = cid, a["id"]
-        limit = self.budget("tool_result_chars") or 6000
+        limit = context.result_chars(self.cfg, self.rt)
         if getattr(tool, "display", None) is not None:
             limit = max(limit, 60000)        # 页面概况自己按预算裁剪过
         try:
@@ -691,13 +700,34 @@ class TaskKernel:
 
         def attempt():
             # 失败换台只在够格的端点之间换（ModelRetryMiddleware 在里层，每个端点先各自重试）
-            if len(order) <= 1:
+            if not order:
                 return handler(request)
+            if len(order) == 1:
+                # 只有一个够格的模型（最常见）：图的张数照样要管；"图片太多"少带几张再发一次（版本 34）
+                eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
+                ep = eps[order[0]] if order[0] < len(eps) else None
+                if ep is None:
+                    return handler(request)
+                caps_ = capability.get(self.rt)
+                try:
+                    return handler(self.fit_images(request, caps_.image_limit(ep)))
+                except Exception as e:
+                    if type(e).__name__ in ("GraphInterrupt", "GraphBubbleUp", "ParentCommand"):
+                        raise
+                    kind = capability.image_error(str(e)) if any(self._has_image(m) for m in request.messages) \
+                        and self._is_4xx(e) else None
+                    if kind and kind[0] == "too_many":
+                        lim = caps_.learn_image_limit(ep, kind[1], self.count_images(request))
+                        return handler(self.fit_images(request, lim))
+                    if kind and kind[0] == "unsupported":
+                        caps_.correct(ep, "vision", False, self.sid)
+                    raise
             last = None
             for n, i in enumerate(order):
                 eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
                 try:
-                    r = handler(request if n == 0 else request.override(model=self.model_for(i)))
+                    req_i = request if n == 0 else request.override(model=self.model_for(i))
+                    r = handler(self.fit_images(req_i, capability.get(self.rt).image_limit(eps[i])))
                     capability.get(self.rt).mark_alive(eps[i], True)
                     self.sticky = i
                     return r
@@ -705,13 +735,26 @@ class TaskKernel:
                     if type(e).__name__ in ("GraphInterrupt", "GraphBubbleUp", "ParentCommand"):
                         raise
                     last = e
-                    from ..llm import VISION_HINTS
-                    low = str(e).lower()
-                    if any(self._has_image(m) for m in request.messages) and any(h in low for h in VISION_HINTS) \
-                            and "40" in low:
-                        # 运行中纠正：服务回了"不支持图像"之类的 4xx
+                    kind = capability.image_error(str(e)) if any(self._has_image(m) for m in request.messages) \
+                        and self._is_4xx(e) else None
+                    if kind and kind[0] == "unsupported":
+                        # 运行中纠正：服务明说"不支持图像"（版本 34：只认明说的；以前报错里有 image 这个词就算）
                         capability.get(self.rt).correct(eps[i], "vision", False, self.sid)
                         continue
+                    if kind and kind[0] == "too_many":
+                        # 图片太多：记下它收几张，少带几张再发一次。这不是"看不了图"
+                        caps_ = capability.get(self.rt)
+                        lim = caps_.learn_image_limit(eps[i], kind[1], self.count_images(request))
+                        try:
+                            r = handler(self.fit_images(request if n == 0 else request.override(model=self.model_for(i)), lim))
+                            caps_.mark_alive(eps[i], True)
+                            self.sticky = i
+                            return r
+                        except Exception as e2:
+                            if type(e2).__name__ in ("GraphInterrupt", "GraphBubbleUp", "ParentCommand"):
+                                raise
+                            last = e2
+                            continue
                     capability.get(self.rt).mark_alive(eps[i], False)
             raise last
 
@@ -850,29 +893,31 @@ class TaskKernel:
         读文件带回来的图（图片文件、扫描件的一页，版本 33）同样：只有最近一次的给模型看。
         只改这次请求，不改检查点（docs/操控电脑.md 2.3）。"""
         msgs, changed, last = self.slim(request.messages)
-        view = None
+        views = []                      # 读文件带回来的图：留最近 VIEW_KEEP 次的（版本 34；以前只留一次、一次一张）
         for i in range(len(msgs) - 1, -1, -1):
             m = msgs[i]
             if isinstance(m, ToolMessage) and not pageview.is_page_tool(m.name) \
                     and (self.result_of(m.tool_call_id) or {}).get("image"):
-                view = i
-                break
+                views.append(i)
+                if len(views) >= context.VIEW_KEEP:
+                    break
         inserts = []
-        for i, caption in ((last, "（上面那一步的截图）"), (view, context.VIEW_CAPTION)):
+        for i, caption in [(last, "（上面那一步的截图）")] + [(v, context.VIEW_CAPTION) for v in views]:
             if i is None:
                 continue
             r = self.result_of(msgs[i].tool_call_id) or {}
-            if r.get("image"):
+            urls = context.images_of(r) if caption == context.VIEW_CAPTION else ([r["image"]] if r.get("image") else [])
+            if urls:
                 j = i + 1
                 while j < len(msgs) and isinstance(msgs[j], ToolMessage):
                     j += 1
-                inserts.append((j, r["image"], caption))        # 图放在这一组工具结果之后（插在下一条消息之前）
+                inserts.append((j, urls, caption))        # 图放在这一组工具结果之后（插在下一条消息之前）
         if not inserts:
             return request.override(messages=msgs) if changed else request
         out = list(msgs)
-        for j, url, caption in sorted(inserts, key=lambda t: t[0], reverse=True):
-            out.insert(j, HumanMessage(content=[{"type": "text", "text": caption},
-                                                {"type": "image_url", "image_url": {"url": url}}]))
+        for j, urls, caption in sorted(inserts, key=lambda t: t[0], reverse=True):
+            out.insert(j, HumanMessage(content=[{"type": "text", "text": caption}] +
+                                               [{"type": "image_url", "image_url": {"url": u}} for u in urls]))
         return request.override(messages=out)
 
     def strip_images(self, request):
@@ -883,6 +928,42 @@ class TaskKernel:
                                                      else {"type": "text", "text": "[图片已省略]"} for b in m.content]})
             msgs.append(m)
         return request.override(messages=msgs)
+
+    @staticmethod
+    def _is_4xx(e):
+        code = getattr(e, "status_code", None)
+        if isinstance(code, int):
+            return 400 <= code < 500
+        low = str(e).lower()
+        return "error code: 4" in low or "http 4" in low or " 400" in low or " 422" in low
+
+    def count_images(self, request):
+        n = 0
+        for m in request.messages:
+            if isinstance(m, HumanMessage) and isinstance(m.content, list):
+                n += sum(1 for b in m.content if isinstance(b, dict) and b.get("type") in ("image_url", "image"))
+        return n
+
+    def fit_images(self, request, limit):
+        """一次请求里的图不超过 limit 张：留最近的，更早的换成一句话（版本 34）。没超过原样返回。"""
+        if limit is None or self.count_images(request) <= limit:
+            return request
+        left, out = max(0, int(limit)), []
+        for m in reversed(request.messages):
+            if isinstance(m, HumanMessage) and self._has_image(m):
+                parts = []
+                for b in reversed(m.content):
+                    if isinstance(b, dict) and b.get("type") in ("image_url", "image"):
+                        if left > 0:
+                            left -= 1
+                            parts.append(b)
+                        else:
+                            parts.append({"type": "text", "text": "[这张图省略了：这个模型一次最多看 %d 张，留的是最近的]" % limit})
+                    else:
+                        parts.append(b)
+                m = m.model_copy(update={"content": list(reversed(parts))})
+            out.append(m)
+        return request.override(messages=list(reversed(out)))
 
     def read_for_blind(self, request):
         """版本 33：最新的消息带图、没有端点能看图：用本机的文字识别把图换成认出来的字，接着做。
@@ -960,8 +1041,7 @@ class TaskKernel:
             if o and not caps.qualifies(eps[o[0]], o[0], vision=True):
                 request = self.strip_images(request)
         size = self.count_tokens(list(request.messages)) + self.fixed_tokens()
-        order, why = caps.candidates(need_tools=bool(request.tools), need_vision=need_v, size=size, sticky=self.sticky,
-                                     max_output=int(self.cfg.get("model", "max_output", default=4096) or 4096))
+        order, why = caps.candidates(need_tools=bool(request.tools), need_vision=need_v, size=size, sticky=self.sticky)
         if not order:
             return request
         self.model_order = order
@@ -979,8 +1059,9 @@ class TaskKernel:
         eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
         m = self.endpoint_models.get(i)
         if m is None:
+            plan = capability.get(self.rt).context_plan(eps[i])
             m = self.endpoint_models[i] = chat_openai(self.cfg, eps[i], self.endpoint_callbacks,
-                                                      window=capability.get(self.rt).context_of(eps[i]))
+                                                      window=plan["window"], full=plan["full"])
         return m
 
     @staticmethod

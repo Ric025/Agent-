@@ -25,7 +25,7 @@ def _runner(kernel, t):
     def run(**kwargs):
         # 返回完整文字；截断和"完整内容存成文件"由内核做（它知道动作 id）
         out = t.handler(kernel.ctx, **kwargs)
-        img = getattr(out, "image", None)
+        img = getattr(out, "images", None) or getattr(out, "image", None)
         if img and kernel.ctx.call_id:
             kernel.images[kernel.ctx.call_id] = img       # 截图：记进 tool_result 的 image 字段
         ext = getattr(out, "extra", None)

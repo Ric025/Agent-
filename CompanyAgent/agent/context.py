@@ -9,6 +9,16 @@ CHAT_TYPES = ("user_message", "assistant_message", "tool_result")
 SUMMARY_PREFIX = "【此前进展摘要，由系统整理】\n"
 KEEP_IMAGES = 3
 VIEW_CAPTION = "（上面那一步读到的图）"       # 读文件带回来的图放在用户消息里给模型看时，前面这句话
+VIEW_KEEP = 2               # 读文件带回来的图，留最近这么多次的给模型看（一次可以有几张）
+
+
+def images_of(result):
+    """一条工具结果带的所有图（data URL 的列表）。"""
+    imgs = result.get("images") if isinstance(result, dict) else None
+    if isinstance(imgs, list) and imgs:
+        return [i for i in imgs if i]
+    one = result.get("image") if isinstance(result, dict) else None
+    return [one] if one else []
 
 MAIN_PROMPT = """你是「{display_name}」，运行在员工电脑上的办公 Agent。用户通常是公司的管理者：先给结论，说人话，简短。
 
@@ -101,9 +111,11 @@ def os_name():
 
 READ_SCOPE = {
     "full": "批准方式：全放行。这台电脑上任何地方的文件都可以直接读（list_dir、read_file、search_files、excel_* 都能用完整路径）；"
-            "存密码、密钥的地方不能读。新建、修改文件只在工作区里。",
-    "auto": "批准方式：自动。读工作区以外的文件时直接用完整路径调用，系统会先问用户；新建、修改文件只在工作区里。",
-    "manual": "批准方式：每步都问。每个动作都会先问用户；读工作区以外的文件直接用完整路径调用。新建、修改文件只在工作区里。",
+            "存密码、密钥的地方不能读。新建、修改文件在工作区里做；用户要放到桌面、文档、下载或别的盘的，做好后用 save_copy 另存一份过去。",
+    "auto": "批准方式：自动。读工作区以外的文件时直接用完整路径调用，系统会先问用户；新建、修改文件在工作区里做，"
+            "要放到外面的做好后用 save_copy 另存（系统会先问用户）。",
+    "manual": "批准方式：每步都问。每个动作都会先问用户；读工作区以外的文件直接用完整路径调用。新建、修改文件在工作区里做，"
+              "要放到外面的做好后用 save_copy 另存。",
 }
 
 
@@ -288,10 +300,52 @@ def estimate_tools(specs):
     return int(math.ceil(estimate_text(json.dumps(specs, ensure_ascii=False))))
 
 
-def max_output(cfg, window=None, asked=None):
-    """这次最多让模型写多少 token：设置里的 max_output（或调用方要的数），但不超过上下文窗口的四分之一。
-    窗口小的模型（比如 8K）不这样收一下，4096 的输出加上输入就先超了。"""
-    out = int(asked or cfg.get("model", "max_output", default=4096) or 4096)
+RESULT_CHARS_MIN, RESULT_CHARS_MAX = 6000, 80000
+
+
+def result_chars(cfg, rt=None, ep=None):
+    """一个工具结果最多留多少字给模型看。budgets.tool_result_chars：写了数就按它；0（默认）= 跟着上下文大小走——
+    32K 的模型 6,000 字，128K 的 23,000 多，26 万的 48,000，最多 80,000。
+    版本 34 以前不管模型多大都是 6,000：一份几万字的文件要读十几次，用户说"读文件这么费劲"。"""
+    try:
+        conf = int(cfg.get("budgets", "tool_result_chars", default=0) or 0)
+    except (TypeError, ValueError):
+        conf = 0
+    if conf > 0:
+        return conf
+    w = window_of(cfg, ep, rt)
+    return int(max(RESULT_CHARS_MIN, min(RESULT_CHARS_MAX, RESULT_CHARS_MIN * w / 32768)))
+
+
+def read_chars(cfg, rt=None, ep=None):
+    """读文件、读网页一次给多少字：工具结果的上限里留出开头几行说明的地方。"""
+    return max(4000, result_chars(cfg, rt, ep) - 1000)
+
+
+BIG_WINDOW = 200_000        # 上下文这么大（含）以上的模型，默认一次让它多写一些
+BIG_OUTPUT = 8192
+
+
+def max_output(cfg, window=None, asked=None, ep=None, full=None):
+    """这次最多让模型写多少 token，但不超过上下文窗口的四分之一（窗口小的模型，比如 8K，4096 的输出加上输入就先超了）。
+    先后：调用方要的数 > 这个模型自己写的（设置 → 模型里"最多输出"）> 全局 model.max_output（0 = 自动）
+    > 自动：上下文 20 万以上的模型 8192，其余 4096。
+    版本 34 以前一律 4096：现在的大模型让它写一份长文档，写到一半就断。8192 是各家上下文 20 万以上的模型都收的数；
+    还想更多的自己填。full 是模型本身的上下文大小（封顶之前）。"""
+    own = ep.get("max_output") if isinstance(ep, dict) else None
+    own = own if isinstance(own, int) and not isinstance(own, bool) and own > 0 else None
+    try:
+        conf = int(cfg.get("model", "max_output", default=0) or 0)
+    except (TypeError, ValueError):
+        conf = 0
+    if asked:
+        out = int(asked)
+    elif own:
+        out = own
+    elif conf > 0:
+        out = conf
+    else:
+        out = BIG_OUTPUT if max(int(full or 0), int(window or 0)) >= BIG_WINDOW else 4096
     if window:
         out = min(out, max(256, int(window) // 4))
     return out
@@ -316,7 +370,7 @@ def window_of(cfg, ep=None, rt=None):
 def input_budget(cfg, ep=None, rt=None):
     """输入预算 = 上下文窗口 - 最大输出 - 1024。ep：这次实际用的端点；rt：给了就按实际识别到的窗口算。"""
     window = window_of(cfg, ep, rt)
-    return window - max_output(cfg, window) - 1024
+    return window - max_output(cfg, window, None, ep) - 1024
 
 
 # ---------------- 投影 ----------------
@@ -459,14 +513,15 @@ def project_events(evs, summary_text=None):
             results.setdefault(e["payload"].get("call_id"), e["payload"])
     # 浏览器和桌面的结果：只有最近一次的给全文，更早的换成一行（docs/操控电脑.md 2.3）
     last_page = None
-    last_view = None        # 版本 33：读文件带回来的图（图片文件、扫描件的一页）也只有最近一次的给模型看
+    views = []              # 读文件带回来的图（图片文件、扫描件的几页）：留最近 VIEW_KEEP 次的（版本 34；版本 33 只留一次、一次一张）
     for e in evs:
         if e["type"] == "assistant_message":
             for c in e["payload"].get("tool_calls") or []:
                 if pageview.is_page_tool(c.get("name")) and c.get("id") in results:
                     last_page = c["id"]
                 elif c.get("id") in results and results[c["id"]].get("image"):
-                    last_view = c["id"]
+                    views.append(c["id"])
+    last_views = set(views[-VIEW_KEEP:])
     # 资料检索的结果：只有最近两次是全文，更早的换成一行（docs/两种模式.md 3.2）
     kb_keep = pageview.recent_kb_calls(evs, results)
     web_keep = pageview.recent_web_calls(evs, results)          # 读网页的正文：同样只留最近两次（版本 29）
@@ -496,7 +551,7 @@ def project_events(evs, summary_text=None):
             msgs.append({"role": "assistant", "content": p.get("content") or None,
                          "tool_calls": [{"id": c["id"], "type": "function",
                                          "function": {"name": c.get("name") or "", "arguments": _args_json(c)}} for c in calls]})
-            shot = view = None
+            shot, view = None, []
             for c in calls:
                 r = results.get(c["id"])
                 # 正常情况下每个调用都有结果；没有时补一句占位，保证消息顺序合法
@@ -510,16 +565,16 @@ def project_events(evs, summary_text=None):
                         body = pageview.omitted(body)
                     elif r.get("image"):
                         shot = r["image"]
-                elif r and r.get("image") and c["id"] == last_view:
-                    view = r["image"]
+                elif r and r.get("image") and c["id"] in last_views:
+                    view += images_of(r)
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": body})
             if shot:
                 # 截图只能放在用户消息里给模型看：紧跟在这一组工具结果后面
                 msgs.append({"role": "user", "content": [{"type": "text", "text": "（上面那一步的截图）"},
                                                           {"type": "image_url", "image_url": {"url": shot}}]})
             if view:
-                msgs.append({"role": "user", "content": [{"type": "text", "text": VIEW_CAPTION},
-                                                          {"type": "image_url", "image_url": {"url": view}}]})
+                msgs.append({"role": "user", "content": [{"type": "text", "text": VIEW_CAPTION}] +
+                             [{"type": "image_url", "image_url": {"url": u}} for u in view]})
     out = []
     for m in msgs:
         if out and m["role"] == "user" and out[-1]["role"] == "user":

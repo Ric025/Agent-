@@ -44,7 +44,8 @@ class Inside(unittest.TestCase):
         self.assertTrue(egress.endpoint_inside({"base_url": IN, "internal": True}))
         self.assertFalse(egress.endpoint_inside({"base_url": OUT}))
         self.assertFalse(egress.endpoint_inside({"base_url": OUT, "internal": True}))      # 老配置里默认带着的"是"不算数
-        self.assertFalse(egress.endpoint_inside({"base_url": IN, "internal": False}))
+        # 版本 34：只看地址。internal 写了"否"也不算外面——界面添加模型时，地址是域名的一律写"否"（它只管走不走代理）
+        self.assertTrue(egress.endpoint_inside({"base_url": IN, "internal": False}))
 
     def test_leaks(self):
         corpus = egress.squeeze("前言\n" + SECRET + "\n结尾")

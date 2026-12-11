@@ -80,7 +80,8 @@ def web_fetch(ctx, url, part=1, find=None):
         doc = webread.read(a["url"], ctx.cfg, getattr(ctx.rt, "http_port", None))
     except webread.ReadError as e:
         raise ToolError(str(e))
-    return webread.render(doc, part or 1, (find or "").strip() or None)
+    from .. import context
+    return webread.render(doc, part or 1, (find or "").strip() or None, size=context.read_chars(ctx.cfg, ctx.rt) - 1000)
 
 
 def _gh_on(ctx):

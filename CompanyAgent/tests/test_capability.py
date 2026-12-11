@@ -216,7 +216,8 @@ class CapsApi(ApiCase):
         self.assertEqual(set(b), {"models", "model", "features", "embedding"})      # embedding：docs/两种模式.md 第 5 节
         self.assertEqual(set(b["models"][0]), {"name", "model", "alive", "tools", "vision", "pointing", "context",
                                                "context_detected", "source", "probed_at", "context_source",
-                                               "context_configured", "context_margin", "context_auto", "context_from"})
+                                               "context_configured", "context_margin", "context_auto", "context_from",
+                                               "context_full", "context_capped", "context_known", "max_output"})
         self.assertEqual(set(b["model"]), {"tools", "vision", "pointing", "context", "context_detected", "context_source",
                                            "source", "probed_at"})
         self.assertEqual([f["id"] for f in b["features"]], ALL_FEATURES + ["semantic_search"])
@@ -276,7 +277,7 @@ class Probe(BrowserPresent, unittest.TestCase):
         return e
 
     def test_probe_single(self):
-        a = self.fake("GX10-A", max_len=262144)
+        a = self.fake("模型甲", max_len=262144)
         e = self.renv([a.endpoint()])
         r = capability.get(e.rt).report()
         m = r["models"][0]
@@ -309,13 +310,13 @@ class Probe(BrowserPresent, unittest.TestCase):
 
     def test_three_cases(self):
         """7.4 节的三种情况。"""
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, point="750,250", max_len=262144)
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, point="750,250", max_len=262144)
         # 1. 只有一个 32K 的纯文字模型
         e = self.renv([a.endpoint()])
         f = feats(e.rt)
         self.assertTrue(f["browser"]["ok"])
-        self.assertEqual(f["browser"]["via"], "GX10-A")
+        self.assertEqual(f["browser"]["via"], "模型甲")
         for k in ("image_input", "browser_vision", "desktop"):
             self.assertFalse(f[k]["ok"])
             self.assertTrue(f[k]["fallback"])
@@ -327,9 +328,9 @@ class Probe(BrowserPresent, unittest.TestCase):
         try:
             f = feats(e.rt)
             self.assertTrue(all(f[k]["ok"] for k in ALL_FEATURES), f)
-            self.assertEqual(f["image_input"]["via"], "GX10-B")
-            self.assertEqual(f["browser"]["via"], "GX10-A")
-            self.assertEqual(f["desktop"]["via"], "GX10-B")
+            self.assertEqual(f["image_input"]["via"], "模型乙")
+            self.assertEqual(f["browser"]["via"], "模型甲")
+            self.assertEqual(f["desktop"]["via"], "模型乙")
             r = capability.get(e.rt).report()
             self.assertEqual((r["model"]["vision"], r["model"]["pointing"], r["model"]["context"]), (True, "norm1000", 32768))
         finally:
@@ -349,8 +350,8 @@ class Probe(BrowserPresent, unittest.TestCase):
 
     def test_choose_endpoint(self):
         """7.3：普通请求去第一个；带图去第二个并提示一次；这次运行留在第二个；下一次运行回到第一个。"""
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, point="192,64", max_len=262144)
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, point="192,64", max_len=262144)
         e = self.renv([a.endpoint(), b.endpoint(context_window=262144)])
         sid = e.session()
         e.say(sid, "你好")
@@ -358,51 +359,52 @@ class Probe(BrowserPresent, unittest.TestCase):
         e.say(sid, "看看这张图", [IMG])
         self.assertEqual((len(a.chats()), len(b.chats())), (1, 1))
         notes = [x["payload"]["text"] for x in e.rt.store.events(sid, types=("notice",))]
-        self.assertEqual(notes, ["这一步需要看图，已改用 GX10-B。"])
+        self.assertEqual(notes, ["这一步需要看图，已改用 模型乙。"])
         st = e.rt.session_status(sid)
-        self.assertEqual((st["model"], st["endpoint"]), ("m", "GX10-B"))
+        self.assertEqual((st["model"], st["endpoint"]), ("m", "模型乙"))
         # 下一次运行回到第一个；更早的图换成文字（A 看不了）
         e.say(sid, "谢谢")
         self.assertEqual((len(a.chats()), len(b.chats())), (2, 1))
         self.assertFalse(capability.has_images(a.chats()[-1]["messages"]))
         self.assertIn("[图片已省略]", json.dumps(a.chats()[-1]["messages"], ensure_ascii=False))
         st = e.rt.session_status(sid)
-        self.assertEqual(st["endpoint"], "GX10-A")
+        self.assertEqual(st["endpoint"], "模型甲")
 
     def test_sticky_within_run(self):
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, max_len=262144)
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, max_len=262144)
         e = self.renv([a.endpoint(), b.endpoint(context_window=262144)])
         lv_llm = e.rt.llm_factory()
         lv_llm.begin_run()
         lv_llm.chat([{"role": "user", "content": [{"type": "text", "text": "图"}, {"type": "image_url", "image_url": {"url": IMG}}]}])
         lv_llm.chat([{"role": "user", "content": "纯文字"}])
         self.assertEqual((len(a.chats()), len(b.chats())), (0, 2))       # 只往上换、不来回切
-        self.assertEqual(lv_llm.take_note(), "这一步需要看图，已改用 GX10-B。")
+        self.assertEqual(lv_llm.take_note(), "这一步需要看图，已改用 模型乙。")
         lv_llm.begin_run()
         lv_llm.chat([{"role": "user", "content": "纯文字"}])
         self.assertEqual(len(a.chats()), 1)
 
     def test_budget_follows_endpoint(self):
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, max_len=262144)
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, max_len=262144)
         e = self.renv([a.endpoint(context_window=8192), b.endpoint(context_window=262144)])
         c = e.rt.llm_factory()
         c.begin_run()
-        big = [{"role": "user", "content": "字" * 6000}]
-        self.assertEqual(c.plan(big)["name"], "GX10-B")                 # 装不下就换上下文更大的
-        self.assertEqual(c.plan([{"role": "user", "content": "短"}])["name"], "GX10-A")
-        self.assertEqual(context.input_budget(e.cfg, c.plan(big)), 262144 - 4096 - 1024)
+        # 版本 34：装不装得下按每个模型自己一次写多少算（8K 的模型一次写 2,048，不是 4,096），所以要更长才装不下
+        big = [{"role": "user", "content": "字" * 9000}]
+        self.assertEqual(c.plan(big)["name"], "模型乙")                 # 装不下就换上下文更大的
+        self.assertEqual(c.plan([{"role": "user", "content": "短"}])["name"], "模型甲")
+        self.assertEqual(context.input_budget(e.cfg, c.plan(big)), 262144 - 8192 - 1024)    # 版本 34：大模型默认一次多写一些
         sid = e.session()
-        e.say(sid, "字" * 6000)
+        e.say(sid, "字" * 9000)
         self.assertEqual(len(b.chats()), 1)
         self.assertEqual(e.rt.store.events(sid, types=("summary",)), [])  # 换到大模型，不用压缩
         notes = [x["payload"]["text"] for x in e.rt.store.events(sid, types=("notice",))]
-        self.assertEqual(notes, ["这次的内容较多，已改用上下文更大的 GX10-B。"])
+        self.assertEqual(notes, ["这次的内容较多，已改用上下文更大的 模型乙。"])
 
     def test_vision_down_rejected(self):
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, max_len=262144)
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, max_len=262144)
         e = self.renv([a.endpoint(), b.endpoint()])
         b.down = True
         capability.get(e.rt).probe_all()
@@ -429,9 +431,9 @@ class Probe(BrowserPresent, unittest.TestCase):
 
     def test_failover_only_qualified(self):
         """带图的请求：能看图的那个出错，不会换到看不了图的端点。"""
-        a = self.fake("GX10-A")
-        b = self.fake("GX10-B", vision=True, max_len=262144, fail_chat=100)
-        c = self.fake("GX10-C")
+        a = self.fake("模型甲")
+        b = self.fake("模型乙", vision=True, max_len=262144, fail_chat=100)
+        c = self.fake("模型丙")
         e = self.renv([a.endpoint(), b.endpoint(), c.endpoint()])
         cl = e.rt.llm_factory()
         cl.begin_run()
@@ -442,18 +444,18 @@ class Probe(BrowserPresent, unittest.TestCase):
         # 纯文字请求：A 出错时换到 C
         a.fail_chat = 100
         r = cl.chat([{"role": "user", "content": "你好"}])
-        self.assertEqual(r.content, "来自GX10-C的回答")
+        self.assertEqual(r.content, "来自模型丙的回答")
 
     def test_runtime_correction(self):
         """探测说能看图，真发图时服务回 4xx：改记成否，发 notice，用原话回答。"""
-        a = self.fake("GX10-A", vision=True, vision_lies=True)
+        a = self.fake("模型甲", vision=True, vision_lies=True)
         e = self.renv([a.endpoint()])
         self.assertTrue(capability.get(e.rt).models()[0]["vision"])
         sid = e.session()
         ev = e.say(sid, "看图", [IMG])
         self.assertIs(capability.get(e.rt).models()[0]["vision"], False)
         notes = [x["payload"]["text"] for x in ev if x["type"] == "notice"]
-        self.assertIn("模型「GX10-A」实际不支持看图，已记下，以后不再把图片发给它。", notes)
+        self.assertIn("模型「模型甲」实际不支持看图，已记下，以后不再把图片发给它。", notes)
         last = [x for x in ev if x["type"] == "assistant_message"][-1]["payload"]["content"]
         self.assertTrue(last.startswith("当前模型不支持看图，无法使用「看图片附件」。"))
         self.assertEqual(e.rt.store.session(sid)["status"], "done")

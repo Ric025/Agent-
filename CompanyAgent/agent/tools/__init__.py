@@ -38,11 +38,14 @@ class Tool:
 
 
 class WithImage(str):
-    """带一张图片的工具结果（例如网页截图）：文字照常给模型，图片记在 tool_result 的 image 字段里。"""
+    """带图片的工具结果（例如网页截图、扫描件的几页）：文字照常给模型，图片记在 tool_result 里
+    （image 是第一张；不止一张时 images 是全部，版本 34）。image 可以给一张（字符串），也可以给一个列表。"""
 
     def __new__(cls, text, image):
         o = str.__new__(cls, text)
-        o.image = image
+        imgs = [i for i in (image if isinstance(image, (list, tuple)) else [image]) if i]
+        o.images = imgs
+        o.image = imgs[0] if imgs else None
         return o
 
 

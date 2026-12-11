@@ -8,7 +8,7 @@ import json, re, time
 # 工具显示名，和界面 ui/app.js 的 TOOLS 一致
 TOOL_NAMES = {
     "list_dir": "查看文件夹", "read_file": "读取文件", "write_file": "写入文件", "edit_file": "修改文件",
-    "search_files": "搜索文件", "move_file": "移动文件", "delete_file": "删除文件", "excel_inspect": "查看表格结构",
+    "search_files": "搜索文件", "move_file": "移动文件", "save_copy": "另存一份", "delete_file": "删除文件", "excel_inspect": "查看表格结构",
     "excel_read": "读取表格", "excel_diff": "对账两张表", "write_xlsx": "生成 Excel", "write_docx": "生成 Word 文档",
     "write_pptx": "生成 PPT", "kb_add": "导入资料库", "kb_search": "检索资料库", "run_python": "运行分析代码",
     "web_fetch": "打开网页", "web_search": "联网搜索", "todo_write": "更新计划", "write_todos": "更新计划",

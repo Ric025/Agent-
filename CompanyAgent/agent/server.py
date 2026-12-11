@@ -1773,6 +1773,12 @@ def api_settings_set(h, qs):
                     raise HTTPError(400, "端点的 context_window 应该是 4096 以上的整数")
             if e.get("context_window") is None:
                 e.pop("context_window", None)
+            if "max_output" in e and e["max_output"] is not None:       # 这个模型一次最多写多少（版本 34，设置 → 模型里能填）
+                v = e["max_output"]
+                if not isinstance(v, int) or isinstance(v, bool) or not 256 <= v <= 1_000_000:
+                    raise HTTPError(400, "端点的 max_output 应该是 256 到 1000000 之间的整数")
+            if e.get("max_output") is None:
+                e.pop("max_output", None)
             if "caps" in e and e["caps"] is not None:
                 e["caps"] = _caps_patch(e["caps"])
             if e.get("caps") is None:
@@ -2042,6 +2048,7 @@ def api_model_pick(h, qs):
         if changed:
             # 换了模型：手写的上下文大小和能力是给原来那个模型写的，不带过去（新的重新探测）
             new[i].pop("context_window", None)
+            new[i].pop("max_output", None)
             new[i].pop("caps", None)
         if i != 0 or changed:
             h.rt.cfg.update({"endpoints": [new[i]] + new[:i] + new[i + 1:]})

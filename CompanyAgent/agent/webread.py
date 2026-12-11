@@ -475,9 +475,9 @@ def find(text, needle, ctx=FIND_CONTEXT, limit=FIND_MAX):
     return len(spans), snippets
 
 
-def render(doc, part=1, needle=None):
-    """给模型看的文字。"""
-    ps = parts(doc["text"])
+def render(doc, part=1, needle=None, size=None):
+    """给模型看的文字。size：一段多少字（版本 34：跟着模型的上下文大小走，不给就是 PART_CHARS）。"""
+    ps = parts(doc["text"], max(PART_CHARS, int(size or 0)))
     head = ["已读 %s%s" % (doc["host"] or doc["url"], ("：" + doc["title"]) if doc.get("title") else ""),
             "网址：%s" % doc["url"]]
     if needle:

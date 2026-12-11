@@ -27,8 +27,9 @@ class Site(unittest.TestCase):
             return Config(self.home)
 
     def test_builtin_default_has_no_real_address(self):
-        ep = config_mod.DEFAULTS["endpoints"][0]
-        self.assertEqual((ep["base_url"], ep["model"]), ("http://127.0.0.1:8000/v1", ""))
+        self.assertEqual(config_mod.DEFAULTS["endpoints"], [])               # 版本 34：一条模型都不预填
+        for sec in ("asr", "embedding", "rerank"):                          # 语音、向量、重排的模型名也不预填
+            self.assertEqual((config_mod.DEFAULTS[sec]["base_url"], config_mod.DEFAULTS[sec]["model"]), ("", ""), sec)
         with mock.patch.dict(os.environ, {"COMPANYAGENT_SITE": ""}):
             self.assertEqual(config_mod.load_site(), {})
             self.assertEqual(Config(self.home).get("endpoints"), config_mod.DEFAULTS["endpoints"])

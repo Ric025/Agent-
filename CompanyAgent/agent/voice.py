@@ -181,7 +181,9 @@ def _vllm(c, data, lang):
         raise ASRError(409, MSG_NO_URL)
     if not re.match(r"^https?://", base, re.I):
         raise ASRError(409, "识别服务地址要以 http:// 或 https:// 开头。")
-    model = c["model"] or "Qwen/Qwen3-ASR-1.7B"
+    model = str(c.get("model") or "").strip()
+    if not model:
+        raise ASRError(409, "语音识别的模型名还没填：设置 → 语音输入 里填上管理员给的模型名。")
     fields = {"model": model, "response_format": "json"}
     if lang:
         fields["language"] = lang          # OpenAI 转写接口的语言参数（ISO-639-1）

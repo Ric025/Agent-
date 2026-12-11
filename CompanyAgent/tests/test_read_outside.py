@@ -243,7 +243,7 @@ class ModelIdentity(unittest.TestCase):
 
     def test_family(self):
         from agent.context import model_family
-        self.assertEqual(model_family("nvidia/Qwen3.8-Flash-Next-FP4-Local"), "通义千问系列，阿里巴巴开发；这是 NVIDIA 发布的版本")
+        self.assertEqual(model_family("nvidia/Qwen3-32B-FP4"), "通义千问系列，阿里巴巴开发；这是 NVIDIA 发布的版本")
         self.assertEqual(model_family("Qwen/Qwen3-32B"), "通义千问系列，阿里巴巴开发")
         self.assertEqual(model_family("zai-org/GLM-4.6"), "GLM 系列，智谱开发")
         self.assertEqual(model_family("openai/gpt-oss-120b"), "gpt-oss，OpenAI 开源的模型")
@@ -251,10 +251,10 @@ class ModelIdentity(unittest.TestCase):
 
     def test_line(self):
         from agent.context import model_line
-        ep = {"name": "GX10-A", "base_url": "http://10.0.0.11:8000/v1/", "model": "nvidia/Qwen3.8-Flash-Next-FP4-Local"}
+        ep = {"name": "模型甲", "base_url": "http://10.0.0.11:8000/v1/", "model": "nvidia/Qwen3-32B-FP4"}
         line = model_line(self.rt([ep]))
-        self.assertIn("nvidia/Qwen3.8-Flash-Next-FP4-Local（通义千问系列，阿里巴巴开发", line)
-        self.assertIn("「GX10-A」（http://10.0.0.11:8000/v1）", line)
+        self.assertIn("nvidia/Qwen3-32B-FP4（通义千问系列，阿里巴巴开发", line)
+        self.assertIn("「模型甲」（http://10.0.0.11:8000/v1）", line)
         self.assertIn("不要说自己是 Claude", line)
         self.assertNotIn("换成", line)
         two = model_line(self.rt([ep, {"name": "看图", "base_url": "http://x/v1", "model": "glm-4.5v"}], first=1))

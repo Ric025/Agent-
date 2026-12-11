@@ -10,7 +10,10 @@ import os
 RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": "覆盖", "delete": "删除",
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
               "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
-              "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件"}
+              "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件",
+              "write_outside": "存到文件夹外面"}
+# · write_outside 把工作区里的文件另存一份到工作区以外（版本 34，save_copy）：每步都问、自动都问，全放行直接存。
+#   只能存到放文档的地方，见 outside_target
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
 
 
@@ -145,6 +148,109 @@ def resolve(root, rel, write=False):
     if write and parts and parts[0] == INTERNAL_DIR:
         raise PathError("不能改动 %s 目录" % INTERNAL_DIR)
     return real
+
+
+# ---------------- 另存到工作区以外（版本 34，save_copy） ----------------
+# 新建、修改都在工作区里做（留旧版本、成品登记、预览都靠它）；做好的文件可以另存一份到外面。
+# 能存到的只是"放文档的地方"。不能存的：存密码的地方、程序放设置的地方（AppData、~/Library、点开头的目录——
+# Windows 的"启动"文件夹就在 AppData 里，往里放一个脚本下次开机就会运行）、系统目录、本程序自己的目录；
+# 程序和脚本类的文件；「资料不外传」开着时，个人网盘的同步文件夹（存进去就传到公司外面了）。
+EXEC_EXT = {".exe", ".com", ".scr", ".pif", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+            ".msi", ".msp", ".dll", ".sys", ".cpl", ".lnk", ".url", ".reg", ".inf", ".jar", ".sh", ".command", ".app", ".scpt",
+            ".workflow", ".desktop", ".py", ".pyw"}
+SETTINGS_PARTS = ("appdata", "library", "application data", "local settings")
+CLOUD_PARTS = ("onedrive", "dropbox", "google drive", "googledrive", "my drive", "icloud drive", "iclouddrive", "mobile documents",
+               "baidusyncdisk", "baidunetdiskworkspace", "nutstore", "nutstore files", "我的坚果云", "weiyundisk", "box", "box sync")
+WIN_SYSTEM_PARTS = ("windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information",
+                    "recovery", "perflogs", "boot", "efi", "msocache", "config.msi", "documents and settings", "users")
+KNOWN_FOLDERS = {"桌面": ("Desktop", "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"),
+                 "文档": ("Documents", "FDD39AD0-238F-46AF-ADB4-6C85480369C7"),
+                 "下载": ("Downloads", "374DE290-123F-4565-9164-39C4925E467B")}
+
+
+def known_folder(name):
+    """"桌面""文档""下载"在这台电脑上的真实位置。Windows 上问系统（公司电脑常把桌面挪到 OneDrive 里，~/Desktop 不一定对）；
+    问不到、别的系统：主目录下的 Desktop / Documents / Downloads。"""
+    en, guid = KNOWN_FOLDERS[name]
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import uuid
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+            u = uuid.UUID(guid)
+            g = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+            out = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(out)) == 0 and out.value:
+                p = out.value
+                ctypes.windll.ole32.CoTaskMemFree(out)
+                return p
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), en)
+
+
+def expand_known(raw):
+    """模型给的目标：开头是 桌面 / 文档 / 下载（或 Desktop / Documents / Downloads）的换成真实位置；~ 开头的换成主目录。"""
+    raw = (raw or "").strip().replace("\\", "/")
+    head, _, tail = raw.partition("/")
+    for name, (en, _) in KNOWN_FOLDERS.items():
+        if head == name:
+            return os.path.join(known_folder(name), tail) if tail else known_folder(name)
+        if raw.rstrip("/") == "~/" + en or raw.startswith("~/" + en + "/"):
+            tail = raw[len("~/" + en):].strip("/")
+            return os.path.join(known_folder(name), tail) if tail else known_folder(name)
+    return expand(raw)
+
+
+def _parts_under(real, base):
+    """real 在 base 里面时，返回它相对 base 的各级名字（小写）；不在返回 None。"""
+    try:
+        r, b = os.path.normcase(real), os.path.normcase(base)
+        if os.path.commonpath([b, r]) != b:
+            return None
+    except ValueError:
+        return None
+    rel = os.path.relpath(r, b)
+    return [] if rel == "." else [x.lower() for x in rel.replace("\\", "/").split("/")]
+
+
+def outside_target(real, own_dirs=(), keep_inside=True):
+    """另存到工作区以外的这个位置（已经化成真实路径）行不行。行 → None；不行 → 一句原因（给模型和用户看）。"""
+    name = os.path.basename(real)
+    if os.path.splitext(name)[1].lower() in EXEC_EXT:
+        return "程序、脚本、快捷方式这类文件不能存到工作区外面。"
+    if is_secret(real, own_dirs):
+        return "那是存放密码、密钥或本程序自己数据的地方，不能往里存文件。"
+    for d in own_dirs:
+        if d and _parts_under(real, os.path.realpath(d)) is not None:
+            return "那是本程序自己的目录，不能往里存文件。"
+    home = os.path.realpath(os.path.expanduser("~"))
+    parts = _parts_under(real, home)
+    cloud = "那是网盘的同步文件夹（%s），存进去会传到公司外面；「资料不外传」开着，所以不存。换一个本机的文件夹。"
+    if parts is not None:
+        folders = parts[:-1]
+        if any(p.startswith(".") for p in folders) or (folders and folders[0] in SETTINGS_PARTS):
+            return "那是程序放设置的地方，不能往里存文件。存到桌面、文档、下载这类文件夹。"
+        hit = next((p for p in folders if p in CLOUD_PARTS), None) if keep_inside else None
+        return cloud % hit if hit else None
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(real)
+        top = [x.lower() for x in rest.replace("\\", "/").strip("/").split("/") if x]
+        sysdrive = (os.environ.get("SystemDrive") or "C:").lower()
+        if drive.lower() == sysdrive and (len(top) < 2 or top[0] in WIN_SYSTEM_PARTS):
+            return "那是系统的地方，不能往里存文件。存到桌面、文档、下载，或者别的盘。"
+        if top and top[0] in ("$recycle.bin", "system volume information"):
+            return "那是系统的地方，不能往里存文件。"
+        hit = next((p for p in top[:-1] if p in CLOUD_PARTS), None) if keep_inside else None
+        return cloud % hit if hit else None
+    for base in ("/Volumes", "/mnt", "/media", "/run/media"):
+        sub = _parts_under(real, base)
+        if sub is not None and len(sub) >= 2:
+            return None                       # 外接的盘、挂上来的共享盘
+    return "只能存到你自己的文件夹（桌面、文档、下载等）或者外接的盘里。"
 
 
 def relpath(root, path):

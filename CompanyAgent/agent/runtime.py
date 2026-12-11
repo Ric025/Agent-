@@ -1042,7 +1042,9 @@ class Runtime:
             ep = caps.front()
             if ep is not None:
                 p = caps.context_plan(ep)
-                return {"size": p["window"], "source": p["source"], "margin": p["margin"]}
+                # 版本 34：full 是模型本身的大小（自动认出来的太大时封了顶，capped），max_output 是一次最多让它写多少
+                return {"size": p["window"], "source": p["source"], "margin": p["margin"],
+                        "full": p["full"], "capped": p["capped"], "max_output": caps.output_of(ep)}
         except Exception:
             pass
         return {"size": int(self.cfg.get("model", "context_window", default=32768) or 32768), "source": "default", "margin": 0.0}

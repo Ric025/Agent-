@@ -100,7 +100,10 @@ class Capabilities:
         return bool(getattr(self.rt, "llm_factory_custom", False))
 
     def endpoints(self):
-        return [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
+        eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
+        if not eps and self.mock():
+            return [dict(DEMO_ENDPOINT)]      # 演示模型不用配地址；程序默认一条模型都不预填（版本 34），这里给它一条看得见的
+        return eps
 
     def multi(self):
         return len(self.endpoints()) > 1
@@ -125,10 +128,22 @@ class Capabilities:
         """model.context_auto（默认开）：上下文大小按模型服务报的来。演示模式下没有服务可问。"""
         return bool(self.cfg.get("model", "context_auto", default=True)) and not self.mock()
 
+    def use_max(self):
+        """自动认出来的上下文大小最多按多大用（model.context_use_max，默认 262,144；0 = 不封顶）。
+        现在的模型动不动 100 万：对话真攒到那么长，每一步都慢，前面的内容模型也记不牢。
+        自己在"设置 → 模型"里给某个模型填了上下文大小的，按填的来，不受这个数限制。"""
+        try:
+            v = int(self.cfg.get("model", "context_use_max", default=USE_MAX))
+        except (TypeError, ValueError):
+            v = USE_MAX
+        return v if v > 0 else 0
+
     def context_plan(self, ep):
-        """这个端点实际按多大的上下文算，以及为什么（版本 22）。
-        先后：端点自己写的 context_window（不超过服务端报的上限）> 探测到的 > 全局 model.context_window。
-        返回 {window, base, source, configured, detected, margin}；source 是 config / clamped / detected / error / default。"""
+        """这个端点实际按多大的上下文算，以及为什么（版本 22；版本 34 加了"按模型名认"和"自动认出来的封顶"）。
+        先后：端点自己写的 context_window（不超过服务端报的上限）> 探测到的 > 按模型名认的（agent/modelinfo.py）
+        > 全局 model.context_window。
+        返回 {window, base, full, capped, source, configured, detected, known, margin}；
+        source 是 config / clamped / detected / error / known / default；full 是封顶之前的数（模型本身的大小）。"""
         own = ep.get("context_window") if isinstance(ep, dict) else None
         own = own if isinstance(own, int) and not isinstance(own, bool) and own > 0 else None
         glob = int(self.cfg.get("model", "context_window", default=32768) or 32768)
@@ -136,21 +151,59 @@ class Capabilities:
         det = st.get("context_detected")
         det = int(det) if isinstance(det, (int, float)) and not isinstance(det, bool) and det >= CTX_FLOOR else None
         learned = st.get("context_source") == "error"
+        known = None
+        if isinstance(ep, dict) and self.auto():
+            from . import modelinfo
+            known = modelinfo.known_context(ep.get("model"))
         if own is not None:
             base, source = (det, "clamped") if det is not None and det < own else (own, "config")
         elif det is not None:
             base, source = det, ("error" if learned else "detected")
+        elif known is not None:
+            base, source = known, "known"
         else:
             base, source = glob, "default"
+        full, cap = base, self.use_max()
+        capped = bool(cap) and source in ("detected", "known") and base > cap
+        if capped:
+            base = cap
         margin = st.get("context_margin")
         margin = min(MAX_MARGIN, float(margin)) if isinstance(margin, (int, float)) and not isinstance(margin, bool) \
             and margin > 0 else 0.0
         window = max(CTX_FLOOR, int(base * (1 - margin)))
-        return {"window": window, "base": base, "source": source, "configured": own if own is not None else glob,
-                "detected": det, "margin": margin}
+        return {"window": window, "base": base, "full": full, "capped": capped, "source": source,
+                "configured": own if own is not None else glob, "detected": det, "known": known, "margin": margin}
 
     def context_of(self, ep):
         return self.context_plan(ep)["window"]
+
+    def image_limit(self, ep):
+        """这个模型一次请求最多带几张图：模型服务报过"图片太多"就按它说的，否则 IMAGE_LIMIT。"""
+        v = self.stored(ep).get("image_limit") if isinstance(ep, dict) else None
+        return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else IMAGE_LIMIT
+
+    def view_count(self, ep=None):
+        """读文件一次带几张图给模型看：最多 VIEW_IMAGES 张；上下文小的少带（每 16K 一张，至少 1 张）；
+        不超过模型服务一次收的张数。"""
+        ep = ep if isinstance(ep, dict) else self.front()
+        try:
+            w = int(self.window(ep))
+        except Exception:
+            w = 32768
+        lim = self.image_limit(ep) if isinstance(ep, dict) else IMAGE_LIMIT
+        return max(1, min(VIEW_IMAGES, lim, w // 16000))
+
+    def learn_image_limit(self, ep, said=None, sent=0):
+        """模型服务说图片太多：记下上限（它说了数就用它的；没说就比这次带的少一半，最少 1）。返回记下的数。"""
+        n = said if isinstance(said, int) and said >= 0 else max(1, int(sent or 2) // 2)
+        self.save(ep, {"image_limit": n})
+        return n
+
+    def output_of(self, ep, asked=None):
+        """这个模型一次最多让它写多少 token（agent/context.py 的 max_output）。"""
+        from . import context
+        plan = self.context_plan(ep)
+        return context.max_output(self.cfg, plan["window"], asked, ep, plan["full"])
 
     def front(self):
         """排在最前面、活着的端点（没有端点时 None）：没指定端点的地方按它的上下文算。"""
@@ -195,6 +248,7 @@ class Capabilities:
         from . import egress
         if not egress.endpoint_allowed(ep, self.cfg):
             out["outside"] = True           # 在公司外面，「资料不外传」开着：不用它（设置页上写明）
+            out["outside_host"] = egress.host_of(ep.get("base_url"))
         src = {}
         for c in CAPS:
             if c in own and own[c] is not None:
@@ -211,7 +265,15 @@ class Capabilities:
         out["context"] = plan["window"]
         cd = probed.get("context_detected")
         out["context_detected"] = int(cd) if isinstance(cd, (int, float)) and not isinstance(cd, bool) else None
-        out["context_source"] = plan["source"]            # config / clamped / detected / error / default
+        out["context_source"] = plan["source"]            # config / clamped / detected / error / known / default
+        out["context_full"] = plan["full"]                # 模型本身的大小（封顶之前）
+        out["context_capped"] = plan["capped"]
+        out["context_known"] = plan["known"]
+        try:
+            from . import context as _ctx
+            out["max_output"] = _ctx.max_output(self.cfg, plan["window"], None, ep, plan["full"])     # 一次最多让它写多少
+        except Exception:
+            out["max_output"] = None
         out["context_configured"] = plan["configured"]
         out["context_margin"] = plan["margin"]
         out["context_auto"] = self.auto()
@@ -398,7 +460,7 @@ class Capabilities:
             return False
         return True
 
-    def candidates(self, need_tools=False, need_vision=False, size=0, sticky=0, max_output=4096):
+    def candidates(self, need_tools=False, need_vision=False, size=0, sticky=0, max_output=None):
         """按优先顺序给出这次请求可以用的端点下标：活着、够格（看图是硬条件，工具调用尽量满足）、装得下。
         sticky：这次运行已经换到的端点，只往后（往上）换。返回 (下标列表, 不够格的原因)。"""
         eps = self.endpoints()
@@ -417,12 +479,44 @@ class Capabilities:
         if need_tools:
             tl = [i for i in pool if self.qualifies(eps[i], i, tools=True)]
             pool = tl or pool
-        fits = [i for i in pool if self.context_of(eps[i]) - max_output - 1024 >= size] if size else pool
+        # 装不装得下：每个模型按它自己一次写多少算（版本 34；以前一律按 4096）
+        fits = [i for i in pool if self.context_of(eps[i]) - (max_output or self.output_of(eps[i])) - 1024 >= size] if size else pool
         base = fits or pool
         up = [i for i in base if i >= sticky]
         first = (up or base)[0]
         rest = [i for i in pool if i != first]
         return [first] + rest, ""
+
+    def outside_skipped(self):
+        """排在前面、因为地址在公司外面（「资料不外传」开着）没被用上的模型：[(名字, 主机名)]，以及实际排第一的那个的名字。
+        没有被跳过的返回 ([], None)。全都在外面时也返回 ([], None)——那种情况直接报错，不用提醒。"""
+        from . import egress
+        eps = self.endpoints()
+        ok = [i for i, ep in enumerate(eps) if egress.endpoint_allowed(ep, self.cfg)]
+        if not ok or ok[0] == 0:
+            return [], None
+        return [(ep_name(eps[i], i), egress.host_of(eps[i].get("base_url"))) for i in range(ok[0])], ep_name(eps[ok[0]], ok[0])
+
+    def note_outside(self, sid):
+        """一次运行开始时：排在前面的模型因为在公司外面没被用上，在对话里说一句（每个对话只说一次）。
+        版本 33 是悄悄跳过的：用户配了一个大模型排在最前面，实际干活的却是后面那个小的，他只觉得"怎么这么费劲"。"""
+        if not sid or self.mock():
+            return
+        skipped, used = self.outside_skipped()
+        if not skipped:
+            return
+        key = (sid, tuple(n for n, _ in skipped), used)
+        with self.lock:
+            told = self.__dict__.setdefault("told_outside", set())
+            if key in told:
+                return
+            told.add(key)
+        from . import egress
+        name, host = skipped[0]
+        try:
+            self.rt.emit(sid, "notice", {"text": egress.SKIPPED_MODEL % (name, host or "地址没填", used)})
+        except Exception:
+            pass
 
     def mark_alive(self, ep, value):
         if self.mock():
@@ -461,7 +555,9 @@ class Capabilities:
 
     def _probe_locked(self, ep, force):
         try:
-            if not force and self.stored(ep).get("probed_at"):
+            st0 = self.stored(ep)
+            stale = bool(st0.get("probed_at")) and st0.get("probe_version") != PROBE_VERSION
+            if not force and st0.get("probed_at") and not stale:
                 j = ping(ep)
                 self.mark_alive(ep, j is not None)
                 if j:
@@ -475,6 +571,10 @@ class Capabilities:
                                        "context_at": time.time()})
                 return
             res = probe_endpoint(ep, self.cfg)
+            if stale and res.get("alive"):
+                # 老办法探出来的结果（版本 34 之前）：看图那一项可能是误判的"否"，这次没探出个所以然也不留着
+                res.setdefault("vision", None)
+                res.setdefault("image_limit", None)
             if res.get("context_detected") is not None and res["context_detected"] == self.stored(ep).get("context_detected"):
                 res.pop("context_margin", None)        # 上限没变：按报错留的余量接着用
             self.mark_alive(ep, res.pop("alive"))
@@ -694,6 +794,69 @@ def read_images(messages):
     return out
 
 
+# 版本 34：真把图发过去、服务回了 4xx 时，怎么判断是"这个模型看不了图"。
+# 以前是报错里有 image、vision 这些词就算——多模态的模型报"图片太多""图片太大""图片格式不对"也带着 image，
+# 于是被记成"不能看图"，而且一记就是永久的。现在只认明说"不支持"的；"图片太多"单独认，记下一次最多带几张。
+_NO_VISION = re.compile(
+    r"(does not|doesn't|do not|don't|not) (currently )?support(ed)? (image|vision|multimodal|multi-modal|visual)"
+    r"|(image|vision|multimodal|multi-modal)( input| inputs| content)?( is| are)? not (supported|enabled|available)"
+    r"|not a (multimodal|multi-modal|vision)|text[- ]only"
+    r"|content must be a string|expected (a )?string"
+    r"|unknown variant .?image_url|invalid (content )?type.{0,20}image_url"
+    r"|不支持(图|视觉|多模态)|无法(处理|识别|理解)图|[仅只]支持(文本|文字)", re.I)
+_TOO_MANY = re.compile(
+    r"at most (\d+) image|(?:maximum|max)(?:imum)?(?: number)? of (\d+) image|up to (\d+) image|limit of (\d+) image"
+    r"|too many images|最多.{0,8}?(\d+)\s*张|图片(数量)?(过多|太多|超过)", re.I)
+DEMO_ENDPOINT = {"name": "演示模型", "base_url": "", "model": "", "api_key": "", "internal": True}
+IMAGE_LIMIT = 10            # 一次请求默认最多带这么多张图（模型服务报"图片太多"时按它说的数改记）
+VIEW_IMAGES = 6             # 读文件一次最多带这么多张图（PDF 的几页、文档里的几张图）
+
+
+def image_error(text):
+    """一段报错说的是哪种事：("unsupported", None) 这个模型看不了图；("too_many", N) 一次带的图太多（N 是它说的上限，
+    没说是 None）；都不是返回 None（图片太大、格式不对之类，当普通错误）。"""
+    t = str(text or "")
+    m = _TOO_MANY.search(t)
+    if m:
+        n = next((int(g) for g in m.groups() if g and g.isdigit()), None)
+        return ("too_many", n)
+    if _NO_VISION.search(t):
+        return ("unsupported", None)
+    return None
+
+
+def count_images(messages):
+    n = 0
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+    return n
+
+
+def fit_images(messages, limit, note="[这张图省略了：这个模型一次最多看 %d 张，留的是最近的]"):
+    """一次请求里的图不超过 limit 张：留最近的，更早的换成一句话。没超过原样返回。"""
+    if limit is None or count_images(messages) <= limit:
+        return messages
+    left, out = max(0, int(limit)), []
+    for m in reversed(messages):
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
+            parts = []
+            for p in reversed(c):
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    if left > 0:
+                        left -= 1
+                        parts.append(p)
+                    else:
+                        parts.append({"type": "text", "text": note % limit})
+                else:
+                    parts.append(p)
+            m = dict(m, content=list(reversed(parts)))
+        out.append(m)
+    return list(reversed(out))
+
+
 def strip_images(messages, note="[图片已省略：接入的模型看不了图]"):
     out = []
     for m in messages:
@@ -861,6 +1024,11 @@ def probe_pointing(ep, cfg):
 
 # ---- 上下文大小（版本 22）----
 CTX_FLOOR = 2048              # 比这还小的数不当真
+USE_MAX = 262144              # 自动认出来的上下文大小最多按这么大用（model.context_use_max）
+# 探测办法的版本。存下来的结果版本不对就整个重探一遍——以前是"探过一次就再也不探"，
+# 老办法误判成"不能看图"的模型，改了探测办法也一直是"不能"。
+#   2（版本 34）：看图探测放宽（版本 33）；"不支持图片"的报错认得更准；记每次请求最多带几张图
+PROBE_VERSION = 2
 MARGIN_STEP = 0.15            # 服务说装不下、但上限没比我们用的小：每次多留这么多
 MAX_MARGIN = 0.45
 # /v1/models 的条目里可能出现的键（Hermes 的 _CONTEXT_LENGTH_KEYS 里"实际生效"的那几个；训练上限 n_ctx_train 之类不认）
@@ -993,4 +1161,5 @@ def probe_endpoint(ep, cfg):
     except _Unreachable:
         out["alive"] = False
     out["probed_at"] = time.time()
+    out["probe_version"] = PROBE_VERSION
     return out

@@ -18,7 +18,8 @@ class _ToolsUnsupported(Exception):
     pass
 
 
-VISION_HINTS = ("image", "vision", "multimodal", "multi-modal", "图片", "图像")
+VISION_HINTS = ("image", "vision", "multimodal", "multi-modal", "图片", "图像")      # 留着给老代码引用；判断改用 capability.image_error
+NO_MODEL = "还没有添加模型，现在不能对话。到「设置 → 模型」里点“添加模型”。"
 
 
 class ChatResult:
@@ -152,12 +153,12 @@ class OpenAIClient:
         from . import capability, context
         size = context.estimate(messages) + context.estimate_tools(tools)
         return caps.candidates(need_tools=bool(tools), need_vision=capability.has_images(messages), size=size,
-                               sticky=self.sticky, max_output=int(self.cfg.get("model", "max_output", default=4096) or 4096))
+                               sticky=self.sticky)
 
     def _endpoints(self):
         eps = self.cfg.get("endpoints") or []
         if not eps:
-            raise LLMError("没有配置模型端点", "unreachable")
+            raise LLMError(NO_MODEL, "unreachable")
         return eps[self.idx:] + eps[:self.idx]
 
     def chat(self, messages, tools=None, on_delta=None, cancel=None, max_tokens=None, temperature=None):
@@ -167,7 +168,7 @@ class OpenAIClient:
         from . import capability
         all_eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
         if not all_eps:
-            raise LLMError("没有配置模型端点", "unreachable")
+            raise LLMError(NO_MODEL, "unreachable")
         tried = set()
         last = None
         while True:
@@ -182,11 +183,23 @@ class OpenAIClient:
                 ep = all_eps[i]
                 tried.add(i)
                 try:
-                    from . import context
-                    res = self._chat_pool([ep], messages, tools, on_delta, cancel,
-                                          context.max_output(self.cfg, caps.context_of(ep), max_tokens), temperature)
+                    sent = capability.fit_images(messages, caps.image_limit(ep))     # 一次请求里的图不超过这个模型收的张数
+                    for again in range(4):
+                        try:
+                            res = self._chat_pool([ep], sent, tools, on_delta, cancel, caps.output_of(ep, max_tokens), temperature)
+                            break
+                        except LLMError as e:
+                            had = capability.count_images(sent)
+                            if e.kind != "images" or again == 3 or had <= 1:
+                                raise
+                            # 模型服务说图片太多（版本 34）：记下它收几张，少带几张再发一次。这不是"看不了图"
+                            n = caps.learn_image_limit(ep, getattr(e, "limit", None), had)
+                            sent = capability.fit_images(messages, min(n, had - 1))
                 except LLMError as e:
                     last = e
+                    if e.kind == "images":
+                        e.kind = "http"            # 少带到只剩一张还说太多：当普通错误报出来，不换台、不记"掉线"
+                        raise
                     if e.kind == "context":
                         e.window = caps.learn_overflow(ep, getattr(e, "limit", None))
                         raise
@@ -219,7 +232,7 @@ class OpenAIClient:
         if tools and b is not None and not caps.qualifies(b, base, tools=True):
             return "这一步需要调用工具，已改用 %s。" % name
         size = context.estimate(messages) + context.estimate_tools(tools)
-        if b is not None and caps.context_of(b) - int(self.cfg.get("model", "max_output", default=4096) or 4096) - 1024 < size:
+        if b is not None and caps.context_of(b) - caps.output_of(b) - 1024 < size:
             return "这次的内容较多，已改用上下文更大的 %s。" % name
         return "已改用 %s。" % name
 
@@ -245,16 +258,20 @@ class OpenAIClient:
                     raise
                 except LLMError as e:
                     last = e
-                    if e.kind in ("http", "vision"):
+                    if e.kind in ("http", "vision", "images"):
                         raise
                     time.sleep(0.3 * (attempt + 1))
         raise last or LLMError("所有模型端点都不可用", "unreachable")
+
+    def _max_output(self, ep):
+        from . import context
+        return context.max_output(self.cfg, context.window_of(self.cfg, ep), None, ep)
 
     def _call(self, ep, messages, tools, on_delta, cancel, max_tokens, temperature, use_json):
         mc = self.cfg.get("model") or {}
         body = {"model": ep["model"], "stream": True, "stream_options": {"include_usage": True},
                 "temperature": mc.get("temperature", 0.3) if temperature is None else temperature,
-                "max_tokens": max_tokens or mc.get("max_output", 4096)}
+                "max_tokens": max_tokens or self._max_output(ep)}
         if ep.get("kind", "vllm") == "vllm" and mc.get("thinking") is not None:
             body["chat_template_kwargs"] = {"enable_thinking": bool(mc.get("thinking"))}
         if tools and use_json:
@@ -280,8 +297,15 @@ class OpenAIClient:
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:600]
             low = detail.lower()
-            if 400 <= e.code < 500 and _has_images(messages) and any(h in low for h in VISION_HINTS):
-                raise LLMError("模型服务不支持图片（HTTP %d）：%s" % (e.code, detail[:200]), "vision")
+            if 400 <= e.code < 500 and _has_images(messages):
+                from . import capability
+                kind = capability.image_error(detail)         # 版本 34：只认明说"不支持图片"的；"图片太多"另算
+                if kind and kind[0] == "unsupported":
+                    raise LLMError("模型服务不支持图片（HTTP %d）：%s" % (e.code, detail[:200]), "vision")
+                if kind and kind[0] == "too_many":
+                    err = LLMError("模型服务说图片太多（HTTP %d）：%s" % (e.code, detail[:200]), "images")
+                    err.limit = kind[1]
+                    raise err
             if e.code == 400 and tools and not use_json and ("tool" in low):
                 raise _ToolsUnsupported()
             if e.code in (429, 500, 502, 503, 504):

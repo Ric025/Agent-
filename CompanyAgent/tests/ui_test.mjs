@@ -346,10 +346,10 @@ test('一轮完整流程：提问 → 流式 → 工具 → 批准 → 结果 �
   ui.reduceEvent(v, ev('todo', { items: [{ text: '看表', status: 'done' }, { text: '对账', status: 'doing' }] }));
   assert.equal(v.todo.length, 2);
 
-  ui.reduceEvent(v, ev('assistant_message', { content: '对完了，差异 3 处。', tool_calls: [], endpoint: 'GX10-A' }));
+  ui.reduceEvent(v, ev('assistant_message', { content: '对完了，差异 3 处。', tool_calls: [], endpoint: '模型甲' }));
   ui.reduceEvent(v, ev('status', { status: 'done' }));
   assert.equal(v.status, 'done');
-  assert.equal(v.endpoint, 'GX10-A');
+  assert.equal(v.endpoint, '模型甲');
   assert.equal(v.items[v.items.length - 1].text, '对完了，差异 3 处。');
   const keys = v.items.map(i => i.key);
   assert.equal(new Set(keys).size, keys.length, 'key 不重复');
@@ -1650,11 +1650,11 @@ test('步骤折叠行带用时：第一步开始到最后一步结束', () => {
 console.log('操控电脑：模型能力、操作网页');
 
 const CAPS_ONE = {
-  models: [{ name: 'GX10-A', model: 'qwen3-32b', alive: true, tools: true, vision: false, pointing: false,
+  models: [{ name: '模型甲', model: 'qwen3-32b', alive: true, tools: true, vision: false, pointing: false,
              context: 32768, context_detected: 262144, source: { tools: 'probe', vision: 'config', pointing: 'probe' }, probed_at: 1795240000 }],
   model: { tools: true, vision: false, pointing: false, context: 32768, context_detected: 262144, source: {}, probed_at: 1795240000 },
   features: [
-    { id: 'browser', name: '操作网页', ok: true, unknown: false, reason_kind: '', reason: '', via: 'GX10-A', fallback: '' },
+    { id: 'browser', name: '操作网页', ok: true, unknown: false, reason_kind: '', reason: '', via: '模型甲', fallback: '' },
     { id: 'image_input', name: '看图片附件', ok: false, unknown: false, reason_kind: 'model',
       reason: '当前模型不支持看图，无法使用「看图片附件」。', via: '', fallback: '可以把图里的内容用文字发来，或者上传文档。' },
     { id: 'desktop', name: '操作桌面程序', ok: false, unknown: false, reason_kind: 'component',
@@ -1663,13 +1663,13 @@ const CAPS_ONE = {
 };
 const CAPS_TWO = {
   models: [CAPS_ONE.models[0],
-    { name: 'GX10-B', model: 'qwen3-vl-235b', alive: true, tools: true, vision: true, pointing: 'norm1000', context: 262144,
+    { name: '模型乙', model: 'qwen3-vl-235b', alive: true, tools: true, vision: true, pointing: 'norm1000', context: 262144,
       context_detected: 262144, source: { tools: 'probe', vision: 'probe', pointing: 'probe' }, probed_at: 1795240000 }],
   model: { tools: true, vision: true, pointing: 'norm1000', context: 32768, context_detected: 262144 },
   features: [
-    { id: 'browser', name: '操作网页', ok: true, via: 'GX10-A' },
-    { id: 'image_input', name: '看图片附件', ok: true, via: 'GX10-B' },
-    { id: 'browser_vision', name: '看网页截图', ok: true, unknown: true, via: 'GX10-B' }
+    { id: 'browser', name: '操作网页', ok: true, via: '模型甲' },
+    { id: 'image_input', name: '看图片附件', ok: true, via: '模型乙' },
+    { id: 'browser_vision', name: '看网页截图', ok: true, unknown: true, via: '模型乙' }
   ]
 };
 
@@ -1679,7 +1679,7 @@ test('normalizeCaps：按模型一行，pointing 和来源都留着；坏输入�
   assert.equal(c.models[1].pointing, 'norm1000');
   assert.equal(c.models[0].pointing, false);
   assert.equal(c.models[0].source.vision, 'config');
-  assert.equal(c.byId.image_input.via, 'GX10-B');
+  assert.equal(c.byId.image_input.via, '模型乙');
   assert.equal(c.byId.browser.fallback, '');
   for (const bad of [null, undefined, 'x', 42, []]) assert.equal(ui.normalizeCaps(bad), null);
   const junk = ui.normalizeCaps({ models: [null, 'x', {}], features: [null, { name: '没有 id' }, { id: 'a' }, { id: 'a', ok: false }] });
@@ -1756,7 +1756,7 @@ test('版本 24：设置首页每一类右边写着现在的值', () => {
   assert.deepEqual(ui.SETTINGS_GROUPS.map(g => g.id), ['appearance', 'model', 'approval', 'chat', 'web', 'folder', 'voice', 'channels', 'shared', 'advanced']);
   assert.ok(ui.SETTINGS_GROUPS.every(g => g.title && g.desc));
   const sm = ui.settingsSummary({ ui: { theme: 'x', background: { image: 'bg-20261202-101500.jpg', veil: 0.8 } },
-    endpoints: [{ name: 'GX10-A', model: 'qwen-a' }, { name: 'B', model: 'glm' }], approval_mode: 'auto', instructions: ' 回答用中文 ',
+    endpoints: [{ name: '模型甲', model: 'qwen-a' }, { name: 'B', model: 'glm' }], approval_mode: 'auto', instructions: ' 回答用中文 ',
     web: { enabled: true }, browser: { enabled: false }, asr: { base_url: '' }, shared: { path: '/Volumes/共享' } }, { theme: '拿铁', kernel: 'langgraph' });
   assert.equal(sm.appearance, '拿铁 · 有背景照片');
   assert.equal(sm.model, 'qwen-a 等 2 个');
@@ -1788,7 +1788,7 @@ test('版本 24：背景照片的设置只认规矩的文件名，遮罩夹在 6
 
 test('版本 23：/模型 列出每个服务上实际有的模型，回车一次就执行', () => {
   const mc = ui.modelChoices({ locked: false, services: [
-    { index: 0, name: 'GX10-A', base_url: 'http://10.0.0.1:8000/v1', model: 'qwen-a', alive: true, models: ['qwen-a', 'qwen-big', 'qwen-a'], note: '' },
+    { index: 0, name: '模型甲', base_url: 'http://10.0.0.1:8000/v1', model: 'qwen-a', alive: true, models: ['qwen-a', 'qwen-big', 'qwen-a'], note: '' },
     { index: 1, name: '', base_url: 'https://api.example.com/v1', model: 'glm-x', alive: false, models: [], note: '连不上这个地址' }] });
   assert.equal(mc.total, 3);
   assert.deepEqual(mc.services[0].items.map(i => [i.id, i.current]), [['qwen-a', true], ['qwen-big', false]]);   // 去重；正在用的标出来
@@ -1828,7 +1828,8 @@ test('版本 22：上下文大小的来源说得清楚（设置页的提示、/�
     '设置里写的是 262,144，模型服务最多 32,768，按小的算');
   assert.equal(H({ context: 8192, context_detected: 32768, context_source: 'config' }), '按设置里写的 8,192 算（模型最多支持 32,768）');
   assert.equal(H({ context: 32768, context_detected: 32768, context_source: 'config' }), '');
-  assert.equal(H({ context: 32768, context_detected: null, context_source: 'default' }), '没问到这个模型的上下文大小，按设置里的 32,768 算');
+  assert.equal(H({ context: 32768, context_detected: null, context_source: 'default' }),
+    '没问到这个模型的上下文大小，也认不出这个模型名，先按 32,768 算；知道它多大的话，在 设置 → 模型 里填上');
   assert.equal(H({ context: 32768, context_detected: 65536, context_source: 'default', context_auto: false }),
     '模型最多支持 65,536，现在设的是 32,768（自动适配已关）');
   // 后端给的字段经过整理后还在（不然提示永远走老的那条路）
@@ -1878,7 +1879,7 @@ test('modelRows：每个模型一行，是 / 否 / 未知 加来源；在线、�
 test('featureLines：可用打勾、由排第一以外的模型承担时写出来；不可用用原话和改用办法', () => {
   const two = ui.featureLines(ui.normalizeCaps(CAPS_TWO));
   assert.equal(two.find(f => f.id === 'browser').via, '', '排第一的模型承担时不写');
-  assert.equal(two.find(f => f.id === 'image_input').via, '由 GX10-B 承担');
+  assert.equal(two.find(f => f.id === 'image_input').via, '由 模型乙 承担');
   assert.equal(two.find(f => f.id === 'browser_vision').unknown, true);
   const one = ui.featureLines(ui.normalizeCaps(CAPS_ONE));
   const img = one.find(f => f.id === 'image_input');
@@ -1978,8 +1979,8 @@ test('风险级别：web 是"网页操作"，submit 是"提交"', () => {
 });
 
 test('statusRows：模型一行写"端点名 · 模型名"；带 browser 时多一行浏览器', () => {
-  const rows = ui.statusRows({ model: 'qwen3-vl-235b', endpoint: 'GX10-B', browser: { open: true, url: 'https://oa.example.com/flow', title: '费用报销 - OA' } }, {});
-  assert.equal(rows[0].value, 'GX10-B · qwen3-vl-235b');
+  const rows = ui.statusRows({ model: 'qwen3-vl-235b', endpoint: '模型乙', browser: { open: true, url: 'https://oa.example.com/flow', title: '费用报销 - OA' } }, {});
+  assert.equal(rows[0].value, '模型乙 · qwen3-vl-235b');
   const b = rows.find(r => r.label === '浏览器');
   assert.equal(b.value, '开着：费用报销 - OA');
   assert.equal(b.hint, 'https://oa.example.com/flow');
@@ -3456,6 +3457,82 @@ test('版本 33：资料不外传——公司自己的网址一行一个；模�
   assert.equal(ui.featureGate(c, null, 'image_input').by_ocr, true);
   assert.equal('by_ocr' in ui.featureGate(c, null, 'browser'), false);
   assert.equal(ui.RISK_LABEL ? ui.RISK_LABEL.original : '改你原有的文件', '改你原有的文件');
+});
+
+test('版本 34：模型卡片上写着上下文多大、哪来的、一次最多写多少、能不能看图', () => {
+  const n = ui.normalizeCaps({ models: [
+    { name: '甲', model: 'deepseek-v4.1-flash', context: 262144, context_source: 'known', context_full: 1000000, context_capped: true,
+      context_known: 1000000, max_output: 8192, vision: true, tools: true },
+    { name: '乙', model: 'some-model', context: 131072, context_source: 'detected', context_full: 131072, context_capped: false,
+      max_output: 4096, vision: false, outside: true, outside_host: 'api.vendor.example' },
+    { name: '丙', model: 'x', context: 32768, context_source: 'default', max_output: 4096, vision: null },
+    { name: '丁', model: 'y', context: 500000, context_source: 'config', max_output: 20000, vision: true }] });
+  const [a, b, c, d] = n.models;
+  assert.equal(ui.modelFacts(a), '上下文 1,000,000（按模型名认出来的），现在按 262,144 用；一次最多写 8,192；看图：能');
+  assert.equal(ui.modelFacts(b), '上下文 131,072（模型服务报的）；一次最多写 4,096；看图：不能');
+  assert.equal(ui.modelFacts(c), '上下文 32,768（没问到，先按这个数算）；一次最多写 4,096；看图：还没检测出来');
+  assert.equal(ui.modelFacts(d), '上下文 500,000（你填的）；一次最多写 20,000；看图：能');
+  assert.equal(ui.modelFacts(null), '');
+  assert.equal(b.outside, true);
+  assert.equal(b.outside_host, 'api.vendor.example');
+  assert.equal(a.outside, false);
+  // 能力表下面的提示、/状态 的那一行：封了顶的两个数都写，认出来的写明是按模型名认的
+  assert.equal(ui.contextHint(a), '按模型名认出来这个模型的上下文是 1,000,000，现在按 262,144 用；想全用上，在 设置 → 模型 里这个模型的“上下文大小”填上');
+  assert.equal(ui.contextHint({ context: 200000, context_source: 'known' }), '模型服务没报上下文大小，按模型名认出来是 200,000');
+  assert.equal(ui.contextHint({ context: 262144, context_detected: 1048576, context_source: 'detected', context_full: 1048576, context_capped: true }).indexOf('模型服务报的上下文是 1,048,576，现在按 262,144 用'), 0);
+  assert.equal(ui.windowText({ size: 262144, source: 'known', margin: 0, full: 1000000, capped: true }),
+    '262,144（模型本身 1,000,000，按模型名认出来的；现在按 262,144 用）');
+  assert.equal(ui.windowText({ size: 200000, source: 'known', margin: 0, full: 200000, capped: false }), '200,000（按模型名认出来的）');
+  const rows = ui.statusRows({ model: 'm', window: { size: 262144, source: 'known', margin: 0, full: 1000000, capped: true, max_output: 8192 } }, {}, '', '');
+  assert.ok(rows.some(r => r.label === '上下文大小' && r.value.indexOf('模型本身 1,000,000') > 0));
+  assert.ok(rows.some(r => r.label === '一次最多写' && r.value === '8,192'));
+});
+
+test('版本 34：上下文大小、一次最多写、看图可以自己填；空着就是自动', () => {
+  assert.deepEqual(ui.sizeField('', '上下文大小', 4096, 10000000), { value: null });
+  assert.deepEqual(ui.sizeField(' 131,072 ', '上下文大小', 4096, 10000000), { value: 131072 });
+  assert.deepEqual(ui.sizeField('128k', '上下文大小', 4096, 10000000), { value: 128000 });
+  assert.deepEqual(ui.sizeField('1M', '上下文大小', 4096, 10000000), { value: 1000000 });
+  assert.deepEqual(ui.sizeField('100万', '上下文大小', 4096, 10000000), { value: 1000000 });
+  assert.ok(ui.sizeField('很大', '上下文大小', 4096, 10000000).error.indexOf('要填数字') > 0);
+  assert.ok(ui.sizeField('100', '上下文大小', 4096, 10000000).error.indexOf('4,096 到 10,000,000') > 0);
+  const orig = { name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true } };
+  const card = (over) => Object.assign({ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true,
+    context_window: '', max_output: '', vision: 'auto', _orig: orig }, over);
+  // 什么都没填：和原来一样，不多出东西
+  assert.deepEqual(ui.endpointsToSave([card({})]), [{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true } }]);
+  // 填了：带上；看图写进 caps，原来 caps 里别的项还在
+  assert.deepEqual(ui.endpointsToSave([card({ context_window: '1,000,000', max_output: '16k', vision: 'yes' })]),
+    [{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true, vision: true }, context_window: 1000000, max_output: 16000 }]);
+  assert.deepEqual(ui.endpointsToSave([card({ vision: 'no' })])[0].caps, { tools: true, vision: false });
+  // 原来填过、现在清空：改回自动（这几项不再带）
+  const had = Object.assign({}, orig, { context_window: 65536, max_output: 8192, caps: { vision: false } });
+  const cleared = ui.endpointsToSave([card({ _orig: had, context_window: '', max_output: '', vision: 'auto' })])[0];
+  assert.equal('context_window' in cleared, false);
+  assert.equal('max_output' in cleared, false);
+  assert.equal('caps' in cleared, false);
+  // 换了模型、这几项没动：是给原来那个模型填的，不带过去；动过的带过去
+  const swapped = ui.endpointsToSave([card({ _orig: had, model: 'm2', context_window: '65536', max_output: '8192', vision: 'no' })])[0];
+  assert.deepEqual(swapped, { name: 'A', base_url: 'http://a/v1', model: 'm2', api_key: 'k', internal: true, kind: 'vllm' });
+  const swapped2 = ui.endpointsToSave([card({ _orig: had, model: 'm2', context_window: '200000', max_output: '8192', vision: 'yes' })])[0];
+  assert.equal(swapped2.context_window, 200000);
+  assert.equal('max_output' in swapped2, false);
+  assert.deepEqual(swapped2.caps, { vision: true });
+});
+
+test('版本 34：程序不预填模型——一个都没有时新对话页提醒去添加；填写框里没有哪台机器的名字和地址', () => {
+  assert.equal(ui.needsModel({ endpoints: [] }), true);
+  assert.equal(ui.needsModel({ endpoints: [], mock: true }), false);               // 演示模型不用配
+  assert.equal(ui.needsModel({ endpoints: [{ name: 'A' }] }), false);
+  assert.equal(ui.needsModel({}), false);                                          // 老后端不说有几个：不提醒
+  assert.equal(ui.needsModel(null), false);
+  const src = require('fs').readFileSync(path.join(here, '..', 'ui', 'app.js'), 'utf8');
+  for (const bad of ['GX10', '10.0.0.1', '10.0.0.2', 'Qwen3-ASR', 'Qwen3-Embedding', 'Qwen3-Reranker', 'Qwen3.8', 'nvidia/']) {
+    assert.equal(src.indexOf(bad), -1, bad);
+  }
+  for (const p of ui.modelPresets()) {
+    if (p.id === 'self' || p.id === 'other') assert.equal(p.base_url, '', p.id);    // 自己部署的：地址空着等用户填
+  }
 });
 
 console.log(`\n${passed} 通过，${failed} 失败`);

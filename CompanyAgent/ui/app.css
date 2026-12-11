@@ -3148,3 +3148,14 @@ body.has-bg .sidebar { background: color-mix(in srgb, var(--bg-side) 84%, transp
 .own-code-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .own-code { flex: 1 1 260px; min-width: 0; padding: 6px 8px; border-radius: 8px; background: var(--surface-2, var(--surface)); border: 1px solid var(--border);
   font-size: 12px; word-break: break-all; user-select: all; }
+
+/* ---------- 版本 34：模型卡片上的上下文大小、新对话页的"还没有添加模型" ---------- */
+.ep-facts { grid-column: 1 / -1; margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); background: var(--surface-2); font-size: var(--fs-13); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.ep-facts:empty { display: none; }
+.ep-sizes { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 var(--sp-3); }
+.ep-sizes select { width: 100%; }
+.ep-outside { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); background: color-mix(in srgb, var(--err) 10%, transparent); font-size: var(--fs-13); }
+.ep-outside > span { flex: 1 1 16em; min-width: 0; }
+.home-setup { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--sp-2) var(--sp-3); margin: calc(-1 * var(--sp-3)) 0 var(--sp-4); padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); background: var(--accent-soft); color: var(--on-accent-soft); font-size: var(--fs-14); }
+.home-setup[hidden] { display: none; }
+@media (max-width: 640px) { .ep-sizes { grid-template-columns: minmax(0, 1fr); } }

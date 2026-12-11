@@ -17,7 +17,7 @@ privacy.keep_inside 默认开着。开着的时候：
 
 只用标准库，而且不引用这个包里别的文件：run_python 的护栏按文件路径单独加载它。"""
 from __future__ import annotations
-import ipaddress, re
+import ipaddress, re, socket, threading, time
 from urllib.parse import unquote, urlsplit
 
 INSIDE_SUFFIXES = (".local", ".lan", ".internal", ".intranet", ".corp", ".home", ".home.arpa", ".localdomain", ".localhost", ".ts.net")
@@ -31,6 +31,8 @@ QUERY_MAX = 200             # 搜索词、往外面网页的一个输入框里�
 URL_MAX = 2000
 
 HOW_TO_ALLOW = "如果这是公司自己的地址，到「设置 → 资料不外传」里把它加进“公司自己的网址”。"
+SKIPPED_MODEL = ("排在前面的模型「%s」地址在公司外面（%s），开着「资料不外传」，所以没有用它，现在用的是「%s」。"
+                 "它要是公司自己的服务：设置 → 模型 里点它那一栏的“这是公司自己的地址”。")
 OUTSIDE_MODEL = "「资料不外传」开着：这个模型的地址在公司外面（%s），没有使用。" + HOW_TO_ALLOW
 OUTSIDE_TEXT = "「资料不外传」开着：%s在公司外面（%s），没有发出去。" + HOW_TO_ALLOW
 CHAT_TEXT = "「资料不外传」开着：%s的服务器在公司外面，助手的回答不能发过去，这个平台没有启动。"
@@ -112,12 +114,67 @@ def is_inside_url(url, extra=()):
     return is_inside_host(host_of(url), extra)
 
 
-def endpoint_inside(ep, cfg=None):
-    """一个模型地址算不算里面：只看地址（加上 privacy.inside_hosts）。配置里的 internal 只管走不走代理——
-    老配置里它默认是"是"，公网上的地址也可能带着这个"是"，不能凭它放行。明确写了"否"的算外面。"""
-    if not isinstance(ep, dict) or ep.get("internal") is False:
+# ---- 公司内网的域名（版本 34）----
+# llm.corp.example.com 这样带点的名字，光看名字分不出里外。它要是只解析到内网地址（10.x、192.168.x…），就是公司里面的。
+# 只用在"设置里填的服务地址"上（模型、向量、语音、连接器）——那是管理员或用户自己填的；
+# 网页不这么判：外面的人可以把自己的域名临时指到一个内网地址上来骗过检查。
+DNS_TTL, DNS_WAIT = 600, 2.0
+_DNS, _DNS_LOCK = {}, threading.Lock()
+
+
+def _system_resolve(host):
+    """主机名 → 地址列表（查不到返回 []）。"""
+    try:
+        return sorted({i[4][0] for i in socket.getaddrinfo(host, None)})
+    except Exception:
+        return []
+
+
+RESOLVE = _system_resolve       # 测试里换成假的；设成 None 就不查
+
+
+def resolves_inside(host):
+    """这个主机名解析出来的地址是不是全在里面。查不到、超时、有一个在外面：都算外面。结果记 10 分钟（没查到的记 1 分钟）。"""
+    h = str(host or "").strip().rstrip(".").lower()
+    if not h or RESOLVE is None or _ip(h.strip("[]")) is not None:
         return False
-    return is_inside_url(ep.get("base_url") or "", inside_hosts(cfg) if cfg is not None else ())
+    now = time.time()
+    with _DNS_LOCK:
+        hit = _DNS.get(h)
+        if hit and hit[0] > now:
+            return hit[1]
+    box, fn = [], RESOLVE
+
+    def work():
+        box.append(fn(h))
+    t = threading.Thread(target=work, daemon=True, name="dns")
+    t.start()
+    t.join(DNS_WAIT)
+    addrs = box[0] if box else []
+    ok = bool(addrs) and all(is_inside_host(a) for a in addrs)
+    with _DNS_LOCK:
+        _DNS[h] = (now + (DNS_TTL if addrs else 60), ok)
+    return ok
+
+
+def forget_dns():
+    with _DNS_LOCK:
+        _DNS.clear()
+
+
+def is_inside_service(url, extra=()):
+    """设置里填的一个服务地址算不算里面：地址本身是内网的、写进了"公司自己的网址"的、或者域名只解析到内网地址的。"""
+    return is_inside_url(url, extra) or resolves_inside(host_of(url))
+
+
+def endpoint_inside(ep, cfg=None):
+    """一个模型地址算不算里面：只看地址（加上 privacy.inside_hosts，再加上"域名只解析到内网地址"）。
+    配置里的 internal 只管走不走代理，不管里外：老配置里它默认是"是"，公网上的地址也可能带着这个"是"，不能凭它放行；
+    界面添加模型时，地址是域名的一律写"否"，公司内网的域名也是——所以也不能凭这个"否"就说它在外面
+    （版本 33 是这么判的，结果在界面上加的公司域名，写进"公司自己的网址"也不管用）。"""
+    if not isinstance(ep, dict):
+        return False
+    return is_inside_service(ep.get("base_url") or "", inside_hosts(cfg) if cfg is not None else ())
 
 
 def endpoint_allowed(ep, cfg):
@@ -126,7 +183,7 @@ def endpoint_allowed(ep, cfg):
 
 def check_url(cfg, url, what):
     """这个地址要收到内容（模型、向量、语音、连接器）：在外面而且「资料不外传」开着 → 抛 Blocked。"""
-    if keep_inside(cfg) and not is_inside_url(url, inside_hosts(cfg)):
+    if keep_inside(cfg) and not is_inside_service(url, inside_hosts(cfg)):
         raise Blocked(OUTSIDE_TEXT % (what, host_of(url) or "地址没填对"))
 
 

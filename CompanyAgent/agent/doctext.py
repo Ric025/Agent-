@@ -66,6 +66,27 @@ def split_page(path):
     return (m.group(1), int(m.group(2))) if m else (path, None)
 
 
+VIEW_SPAN = 50              # #3-60 这样的范围一次最多认这么多个
+
+
+def split_view(path):
+    """路径后面带"看哪几页／哪几张图"的（版本 34）：
+        合同.pdf#3        → (合同.pdf, "page", [3])
+        合同.pdf#3-6      → (合同.pdf, "page", [3, 4, 5, 6])
+        方案.docx#图2     → (方案.docx, "pic", [2])
+        汇报.pptx#图2-5   → (汇报.pptx, "pic", [2, 3, 4, 5])
+    没有返回 (路径, None, [])。"""
+    m = re.match(r"^(.*\.[A-Za-z0-9]{2,5})#(图|pic|img)?(?:p|第)?(\d{1,5})(?:\s*(?:-|–|—|~|至|到)\s*第?(\d{1,5}))?(?:页|张)?$",
+                 path or "", re.I)
+    if not m:
+        return path, None, []
+    a = int(m.group(3))
+    b = int(m.group(4)) if m.group(4) else a
+    if b < a:
+        a, b = b, a
+    return m.group(1), ("pic" if m.group(2) else "page"), list(range(a, min(b, a + VIEW_SPAN - 1) + 1))
+
+
 VIEW_MAX_SIDE = 1600        # 给模型看的图最长边：再大模型也是缩小了看，只是多占上下文
 VIEW_QUALITY = 82
 
@@ -124,6 +145,47 @@ def pdf_page_view(path, number):
     return text, (view_url(img) if img is not None else None), total
 
 
+def pdf_pages_view(path, numbers, images=True):
+    """PDF 的几页（页码从 1 数）→ ([(页码, 这一页的文字, 图的 data URL 或 None)], 总页数)。只打开一次文件。
+    页码超出范围的那几个不给；一个都不在范围里抛 DocError。images=False 不画图（模型看不了图时省事）。"""
+    try:
+        import pypdf
+        rd = pypdf.PdfReader(path)
+        if rd.is_encrypted and not rd.decrypt(""):
+            raise DocError("这份 PDF 加了密码，读不了。")
+        total = len(rd.pages)
+    except DocError:
+        raise
+    except Exception as e:
+        raise DocError("这份 PDF 打不开（%s）。" % type(e).__name__)
+    want = [n for n in numbers if 1 <= n <= total]
+    if not want:
+        raise DocError("这份 PDF 只有 %d 页，没有第 %s 页。" % (total, ranges(list(numbers)) or "?"))
+    out = []
+    for n in want:
+        page = rd.pages[n - 1]
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:
+            text = ""
+        url = None
+        if images:
+            img = ocr.render_pdf_page(path, n - 1)
+            if img is None:
+                img = ocr._largest_image(page)
+            if img is not None:
+                try:
+                    url = view_url(img)
+                except DocError:
+                    url = None
+        out.append((n, text, url))
+    return out, total
+
+
+PAGE_MARK = re.compile(r"【第(\d+)页】")
+PIC_MARK = re.compile(r"〔图(\d+)〕")
+
+
 def ranges(nums):
     """[3, 4, 5, 9] → "3–5、9"。"""
     out, start, prev = [], None, None
@@ -171,18 +233,34 @@ class _Pictures:
 
     def __init__(self, path):
         self.path, self.count, self.skipped, self.seen, self.failed = path, 0, 0, {}, ""
+        self.blobs = []         # 够大的、没重复的图，按在文档里出现的先后（版本 34：能看图的模型直接看，编号从 1 数）
+
+    def mark(self, blob):
+        """一张嵌在文档里的图 → 放进文字里的那几行：〔图N〕，认出字来的话后面跟着字。太小的、出现过的返回 ""。"""
+        n, it = self.take(blob)
+        if n is None:
+            return ""
+        return "〔图%d〕" % n + ("\n〔图片里的字：\n%s\n〕" % it if it else "")
 
     def text(self, blob):
+        return self.take(blob)[1]
+
+    def take(self, blob):
+        """→ (编号, 认出来的字)。太小的、出现过的：(None, "")。"""
         if not blob:
-            return ""
+            return None, ""
         import hashlib
         key = hashlib.sha1(blob).hexdigest()[:20]
         if key in self.seen:
-            return ""                               # 同一张图（页眉的标志、重复的截图）出现过了
+            return None, ""                         # 同一张图（页眉的标志、重复的截图）出现过了
         self.seen[key] = True
         w, h = ocr.image_size(blob)
         if w < IMAGE_MIN[0] or h < IMAGE_MIN[1]:
-            return ""
+            return None, ""
+        self.blobs.append(blob)
+        return len(self.blobs), self._read(key, blob)
+
+    def _read(self, key, blob):
         hit = ocr.cached(self.path, "blob:" + key)
         if hit is not None:
             return hit
@@ -279,10 +357,12 @@ def read_docx(path):
             if b != t:
                 out.append(b)
         for blob in _docx_blobs(block, d):
-            it = pics.text(blob)
+            it = pics.mark(blob)
             if it:
-                out.append("〔图片里的字：\n%s\n〕" % it)
-    return Doc([("", "\n\n".join(out))], pics.notes(), kind="docx")
+                out.append(it)
+    doc = Doc([("", "\n\n".join(out))], pics.notes(), kind="docx")
+    doc.pictures = pics.blobs
+    return doc
 
 
 # ---------------- PPT ----------------
@@ -311,9 +391,9 @@ def slide_text(sl, pics=None):
         body.append(md_table([r.split(" | ") for r in t.split("\n")]))
     if pics is not None:
         for blob in _slide_blobs(sl.shapes):
-            it = pics.text(blob)
+            it = pics.mark(blob)
             if it:
-                body.append("〔图片里的字：\n%s\n〕" % it)
+                body.append(it)
     try:
         if sl.has_notes_slide:
             notes = sl.notes_slide.notes_text_frame.text.strip()
@@ -338,7 +418,9 @@ def read_pptx(path):
     for i, sl in enumerate(prs.slides):
         _, text = slide_text(sl, pics)
         segs.append(("第%d张" % (i + 1), text))
-    return Doc(segs, pics.notes(), kind="pptx")
+    doc = Doc(segs, pics.notes(), kind="pptx")
+    doc.pictures = pics.blobs
+    return doc
 
 
 # ---------------- Excel ----------------

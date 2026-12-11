@@ -4,21 +4,25 @@ import json, os, sys, copy
 
 APP_NAME = "CompanyAgent"
 
+SETTINGS_VERSION = 34         # 设置文件是照哪一版的默认值存的（见 carry_over）
+
 DEFAULTS = {
+    "settings_version": SETTINGS_VERSION,
     "display_name": "Agent",
     "instructions": "",            # 对所有对话生效的要求（说话风格、规矩）；设置页能填，最多 2000 字（版本 21）
     "user_location": "",           # 所在城市（设置页能填）；空着时按电脑时区推断，见 agent/whereami.py
     "port": 8765,
     # 模型端点池。可以写多个，运行时会探活并在失败时换台。
-    # 这里只是占位：真正的地址和模型名写在项目目录的 site.json（本单位的默认值，不进 git，见 load_site）、
-    # 或者在界面"设置 → 模型服务"里填。代码里不要写任何单位自己的内网地址。
-    "endpoints": [
-        {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": "", "api_key": "", "internal": True}
-    ],
+    # 默认是空的（版本 34）：以前这里预先放了一条"模型服务 http://127.0.0.1:8000/v1"，装好一打开，模型那一页就有一条
+    # 没人填过的地址，用户以为是谁的测试配置留在里面了。现在一条都不预填，界面上请用户点"添加模型"。
+    # 真正的地址和模型名在界面"设置 → 模型"里填，或者写在项目目录的 site.json（本单位的默认值，不进 git，见 load_site）。
+    # 代码里不要写任何单位自己的内网地址、机器名、模型名。
+    "endpoints": [],
     "model": {
         "context_window": 32768,   # 输入输出共用
         "context_auto": True,      # 上下文大小按模型服务报的来（探测不到时才用上面那个数）；端点自己写了 context_window 的以它为准
-        "max_output": 4096,
+        "context_use_max": 262144,  # 自动认出来的上下文大小最多按这么大用（0 = 不封顶）。给模型自己填了大小的不受它限制（版本 34）
+        "max_output": 0,           # 一次最多让模型写多少 token。0 = 自动：上下文 20 万以上的模型 8192，其余 4096（版本 34；以前固定 4096）
         "temperature": 0.3,
         "timeout": 180,
         "thinking": False,         # 是否开启模型的思考模式（真实模型测试后再定默认值）
@@ -31,7 +35,8 @@ DEFAULTS = {
     # 以前是 40 步、30 分钟，读一份长文件就会撞上。Hermes、OpenClaw、Codex 默认都不按步数停）。
     # 卡在同一个动作上转圈（工具分组里的 loop_guard）和连续失败（max_failures）照样会停。
     "budgets": {"max_steps": 0, "max_failures": 4, "max_minutes": 0,
-                "tool_result_chars": 6000, "sub_agent_steps": 10},
+                # tool_result_chars：一个工具结果最多留多少字。0 = 自动，跟着模型的上下文大小走（版本 34；以前固定 6000）
+                "tool_result_chars": 0, "sub_agent_steps": 10},
     # 版本 26：子代理并行（照 Hermes 的 delegation.max_concurrent_children）。max_parallel：同时跑几个（两台小型机，默认 3）；
     # max_tasks：一次最多派几个，超了报错让模型分两次派，不悄悄截掉
     "subagents": {"max_parallel": 3, "max_tasks": 8},
@@ -51,7 +56,7 @@ DEFAULTS = {
     # 内核：auto 装了 LangChain / LangGraph 就用它，否则用过渡用的自研内核（设置页和 /状态 里提示）· langgraph · builtin
     "kernel": "auto",
     # 语音识别：off 关闭 · vllm 内网的语音识别服务（OpenAI 兼容）· sherpa 本机识别（sherpa-onnx + SenseVoice）
-    "asr": {"engine": "off", "base_url": "", "model": "Qwen/Qwen3-ASR-1.7B", "api_key": "", "language": "",
+    "asr": {"engine": "off", "base_url": "", "model": "", "api_key": "", "language": "",       # 模型名不预填（版本 34）
             "sherpa_model_dir": "", "max_seconds": 180},
     # 长期记忆（docs/记忆设计.md）：enabled 总开关 · auto 后台回顾自动整理 · 两个本子的上限（估算 token）
     # · 每条最多多少字 · 一次运行结束时攒够几句用户发言才回顾 · 任务空闲多少分钟后回顾
@@ -91,10 +96,10 @@ DEFAULTS = {
     "desktop": {"require_vision": True},
     # 资料库的语义检索（docs/两种模式.md 2.4）：向量模型由内网提供（OpenAI 兼容的 /v1/embeddings），off 时只用关键词检索。
     # query_prefix 只加在问题前面（Qwen3-Embedding 的要求）；dims 为 0 表示用模型给的长度
-    "embedding": {"engine": "off", "base_url": "", "model": "Qwen/Qwen3-Embedding-0.6B", "api_key": "", "dims": 0, "batch": 16,
+    "embedding": {"engine": "off", "base_url": "", "model": "", "api_key": "", "dims": 0, "batch": 16,       # 模型名不预填（版本 34）
                   "query_prefix": "Instruct: 根据问题找出能回答它的公司资料片段\nQuery: "},
     # 重排（可选）：off 或 vllm（/v1/rerank）
-    "rerank": {"engine": "off", "base_url": "", "model": "Qwen/Qwen3-Reranker-0.6B", "api_key": ""},
+    "rerank": {"engine": "off", "base_url": "", "model": "", "api_key": ""},
     # 资料库：engine 向量存在哪（auto 装了 LangChain 那几个包用 langchain，否则 builtin）· 每次检索返回几条 · 单个文件上限（MB）
     # · 一个库最多几个文件 · 后台多久同步一次（分钟，0 关掉）
     "kb": {"engine": "auto", "top_k": 5, "max_file_mb": 50, "max_files": 5000, "sync_minutes": 30,
@@ -173,6 +178,53 @@ def _path_set(d, path, value):
     cur[path[-1]] = copy.deepcopy(value)
 
 
+# ---------------- 老的设置文件（版本 34） ----------------
+# 设置文件里存的是完整的一份，连当时的默认值一起。以后默认值改了，老文件里抄下来的旧默认值会一直盖着新的：
+# 版本 33 把"做 40 步就停"改成了不限，可是用过旧版本的电脑上 settings.json 里还写着 40——那一版的改动在这些电脑上其实没生效。
+# 所以读设置文件时，把"还是旧默认值"的项换成现在的默认值。settings_version 记着这份文件是照哪一版存的，每一条只换一次；
+# 之后用户自己再选回 40，就是他自己的选择了。
+OLD_DEFAULTS = (
+    # (哪一版改的, 路径, 以前的默认值, 现在的默认值)
+    (33, ("budgets", "max_steps"), 40, 0),
+    (33, ("budgets", "max_minutes"), 30, 0),
+    (33, ("browser", "max_actions"), 40, 0),
+    (34, ("budgets", "tool_result_chars"), 6000, 0),
+    (34, ("model", "max_output"), 4096, 0),
+)
+OLD_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": ""}     # 以前预先放着的那一条占位
+OLD_MODELS = (("asr", "Qwen/Qwen3-ASR-1.7B"), ("embedding", "Qwen/Qwen3-Embedding-0.6B"), ("rerank", "Qwen/Qwen3-Reranker-0.6B"))
+
+
+def carry_over(loaded):
+    """老的设置文件 → 换掉里面抄下来的旧默认值（见上）。返回新的一份，不动原来的；已经是现在这一版的原样返回。"""
+    if not isinstance(loaded, dict):
+        return loaded
+    try:
+        was = int(loaded.get("settings_version") or 0)
+    except (TypeError, ValueError):
+        was = 0
+    if was >= SETTINGS_VERSION:
+        return loaded
+    out = copy.deepcopy(loaded)
+    for since, path, old, new in OLD_DEFAULTS:
+        if was < since and _path_get(out, path) == old and not isinstance(_path_get(out, path), bool):
+            _path_set(out, path, new)
+    if was < 34:
+        eps = out.get("endpoints")
+        if isinstance(eps, list):
+            kept = [e for e in eps if not (isinstance(e, dict) and all(str(e.get(k) or "") == v for k, v in OLD_ENDPOINT.items()))]
+            if kept:
+                out["endpoints"] = kept
+            else:
+                out.pop("endpoints", None)          # 只有那一条占位：当成没填过（有 site.json 的按 site.json 的来）
+        for sec, name in OLD_MODELS:                # 没在用的语音、向量、重排：预填的模型名去掉；在用的不动
+            c = out.get(sec)
+            if isinstance(c, dict) and c.get("model") == name and c.get("engine", "off") == "off" and not c.get("base_url"):
+                c["model"] = ""
+    out["settings_version"] = SETTINGS_VERSION
+    return out
+
+
 SITE_FILE = "site.json"
 
 
@@ -218,7 +270,7 @@ class Config:
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
-                    self.data = _merge(self.base, json.load(f))
+                    self.data = _merge(self.base, carry_over(json.load(f)))
             except Exception:
                 pass
         self.local = self.data

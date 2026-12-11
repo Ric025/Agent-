@@ -169,7 +169,7 @@ def _url_ok(v):
 
 
 ENDPOINT_KEYS = {"name": str, "base_url": str, "model": str, "api_key": str, "kind": str, "internal": bool,
-                 "thinking": bool, "context_window": int, "max_model_len": int, "caps": dict}
+                 "thinking": bool, "context_window": int, "max_model_len": int, "max_output": int, "caps": dict}
 
 
 def _check_endpoints(cfg, v):
@@ -191,7 +191,10 @@ def _check_endpoints(cfg, v):
             want = ENDPOINT_KEYS[k]
             if val is None:
                 continue
-            if want is int:
+            if want is int and k == "max_output":
+                if isinstance(val, bool) or not isinstance(val, int) or not 256 <= val <= 1_000_000:
+                    raise BadInput("端点的 max_output 应该是 256 到 1000000 之间的整数")
+            elif want is int:
                 if isinstance(val, bool) or not isinstance(val, int) or not 4096 <= val <= 10_000_000:
                     raise BadInput("端点的 %s 应该是 4096 以上的整数" % k)
             elif want is dict:

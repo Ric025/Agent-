@@ -31,6 +31,9 @@ def wait_until(pred, timeout=5.0, step=0.02):
     return pred()
 
 
+TEST_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": "", "api_key": "", "internal": True}
+
+
 class Env:
     """一套临时环境：数据目录 + 工作区目录 + 运行时。"""
 
@@ -43,6 +46,9 @@ class Env:
         self.cfg = Config(self.home)
         # 旧内核的测试固定用旧内核；新内核的测试（test_lg_*.py）传 kernel="langgraph"
         patch = {"approval_mode": mode, "kernel": "builtin"}
+        if "endpoints" not in cfg_patch:
+            # 程序默认一条模型都不预填（版本 34）。测试要有一条，放一条和以前的默认值一样的
+            patch["endpoints"] = [dict(TEST_ENDPOINT)]
         if budgets:
             patch["budgets"] = budgets
         patch.update(cfg_patch)
@@ -134,6 +140,16 @@ def _has_lg():
 
 HAS_LG = _has_lg()
 LG_SKIP = "没有安装 LangChain / LangGraph（运行 tests/run_lg_tests.sh 会建虚拟环境装好再测）"
+
+
+def no_dns():
+    """测试里不去查域名（agent/egress.py 的 resolves_inside）：要测它的地方自己换一个假的。"""
+    from agent import egress
+    egress.RESOLVE = None
+    egress.forget_dns()
+
+
+no_dns()
 
 
 def no_ocr():

@@ -13,6 +13,15 @@ def _has_image(messages):
     return False
 
 
+def _count_images(messages):
+    n = 0
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+    return n
+
+
 def _text(messages):
     out = []
     for m in messages or []:
@@ -37,6 +46,8 @@ class FakeOpenAI:
         self.vision_lies = vision_lies        # 探测时答得出颜色，真用图时却回 400
         self.fail_chat = fail_chat            # 正常对话请求回 500 的次数（模拟出错）
         self.reply = reply or ("来自%s的回答" % name)
+        self.max_images = None                # 一次请求最多收几张图（版本 34）：多了回 400 "At most N image(s) ..."
+        self.image_fail = ""                  # 带图的对话请求回这句 400（"图片太大"这类和看不看得了图无关的错）
         self.requests = []
         self.down = False
         self.lock = threading.Lock()
@@ -115,6 +126,10 @@ class FakeOpenAI:
         probing = not body.get("stream")
         if img and (not self.vision or (self.vision_lies and not probing)):
             return 400, "The model %s is not a multimodal model" % self.model
+        if img and not probing and self.image_fail:
+            return 400, self.image_fail
+        if img and not probing and self.max_images is not None and _count_images(msgs) > self.max_images:
+            return 400, "At most %d image(s) may be provided in one request." % self.max_images
         if img and "什么颜色" in text:
             return 200, {"role": "assistant", "content": "红色"}
         if img and "中心点的坐标" in text:

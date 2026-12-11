@@ -256,7 +256,8 @@
   var RISK_LABEL = {
     none: '无风险', read: '只读', create: '新建', overwrite: '覆盖', delete: '删除',
     exec: '执行代码', external: '对外', memory: '记忆', skill: '技能', web: '网页操作', submit: '提交',
-    read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交', original: '改你原有的文件'
+    read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交', original: '改你原有的文件',
+    write_outside: '存到文件夹外面'
   };
 
   function str(v) {
@@ -294,6 +295,7 @@
     edit_file: ['修改文件', pathOf],
     search_files: ['搜索文件', function (a) { return quoted(a.query) + (a.glob ? '（' + str(a.glob) + '）' : ''); }],
     move_file: ['移动文件', function (a) { return str(a.src) + ' → ' + str(a.dst); }],
+    save_copy: ['另存一份', function (a) { return str(a.path) + ' → ' + str(a.to); }],
     delete_file: ['删除文件', pathOf],
     excel_inspect: ['查看表格结构', pathOf],
     excel_read: ['读取表格', function (a) { return str(a.path) + (a.sheet ? ' / ' + str(a.sheet) : ''); }],
@@ -1488,6 +1490,9 @@
       : { label: '内核', value: kernelLabel(kn), hint: kn === 'builtin' || !kn ? '详情见 设置 → 高级' : '' });
     if (st.context) rows.push({ label: '上下文', value: usedOf(st.context) || '未知', mono: true });
     if (windowText(st.window)) rows.push({ label: '上下文大小', value: windowText(st.window) });
+    if (st.window && typeof st.window.max_output === 'number' && st.window.max_output > 0) {
+      rows.push({ label: '一次最多写', value: groupNum(st.window.max_output), mono: true });
+    }
     if (typeof st.steps === 'number') rows.push({ label: '已做步数', value: groupNum(st.steps), mono: true });
     // 用量（版本 21）：问了模型几次、发出去和收回来各多少 token
     var us = st.usage && typeof st.usage === 'object' ? st.usage : null;
@@ -1533,6 +1538,9 @@
       context_source: str(m.context_source), context_configured: posNum(m.context_configured),
       context_margin: typeof m.context_margin === 'number' && m.context_margin > 0 ? m.context_margin : 0,
       context_auto: m.context_auto !== false,
+      // 版本 34：模型本身多大（自动认出来的太大时封了顶）、一次最多让它写多少、是不是因为在公司外面没在用
+      context_full: posNum(m.context_full), context_capped: m.context_capped === true, context_known: posNum(m.context_known),
+      max_output: posNum(m.max_output), outside: m.outside === true, outside_host: str(m.outside_host),
       source: { tools: so('tools', m.tools), vision: so('vision', m.vision), pointing: so('pointing', m.pointing) },
       probed_at: typeof m.probed_at === 'number' ? m.probed_at : null
     };
@@ -1609,20 +1617,73 @@
     // 版本 22：上下文大小自动跟着模型服务走，这里说清楚这个数是哪来的
     var pct = m.context_margin > 0 ? Math.round(m.context_margin * 100) : 0;
     var margin = pct ? '；模型服务报过“装不下”，留了 ' + pct + '% 余量' : '';
+    // 版本 34：自动认出来的数太大时先封个顶（每一步都要把整段上下文发过去，太大了又慢又贵）
+    var full = typeof m.context_full === 'number' && m.context_full > c ? m.context_full : 0;
+    if (m.context_capped && full) {
+      return (src === 'known' ? '按模型名认出来这个模型的上下文是 ' : '模型服务报的上下文是 ') + groupNum(full) + '，现在按 ' + groupNum(c)
+        + ' 用；想全用上，在 设置 → 模型 里这个模型的“上下文大小”填上' + margin;
+    }
+    if (src === 'known') return '模型服务没报上下文大小，按模型名认出来是 ' + groupNum(c) + margin;
     if (src === 'detected') return '上下文按模型服务报的大小算，现在是 ' + groupNum(c) + margin;
     if (src === 'error') return '模型服务报过“装不下”，上下文按它说的上限算，现在是 ' + groupNum(c) + (pct ? '（另留了 ' + pct + '% 余量）' : '');
     if (src === 'clamped') return '设置里写的是 ' + groupNum(m.context_configured || 0) + '，模型服务最多 ' + groupNum(hasD ? d : c) + '，按小的算' + margin;
     if (src === 'config') return hasD && d > c ? '按设置里写的 ' + groupNum(c) + ' 算（模型最多支持 ' + groupNum(d) + '）' : '';
     if (m.context_auto === false) return hasD && d > c ? '模型最多支持 ' + groupNum(d) + '，现在设的是 ' + groupNum(c) + '（自动适配已关）' : '';
-    return '没问到这个模型的上下文大小，按设置里的 ' + groupNum(c) + ' 算' + margin;
+    return '没问到这个模型的上下文大小，也认不出这个模型名，先按 ' + groupNum(c) + ' 算；知道它多大的话，在 设置 → 模型 里填上' + margin;
+  }
+
+  /** 上下文大小这个数是哪来的 → 短话（模型卡片、/状态 共用）。 */
+  function contextFrom(src) {
+    return { detected: '模型服务报的', error: '模型服务报“装不下”时说的上限', clamped: '模型服务的上限', config: '你填的',
+      known: '按模型名认出来的', 'default': '没问到，先按这个数算' }[src] || '';
+  }
+
+  /** 设置 → 模型 里每个模型下面那一行（版本 34）：上下文多大、这个数哪来的、一次最多写多少、能不能看图。
+   *  以前这一页只有地址和模型名，上下文大小要到别处的表格里找，用户说"没有显示上下文窗口大小"。m 是 normModel 的结果；没有返回空串。 */
+  function modelFacts(m) {
+    if (!m || typeof m !== 'object') return '';
+    var parts = [];
+    if (m.context) {
+      var from = contextFrom(m.context_source);
+      if (m.context_capped && m.context_full > m.context) {
+        parts.push('上下文 ' + groupNum(m.context_full) + '（' + from + '），现在按 ' + groupNum(m.context) + ' 用');
+      } else {
+        parts.push('上下文 ' + groupNum(m.context) + (from ? '（' + from + '）' : ''));
+      }
+    } else {
+      parts.push('上下文大小还不知道');
+    }
+    if (m.max_output) parts.push('一次最多写 ' + groupNum(m.max_output));
+    parts.push('看图：' + (m.vision === true ? '能' : m.vision === false ? '不能' : '还没检测出来'));
+    return parts.join('；');
+  }
+
+  /** 新对话页要不要提醒"还没有添加模型"：不是演示模型，而且一个模型都没有。老后端不给 endpoints 时不提醒。 */
+  function needsModel(info) {
+    return !!info && typeof info === 'object' && !info.mock && Array.isArray(info.endpoints) && info.endpoints.length === 0;
+  }
+
+  /** 模型卡片上"上下文大小""一次最多写"两个框里填的字 → 要存的数。空着 = 自动（返回 null）；填得不对返回 { error }。 */
+  function sizeField(text, label, min, max) {
+    var t = str(text).replace(/[,，\s]/g, '');
+    if (!t) return { value: null };
+    var k = /^(\d+(?:\.\d+)?)([kKmM万])?$/.exec(t);
+    if (!k) return { error: '“' + label + '”要填数字，比如 131072；空着就是自动。' };
+    var n = Math.round(Number(k[1]) * ({ k: 1000, K: 1000, m: 1000000, M: 1000000, '万': 10000 }[k[2]] || 1));
+    if (!(n >= min && n <= max)) return { error: '“' + label + '”要在 ' + groupNum(min) + ' 到 ' + groupNum(max) + ' 之间；空着就是自动。' };
+    return { value: n };
   }
 
   /** /状态 里“上下文大小”那一行的字。w 是后端给的 {size, source, margin}。 */
   function windowText(w) {
     if (!w || typeof w.size !== 'number' || !(w.size > 0)) return '';
     var from = { detected: '模型服务报的', error: '模型服务报“装不下”时说的上限', clamped: '模型服务的上限',
-      config: '设置里写的', 'default': '没问到，按设置里的' }[w.source] || '';
+      config: '设置里写的', known: '按模型名认出来的', 'default': '没问到，按设置里的' }[w.source] || '';
     var m = typeof w.margin === 'number' && w.margin > 0 ? '，留了 ' + Math.round(w.margin * 100) + '% 余量' : '';
+    // 版本 34：模型本身比现在用的大（自动认出来的封了顶）时两个数都写
+    if (w.capped === true && typeof w.full === 'number' && w.full > w.size) {
+      return groupNum(w.size) + '（模型本身 ' + groupNum(w.full) + '，' + from + '；现在按 ' + groupNum(w.size) + ' 用' + m + '）';
+    }
     return groupNum(w.size) + (from ? '（' + from + m + '）' : '');
   }
 
@@ -1722,7 +1783,7 @@
     var d = displayOf(it.display);
     if (it.risk === 'delete' || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
     if (it.hook) return null;                         // 钩子要求先问的：设成"以后都允许"也照样会问，所以不给这个按钮
-    if (it.risk === 'read_outside') return null;      // 想以后都直接读：改成「全放行」（卡片上有说明）
+    if (it.risk === 'read_outside' || it.risk === 'write_outside') return null;      // 想以后都直接读、直接存：改成「全放行」（卡片上有说明）
     if (it.tool === 'browser_open' || it.tool === 'web_fetch') {
       var host = d && d.host ? d.host : '';
       if (!host) { var m = /^https?:\/\/([^\/?#:]+)/i.exec(str(parseArgs(it.args).url)); host = m ? m[1].toLowerCase() : ''; }
@@ -3539,7 +3600,7 @@
     matchMode: matchMode, matchTheme: matchTheme, compactText: compactText, kTokens: kTokens, summaryHead: summaryHead, compactLiveText: compactLiveText,
     groupNum: groupNum, statusRows: statusRows,
     normalizeCaps: normalizeCaps, capsFromError: capsFromError, featureGate: featureGate, modelRows: modelRows,
-    contextHint: contextHint, windowText: windowText, modelChoices: modelChoices, endpointsToSave: endpointsToSave, modelPresets: modelPresets, isPrivateUrl: isPrivateUrl, newEndpoint: newEndpoint, SETTINGS_GROUPS: settingsGroups(), settingsSummary: settingsSummary,
+    contextHint: contextHint, windowText: windowText, modelFacts: modelFacts, needsModel: needsModel, sizeField: sizeField, contextFrom: contextFrom, modelChoices: modelChoices, endpointsToSave: endpointsToSave, modelPresets: modelPresets, isPrivateUrl: isPrivateUrl, newEndpoint: newEndpoint, SETTINGS_GROUPS: settingsGroups(), settingsSummary: settingsSummary,
     bgState: bgState, fitSize: fitSize, viaText: viaText, featureLines: featureLines, normalizeDomain: normalizeDomain, addDomain: addDomain,
     displayOf: displayOf, mergeDisplay: mergeDisplay, stepText: stepText, alwaysOption: alwaysOption,
     UPLOAD_MISSING: UPLOAD_MISSING,
@@ -3555,8 +3616,10 @@
 
   var MODES = [
     { id: 'manual', label: '每步都问', desc: '每个动作都先问你。' },
-    { id: 'auto', label: '自动', desc: '当前文件夹里读文件、新建文件直接做；读文件夹以外的文件、覆盖、删除、运行代码、对外发送先问你。' },
-    { id: 'full', label: '全放行', desc: '能直接读这台电脑上的任何文件（存密码、密钥的地方除外）；除了删除，其他都直接做。' }
+    { id: 'auto', label: '自动', desc: '当前文件夹里读文件、新建文件直接做；读文件夹以外的文件、往文件夹外面存、覆盖、删除、运行代码、对外发送先问你。' },
+    // 版本 34：原来写的是"除了删除，其他都直接做"，和实际不符（版本 30、33 又加了两样任何时候都问的）。照实写
+    { id: 'full', label: '全放行', desc: '这台电脑上的文件都能直接读（存密码、密钥的地方除外），做好的文件能存到桌面这些文件夹外面的地方，其他也都直接做。'
+      + '只有四样还先问你：删除、直接改你原有的文件、在你自己的 Chrome 里提交、存改技能。' }
   ];
 
   var PAGES = {
@@ -6106,7 +6169,8 @@
       original: '这是你原有的文件，不是助手做出来的。同意：直接改它（改之前留一份旧版本）。不同意：原文件不动，助手把改好的另存成新文件。',
       exec: '会在这台电脑上运行一段代码，最长 2 分钟。',
       external: '会访问公司外部的网络或系统。',
-      read_outside: '要读的文件不在当前文件夹里，只读不改。想以后都直接读，把批准方式改成「全放行」。'
+      read_outside: '要读的文件不在当前文件夹里，只读不改。想以后都直接读，把批准方式改成「全放行」。',
+      write_outside: '要把做好的文件另存一份到当前文件夹外面，原件不动。想以后都直接存，把批准方式改成「全放行」。'
     }[it.risk];
     if (note) card.appendChild(h('p', { class: 'approve-note', text: note }));
     if (it.hook) card.appendChild(h('p', { class: 'approve-note approve-hook', text: hookNote(it.hook) }));
@@ -7752,12 +7816,33 @@
       var o = {}, orig = e._orig && typeof e._orig === 'object' ? e._orig : {};
       Object.keys(orig).forEach(function (k) { if (k.charAt(0) !== '_') o[k] = orig[k]; });
       var model = str(e.model).trim();
-      if (str(orig.model) && str(orig.model) !== model) { delete o.context_window; delete o.caps; }
+      if (str(orig.model) && str(orig.model) !== model) { delete o.context_window; delete o.max_output; delete o.caps; }
       o.name = str(e.name).trim() || str(e.base_url).trim();
       o.base_url = str(e.base_url).trim();
       o.model = model;
       o.api_key = str(e.api_key);
       o.internal = e.internal !== false;
+      // 版本 34：上下文大小、一次最多写、看图，卡片上能填。空着（自动）就不带这一项。
+      // 换了模型而这几项没动过：那是给原来那个模型填的，不带过去（上面已经删了）
+      var changed = str(orig.model) && str(orig.model) !== model;
+      function size(key, min, max) {
+        if (e[key] === undefined) return;
+        var was = orig[key] ? String(orig[key]) : '';
+        if (changed && str(e[key]).trim() === was) return;
+        var r = sizeField(e[key], key, min, max);
+        if (r.error || r.value == null) delete o[key]; else o[key] = r.value;
+      }
+      size('context_window', 4096, 10000000);
+      size('max_output', 256, 1000000);
+      if (e.vision !== undefined) {
+        var wasV = orig.caps && orig.caps.vision === true ? 'yes' : orig.caps && orig.caps.vision === false ? 'no' : 'auto';
+        if (!(changed && e.vision === wasV)) {
+          var caps = {};
+          Object.keys(o.caps && typeof o.caps === 'object' ? o.caps : {}).forEach(function (k) { caps[k] = o.caps[k]; });
+          if (e.vision === 'yes') caps.vision = true; else if (e.vision === 'no') caps.vision = false; else delete caps.vision;
+          if (Object.keys(caps).length) o.caps = caps; else delete o.caps;
+        }
+      }
       return o;
     });
   }
@@ -10312,14 +10397,14 @@
     }
     sec.appendChild(h('div', { class: 'kv-caption', text: '向量模型' }));
     sec.appendChild(h('div', { class: 'ep ep3' },
-      field('地址', inp(emb, 'base_url', 'http://10.0.0.2:8001/v1', 'mono')),
-      field('模型', inp(emb, 'model', 'Qwen/Qwen3-Embedding-0.6B', 'mono')),
+      field('地址', inp(emb, 'base_url', '管理员给的地址，以 /v1 结尾', 'mono')),
+      field('模型', inp(emb, 'model', '管理员给的模型名', 'mono')),
       field('密钥', inp(emb, 'api_key', '没有可留空', 'mono', 'password'))));
     var testOut = h('div', { class: 'test-out' });
     sec.appendChild(h('div', { class: 'kv-caption', text: '重排模型（可不填）' }));
     sec.appendChild(h('div', { class: 'ep ep3' },
-      field('地址', inp(rr, 'base_url', 'http://10.0.0.2:8002/v1', 'mono')),
-      field('模型', inp(rr, 'model', 'Qwen/Qwen3-Reranker-0.6B', 'mono')),
+      field('地址', inp(rr, 'base_url', '管理员给的地址，以 /v1 结尾', 'mono')),
+      field('模型', inp(rr, 'model', '管理员给的模型名', 'mono')),
       field('密钥', inp(rr, 'api_key', '没有可留空', 'mono', 'password'))));
     var topK = h('input', { type: 'number', min: '1', max: '20', value: String(kb.top_k || 5), class: 'num-input', 'aria-label': '每次检索取几条' });
     sec.appendChild(field('每次检索取几条', topK, '上下文小的本地模型少取几条。默认 5。'));
@@ -10375,6 +10460,7 @@
     setText($('home-sub'), wm && wm.prompt_line ? wm.prompt_line : '想做什么？');
     var hin = $('home-input');
     if (hin) hin.placeholder = (wm && wm.placeholder ? wm.placeholder.replace(/[。.]\s*$/, '') : '问点什么，或者说一件要做的事') + '。输入 / 看指令';
+    renderHomeSetup();
     renderHomeKb();
     renderHomeGuide();
     renderScopeChips('home');
@@ -10387,6 +10473,18 @@
     updateSendBtn('home');
     var input = $('home-input');
     if (input) setTimeout(function () { if (S.route === 'home') { try { input.focus(); } catch (e) { /* 忽略 */ } } }, 0);
+  }
+
+  /** 新对话页：一个模型都还没添加时，问候下面放一句话和一个按钮（版本 34：程序不再预填模型）。 */
+  function renderHomeSetup() {
+    var box = $('home-setup');
+    if (!box) return;
+    var need = needsModel(S.info);
+    box.hidden = !need;
+    if (!need || box.firstChild) return;
+    box.appendChild(h('span', { class: 'home-setup-text', text: '还没有添加模型，现在不能对话。' }));
+    box.appendChild(h('button', { class: 'btn btn-primary btn-sm', type: 'button', text: '添加模型',
+      on: { click: function () { S.modelAdd = true; go('#/settings/model'); } } }));
   }
 
   /* ---------- 新对话页的上手引导：这个模式怎么用、两种模式有什么不同 ----------
@@ -11778,8 +11876,11 @@
       // 1. 模型
       var eps = (Array.isArray(conf.endpoints) ? conf.endpoints : []).map(function (e) {
         return { name: str(e.name), base_url: str(e.base_url), model: str(e.model), api_key: str(e.api_key), internal: e.internal !== false,
+          context_window: e.context_window ? String(e.context_window) : '', max_output: e.max_output ? String(e.max_output) : '',
+          vision: e.caps && e.caps.vision === true ? 'yes' : e.caps && e.caps.vision === false ? 'no' : 'auto',
           _orig: e, _models: [], _note: '' };
       });
+      var insideHosts = strList(conf.privacy && conf.privacy.inside_hosts);
       // 0. 外观：第一组
       put('appearance', themeSection());
       put('appearance', backgroundSection(conf.ui));
@@ -11833,7 +11934,8 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             }, function (err) { note.textContent = ''; throw err; });
           }));
           clear(fields);
-          fields.appendChild(field('地址', inp('base_url', cur.ph || 'https://…/v1', 'mono'), '已经按这一家常用的填好，可以改；以它的文档为准。'));
+          fields.appendChild(field('地址', inp('base_url', cur.ph || 'https://…/v1', 'mono'),
+            cur.base_url ? '已经按这一家常用的填好，可以改；以它的文档为准。' : '填管理员给你的地址，一般以 /v1 结尾。'));
           fields.appendChild(field('密钥', inp('api_key', cur.key ? '这一家给你的 API Key' : '没有可留空', 'mono', 'password')));
           fields.appendChild(field('名称', inp('name', '可不填')));
           var mf = field('模型', h('div', { class: 'ep-model' }, inp('model', '点右边"读取模型列表"后挑，也可以自己填', 'mono', 'text', { list: 'ep-add-models' }), readBtn,
@@ -11857,11 +11959,13 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             var list = endpointsToSave(eps).concat([r.endpoint]);
             return api('POST', '/api/settings', { endpoints: list }).then(function () {
               eps.push({ name: r.endpoint.name, base_url: r.endpoint.base_url, model: r.endpoint.model, api_key: r.endpoint.api_key, internal: r.endpoint.internal,
-                _orig: r.endpoint, _models: models, _note: '' });
+                context_window: '', max_output: '', vision: 'auto', _orig: r.endpoint, _models: models, _note: '' });
               addBox.hidden = true;
               drawEps();
-              toast('加上了「' + r.endpoint.name + '」。对话里打 /模型 可以换成它，或者在下面点"设为优先"。', 'info');
-              loadCaps();
+              toast('加上了「' + r.endpoint.name + '」。' + (eps.length > 1 ? '对话里打 /模型 可以换成它，或者在下面点"设为优先"。' : '现在可以开始对话了。'), 'info');
+              capsReq = null;
+              loadCaps().then(function () { if (alive()) drawEps(); });
+              refreshFactsSoon();
               return api('GET', '/api/state').then(function (st) { if (st && typeof st === 'object') S.info = st; }, function () {});
             });
           } } }),
@@ -11870,6 +11974,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
         var first = addBox.querySelector('.ep-preset');
         if (first && first.focus) { try { first.focus({ preventScroll: true }); } catch (e) { /* 老浏览器 */ } }
       }
+      var autoAdd = !!S.modelAdd;
       if (S.modelAdd) { S.modelAdd = false; setTimeout(openAdd, 320); }
       var epBox = h('div', { class: 'eps' });
       function drawEps() {
@@ -11892,30 +11997,88 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
               drawEps();
             }, function (err) { note.textContent = ''; throw err; });
           }));
-          // 模型那一栏单独占一整行：模型名常常很长（nvidia/Qwen3.8-Flash-Next-FP4-Local），挤在一角看不全
+          // 模型那一栏单独占一整行：模型名常常很长，挤在一角看不全
           var modelField = field('模型', h('div', { class: 'ep-model' }, inp('model', '模型名：点右边"读取模型列表"后可以挑，也可以自己填', 'mono', 'text', { list: listId }), readBtn,
             h('datalist', { id: listId }, e._models.map(function (m) { return h('option', { value: m }); }))), null);
           modelField.classList.add('ep-model-field');
+          // 版本 34：这个模型现在按多大的上下文算、一次最多写多少、能不能看图——直接写在卡片上；下面三项可以自己定
+          var cm = capsFor(e, i);
+          var facts = h('p', { class: 'ep-facts', text: modelFacts(cm) });
+          e._facts = facts;
+          var vis = h('select', { 'aria-label': '看图' },
+            h('option', { value: 'auto', text: '自动' + (cm && cm.source.vision !== '设置里写的' && cm.vision != null ? '（检测到：' + (cm.vision ? '能' : '不能') + '）' : '') }),
+            h('option', { value: 'yes', text: '能' }), h('option', { value: 'no', text: '不能' }));
+          vis.value = e.vision || 'auto';
+          vis.addEventListener('change', function () { e.vision = vis.value; });
+          var sizes = h('div', { class: 'ep-sizes' },
+            field('上下文大小', inp('context_window', '自动', 'mono', 'text', { inputmode: 'numeric' }), '单位是 token（一个汉字大约 1 个）。空着就自动。'),
+            field('一次最多写', inp('max_output', '自动', 'mono', 'text', { inputmode: 'numeric' }), '写长文档半路断了，把它调大。空着就自动。'),
+            field('看图', vis, '程序自己试出来的不对，在这里改。'));
+          var out = cm && cm.outside ? outsideRow(cm) : null;
           epBox.appendChild(h('div', { class: 'ep' + (i === 0 ? ' is-first' : '') },
             h('div', { class: 'ep-head' }, h('span', { class: 'ep-title', text: e.name.trim() || '模型服务 ' + (i + 1) }),
-              i === 0 ? h('span', { class: 'tag', text: '优先用' }) : null),
-            field('名称', inp('name', '例如 GX10-A')),
-            field('地址', inp('base_url', 'http://10.0.0.1:8000/v1', 'mono'), 'OpenAI 兼容接口的地址，一般以 /v1 结尾。'),
+              i === 0 ? h('span', { class: 'tag', text: '优先用' }) : null,
+              out ? h('span', { class: 'tag tag-bad', text: '在公司外面，没在用' }) : null),
+            out,
+            field('名称', inp('name', '起个自己认得的名字')),
+            field('地址', inp('base_url', '管理员给的地址，以 /v1 结尾', 'mono'), 'OpenAI 兼容接口的地址，一般以 /v1 结尾。'),
             field('密钥', inp('api_key', '没有可留空', 'mono', 'password')),
             modelField,
             note,
+            facts,
+            sizes,
             h('div', { class: 'ep-actions' },
               i > 0 ? h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '设为优先',
                 on: { click: function () { eps.splice(i, 1); eps.unshift(e); drawEps(); } } }) : null,
               h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '去掉这个服务',
                 on: { click: function () { eps.splice(i, 1); drawEps(); } } }))));
         });
-        if (!eps.length) epBox.appendChild(emptyRow('还没有模型，Agent 没法工作。点"添加模型"。'));
+        if (!eps.length) epBox.appendChild(emptyRow('还没有模型，现在不能对话。在上面选一家，填好以后点"添加"。'));
         epBox.appendChild(h('button', { class: 'ep-more', type: 'button', on: { click: function () { openAdd(); } } },
           h('span', { class: 'ep-more-plus', 'aria-hidden': 'true', text: '+' }), h('span', { text: '添加别的模型' }),
           h('span', { class: 'small muted', text: '另一台机器上的、这台电脑上的 Ollama、或者 OpenAI、DeepSeek 这类云上的' })));
       }
+      /** 这张卡片对应的检测结果（/api/capabilities 的 models 里的一条）：先按名字和模型名找，找不到按第几个。 */
+      function capsFor(e, i) {
+        var list = S.caps && Array.isArray(S.caps.models) ? S.caps.models : [];
+        var nm = str(e._orig && e._orig.name) || e.name, md = str(e._orig && e._orig.model);
+        var hit = list.filter(function (m) { return m.name === nm && m.model === md; });
+        if (hit.length === 1) return hit[0];
+        return e._orig && list[i] && list[i].model === md ? list[i] : null;
+      }
+      /** 刚加上、刚保存的模型，后台要检测几秒（能不能看图、上下文多大）：过一会儿只把那一行字换掉，不重画卡片
+       *  （重画会把正在填的框的光标弄丢）。 */
+      function refreshFactsSoon() {
+        [2500, 7000].forEach(function (ms) {
+          setTimeout(function () {
+            if (!alive()) return;
+            capsReq = null;
+            loadCaps().then(function () {
+              if (!alive()) return;
+              eps.forEach(function (x, k) { if (x._facts) setText(x._facts, modelFacts(capsFor(x, k))); });
+            });
+          }, ms);
+        });
+      }
+      /** 「资料不外传」开着、这个模型的地址在公司外面：说清楚它没在用，给一个"这是公司自己的地址"。 */
+      function outsideRow(cm) {
+        var host = cm.outside_host;
+        return h('div', { class: 'ep-outside', role: 'note' },
+          h('span', { text: '「资料不外传」开着，这个地址' + (host ? '（' + host + '）' : '') + '在公司外面，所以对话不会用这个模型。' }),
+          host ? h('button', { class: 'btn btn-sm', type: 'button', text: '这是公司自己的地址', on: { click: guard(function () {
+            if (!window.confirm('把 ' + host + ' 算作公司自己的地址？\n以后对话里的文件、资料库的内容会发给这个地址上的模型。')) return;
+            var list = insideHosts.indexOf(host) < 0 ? insideHosts.concat([host]) : insideHosts;
+            return api('POST', '/api/settings', { privacy: { inside_hosts: list } }).then(function (r) {
+              var saved = r && r.config && r.config.privacy && r.config.privacy.inside_hosts;
+              insideHosts = Array.isArray(saved) ? strList(saved) : list;
+              capsReq = null;
+              return loadCaps().then(function () { drawEps(); toast('记下了：' + host + ' 算公司里面。下一句开始会用这个模型。', 'info'); });
+            });
+          }) } }) : null);
+      }
       drawEps();
+      if (!eps.length && !autoAdd) openAdd();           // 一个模型都没有：直接把"添加模型"那张表打开
+      loadCaps().then(function () { if (alive()) drawEps(); });      // 检测结果来了再画一次（上下文大小那一行）
       model.appendChild(epBox);
       var testOut = h('div', { class: 'test-out' });
       model.appendChild(h('div', { class: 'form-actions' },
@@ -11924,8 +12087,22 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
           if (!list.length) throw new Error('至少要有一个模型服务（填了地址的）。');
           var noModel = list.filter(function (x) { return !x.model; });
           if (noModel.length) throw new Error('「' + noModel[0].name + '」还没选模型：点"读取模型列表"挑一个，或者自己填模型名。');
-          return api('POST', '/api/settings', { endpoints: list }).then(function () {
-            toast('模型已保存。下一句开始生效。', 'info'); loadCaps();
+          var wrong = null;
+          eps.forEach(function (x) {
+            if (!str(x.base_url).trim()) return;
+            var a = sizeField(x.context_window, '上下文大小', 4096, 10000000), b2 = sizeField(x.max_output, '一次最多写', 256, 1000000);
+            wrong = wrong || a.error || b2.error;
+          });
+          if (wrong) throw new Error(wrong);
+          return api('POST', '/api/settings', { endpoints: list }).then(function (r) {
+            // 存好以后把"原来的值"换成刚存的，再画一次：上下文大小那一行跟着变
+            var saved = r && r.config && Array.isArray(r.config.endpoints) ? r.config.endpoints : null;
+            var kept = eps.filter(function (x) { return str(x.base_url).trim(); });
+            if (saved && saved.length === kept.length) kept.forEach(function (x, k) { x._orig = saved[k]; });
+            toast('模型已保存。下一句开始生效。', 'info');
+            capsReq = null;
+            loadCaps().then(function () { if (alive()) drawEps(); });
+            refreshFactsSoon();
             return api('GET', '/api/state').then(function (st) { if (st && typeof st === 'object') S.info = st; }, function () {});
           });
         } } }),
@@ -13137,8 +13314,8 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     lang.addEventListener('change', function () { f.language = lang.value; });
 
     var vllmBox = h('div', { class: 'asr-fields' },
-      field('服务地址', inp('base_url', 'http://10.0.0.1:8001/v1', 'mono'), '管理员提供的地址，一般以 /v1 结尾。'),
-      field('模型', inp('model', 'Qwen/Qwen3-ASR-1.7B', 'mono')),
+      field('服务地址', inp('base_url', '管理员给的地址，以 /v1 结尾', 'mono'), '管理员提供的地址，一般以 /v1 结尾。'),
+      field('模型', inp('model', '管理员给的模型名', 'mono')),
       field('密钥', inp('api_key', '没有可留空', 'mono', 'password')));
     var sherpaBox = h('div', { class: 'asr-fields' },
       field('模型目录', inp('sherpa_model_dir', '例如 D:\\模型\\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17', 'mono'),

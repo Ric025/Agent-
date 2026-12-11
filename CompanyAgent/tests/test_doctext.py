@@ -436,11 +436,12 @@ class ReadTool(OcrCase):
         make_pdf(os.path.join(self.e.root, "扫描.pdf"), [["Cover page with enough text to count as text."], [], []])
         r = self.run_tool(path="扫描.pdf")
         self.assertTrue(getattr(r, "image", "").startswith("data:image/jpeg"))
+        self.assertEqual(len(r.images), 2)                                   # 版本 34：这一段里的扫描页一次都带上（以前只带第一页）
         out = json.loads(str(r))
         self.assertIn("Cover page", out["text"])
-        self.assertIn("扫描.pdf#2", out["note"])                             # 告诉模型别的页怎么看
-        self.assertIn("第 2 页的图在后面", out["note"])
-        r = self.run_tool(path="扫描.pdf", offset=10)                        # 接着往后读：不再重复带图
+        self.assertIn("第 2–3 页是扫描件，原样的图在后面", out["note"])
+        self.assertNotIn("读不出来", out["note"])                             # 图带上了，不再说"读不出来"
+        r = self.run_tool(path="扫描.pdf", offset=out["total_chars"] - 2)    # 接着往后读：那一段里没有扫描页，不带图
         self.assertIsInstance(r, dict)
 
     def test_scanned_pdf_without_vision_or_ocr(self):
@@ -465,6 +466,10 @@ class ShownToModel(OcrCase):
     def script(self):
         return [tc(("read_file", {"path": "一.png"})), tc(("read_file", {"path": "二.png"})), {"content": "看完了"}]
 
+    def script3(self):
+        return [tc(("read_file", {"path": "一.png"})), tc(("read_file", {"path": "二.png"})),
+                tc(("read_file", {"path": "三.png"})), {"content": "看完了"}]
+
     def prepare(self, e):
         for name, color in (("一.png", (255, 0, 0)), ("二.png", (0, 0, 255))):
             with open(os.path.join(e.root, name), "wb") as f:
@@ -478,8 +483,9 @@ class ShownToModel(OcrCase):
         second, third = image_parts(msgs[1]), image_parts(msgs[2])
         self.assertEqual(len(second), 1)
         self.assertEqual(second[0][0], context.VIEW_CAPTION)
-        self.assertEqual(len(third), 1)                                      # 第一张换下去了，只留最近一次的
-        self.assertNotEqual(second[0][1], third[0][1])
+        self.assertEqual(len(third), 2)                                      # 版本 34：最近两次读到的图都留着（以前只留一次）
+        self.assertEqual(third[0][1], second[0][1])
+        self.assertNotEqual(third[0][1], third[1][1])
         results = e.results(sid)
         self.assertTrue(all(r.get("image") for r in results))
 

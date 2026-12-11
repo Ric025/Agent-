@@ -18,7 +18,8 @@ Make local things and works simple
 ## 装到公司电脑（Windows）
 
 在 [Releases](https://github.com/Ric025/Agent-/releases) 页下载 `CompanyAgent-Setup-版本号.exe`：自带运行环境，双击安装，不用管理员权限。
-本单位的模型地址写在 `site.json` 里，和安装包放在同一个文件夹，安装时自动带进去。
+安装包里不带任何模型：第一次打开时界面会提醒"添加模型"，选一家、填地址就能用。
+想让同事装完就能用，可以把公司正式用的模型地址写在 `site.json` 里，和安装包放在同一个文件夹，安装时自动带进去（可选）。
 说明见 [`CompanyAgent/docs/安装到公司电脑.md`](CompanyAgent/docs/安装到公司电脑.md)。
 
 ## 启动（开发、自己用）
@@ -28,4 +29,4 @@ cd CompanyAgent
 bash start.sh          # macOS / Linux；macOS 也可以双击 启动.command。Windows 双击 start.bat
 ```
 
-第一次启动会自动检查电脑、安装依赖。模型地址不在代码里：在界面"设置 → 模型服务"里填，或者把 `CompanyAgent/site.example.json` 复制成 `site.json` 填好（这个文件不进 git）。
+第一次启动会自动检查电脑、安装依赖。模型地址不在代码里：在界面"设置 → 模型"里点"添加模型"，或者把 `CompanyAgent/site.example.json` 复制成 `site.json` 填好（这个文件不进 git）。

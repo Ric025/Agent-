@@ -166,7 +166,7 @@ def result_to_ai(res):
 
 # ---------------- 真实模型 ----------------
 
-def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None):
+def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None, full=None):
     """按一个端点的配置建 ChatOpenAI。参数名见 reference.langchain.com 的 ChatOpenAI 页面。
     window：这个端点实际的上下文窗口（版本 22）；给了就让最大输出不超过它的四分之一。"""
     from langchain_openai import ChatOpenAI
@@ -176,7 +176,7 @@ def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None):
     mc = cfg.get("model") or {}
     kw = dict(model=ep["model"], base_url=ep["base_url"], api_key=ep.get("api_key") or "EMPTY",
               temperature=mc.get("temperature", 0.3), timeout=mc.get("timeout", 180),
-              max_tokens=context.max_output(cfg, window), max_retries=0,    # 重试交给 ModelRetryMiddleware
+              max_tokens=context.max_output(cfg, window, None, ep, full), max_retries=0,    # 重试交给 ModelRetryMiddleware
               streaming=bool(streaming), use_responses_api=False)        # vLLM 只有 Chat Completions
     if streaming:
         kw["stream_usage"] = True
@@ -198,10 +198,10 @@ class NoModel(Exception):
 
 def _usable(cfg):
     """填好了、而且能用的端点（「资料不外传」开着时，地址在公司外面的不算）。一个都没有抛 NoModel。"""
-    from .. import egress
+    from .. import egress, llm as _llm
     eps = [e for e in (cfg.get("endpoints") or []) if e.get("base_url") and e.get("model")]
     if not eps:
-        raise NoModel("没有配置模型端点")
+        raise NoModel(_llm.NO_MODEL)
     ok = [e for e in eps if egress.endpoint_allowed(e, cfg)]
     if not ok:
         raise NoModel(egress.OUTSIDE_MODEL % (egress.host_of(eps[0].get("base_url")) or "地址没填"))
@@ -248,11 +248,12 @@ def build(rt, kernel):
         return ScriptedChatModel(obj, callbacks=cbs), [], ScriptedChatModel(obj)
     eps = _usable(rt.cfg)
     from .. import capability
-    win = capability.get(rt).context_of(eps[0])
-    main = chat_openai(rt.cfg, eps[0], cbs, window=win)
+    plan = capability.get(rt).context_plan(eps[0])
+    win, full = plan["window"], plan["full"]
+    main = chat_openai(rt.cfg, eps[0], cbs, window=win, full=full)
     # 端点可以是不同的模型（docs/操控电脑.md 第 7 节）：换台和"按需要选端点"都在 kernel.model_call 里做，
     # 只在够格的端点之间换，所以这里不再给 ModelFallbackMiddleware 后备模型
     kernel.endpoint_models = {}
     kernel.endpoint_callbacks = cbs
-    summary = chat_openai(rt.cfg, eps[0], None, streaming=False, window=win)
+    summary = chat_openai(rt.cfg, eps[0], None, streaming=False, window=win, full=full)
     return main, [], summary

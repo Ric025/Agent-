@@ -210,7 +210,8 @@ class Api(Case):
         super().setUp()
         self.fake = FakeASR()
         self.e = self.env([])
-        self.e.cfg.update({"asr": {"engine": "vllm", "base_url": self.fake.url, "api_key": "asr-secret-987654"}})
+        self.e.cfg.update({"asr": {"engine": "vllm", "base_url": self.fake.url, "api_key": "asr-secret-987654",
+                                   "model": "Qwen/Qwen3-ASR-1.7B"}})
         self.srv = make_server(self.e.rt, 0)
         self.srv.start()
         self.port, self.tok = self.srv.port, self.srv.token

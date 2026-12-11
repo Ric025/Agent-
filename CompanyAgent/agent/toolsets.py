@@ -22,7 +22,7 @@ GROUPS = [
     {"id": "core", "name": "常用工具", "desc": "常驻",
      "tools": ["ask_user", "todo_write", "list_dir", "read_file", "search_files", "write_file", "edit_file", "skill_load",
                "memory", "system_info", TOOL_LOAD]},
-    {"id": "files", "name": "整理文件", "desc": "移动、删除文件", "tools": ["move_file", "delete_file", "restore_file"]},
+    {"id": "files", "name": "整理文件", "desc": "移动、删除、另存文件", "tools": ["move_file", "delete_file", "restore_file", "save_copy"]},
     {"id": "excel", "name": "读写 Excel", "desc": "读 Excel、生成 Excel", "tools": ["excel_inspect", "excel_read", "write_xlsx"]},
     {"id": "analysis", "name": "查询和比对表格", "desc": "按条件查询汇总、比对两张表",
      "tools": ["excel_query", "excel_diff"]},

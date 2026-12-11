@@ -133,7 +133,11 @@ def write_result(rt, sid, call, ok, content, action_id=None, tool=None, truncate
     if truncated:
         p["truncated"] = True
     if image:
-        p["image"] = image        # 截图（data URL）：只有最近一次给模型看（context.project_events）
+        imgs = [i for i in (image if isinstance(image, (list, tuple)) else [image]) if i]
+        if imgs:
+            p["image"] = imgs[0]  # 截图（data URL）：只有最近一次给模型看（context.project_events）
+        if len(imgs) > 1:
+            p["images"] = imgs    # 版本 34：读文件一次可以带几张（扫描件的几页、文档里的几张图）
     if extra:
         for k, v in extra.items():        # 工具给界面的结构化数据（kb_search 的 hits、display 等，docs/两种模式.md 3.1）
             p.setdefault(k, v)
@@ -202,6 +206,12 @@ class Runner:
             self.system += "\n" + s["meta"]["manual_handoff_note"]
         if not sub and hasattr(llm, "begin_run"):
             llm.begin_run()        # 每次运行从头选端点（docs/操控电脑.md 7.3）
+        if not sub:
+            try:
+                from . import capability
+                capability.get(rt).note_outside(self.sid)      # 排在前面的模型在公司外面没用上：说一句（版本 34）
+            except Exception:
+                pass
 
     @property
     def specs(self):
@@ -322,7 +332,7 @@ class Runner:
                 try:
                     res = self.llm.chat(messages, tools=self.specs or None,
                                         on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
-                                        cancel=ev, max_tokens=self.cfg.get("model", "max_output"))
+                                        cancel=ev, max_tokens=None)        # 写多少由模型自己的大小定（capability.output_of）
                 except LLMError as e:
                     if e.kind != "context" or getattr(e, "window", None) is None:
                         raise
@@ -332,7 +342,7 @@ class Runner:
                     base = self.store.last_seq()
                     res = self.llm.chat(messages, tools=self.specs or None,
                                         on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
-                                        cancel=ev, max_tokens=self.cfg.get("model", "max_output"))
+                                        cancel=ev, max_tokens=None)        # 写多少由模型自己的大小定（capability.output_of）
             except (Cancelled, LLMError):
                 raise
             except Exception as e:
@@ -664,7 +674,7 @@ class Runner:
         rt.emit(sid, "tool_started", with_display({"action_id": a["id"], "call_id": call["id"], "tool": a["tool"], "args": args},
                                                   tool, self.ctx, args))
         self.ctx.call_id, self.ctx.action_id = call["id"], a["id"]
-        limit = self.budget("tool_result_chars") or 6000
+        limit = context.result_chars(self.cfg, rt)
         if hasattr(tool, "display") and tool.display is not None:
             limit = max(limit, 60000)     # 页面概况自己按预算裁剪过，这里不再截
         truncated = False
@@ -672,7 +682,7 @@ class Runner:
         extra = None
         try:
             result = tool.handler(self.ctx, **args)
-            image = getattr(result, "image", None)
+            image = getattr(result, "images", None) or getattr(result, "image", None)
             extra = getattr(result, "extra", None)
             text, truncated = to_text(result, limit)
             if truncated:
