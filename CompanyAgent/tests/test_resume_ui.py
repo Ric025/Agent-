@@ -140,7 +140,13 @@ class RestartInBrowser(unittest.TestCase):
             texts = [e["payload"]["text"] for e in d["events"] if e["type"] == "user_message"]
             return d if d["session"]["status"] == "done" and not d["queue"] and len(texts) >= 3 else False
         result = wait_until(finished, 25)
-        self.assertTrue(result, "继续后没有做完所有排队消息")
+        if not result:
+            # 这个测试在 Windows 构建机上偶尔不过（5 轮里 2 轮），原因还没查清：不过的时候把当时的样子打出来
+            d = api("GET", path)
+            tail = [(e["type"], str((e.get("payload") or {}).get("text") or (e.get("payload") or {}).get("content") or "")[:60])
+                    for e in d["events"][-8:]]
+            self.fail("继续后没有做完所有排队消息：状态 %s，还排着 %d 条，最后几条记录 %s"
+                      % (d["session"]["status"], len(d["queue"]), tail))
         events = result["events"]
         self.assertEqual([e["payload"]["text"] for e in events if e["type"] == "user_message"],
                          ["核对材料", "生成摘要", "整理清单"])
