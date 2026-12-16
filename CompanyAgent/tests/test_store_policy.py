@@ -49,6 +49,25 @@ class Ledger(unittest.TestCase):
         row = self.st.one("SELECT * FROM audit")
         self.assertEqual((row["tool"], row["decision"], len(row["detail"])), ("write_file", "自动放行", 500))
 
+    def test_image_commit_and_media_cleanup_are_one_transaction(self):
+        import sqlite3
+        sid = self.st.add_session(self.ws["id"])["id"]
+        action = self.st.add_action(sid, 1, "pic", "read_file", {"path": "两页.pdf"}, "read")
+        extra = {"image": "first", "images": ["first", "last"], "display": {"title": "凭证"}}
+        self.st.set_action(action["id"], "done", {"content": "两页", "ok": True, "extra": extra})
+        payload = {"action_id": action["id"], "call_id": "pic", "tool": "read_file", "ok": True, **extra}
+        self.st.x("CREATE TEMP TRIGGER simulate_failure BEFORE UPDATE OF result ON actions "
+                  "BEGIN SELECT RAISE(ABORT, 'no space'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.st.add_event(sid, "tool_result", payload)
+        self.assertEqual(self.st.events(sid), [])
+        self.assertEqual(self.st.action(action["id"])["result"]["extra"], extra)
+        self.st.x("DROP TRIGGER simulate_failure")
+        with self.st.tx():   # 调用者已在事务中也能提交
+            self.st.add_event(sid, "tool_result", payload)
+        self.assertEqual(self.st.action(action["id"])["result"]["extra"], {"display": extra["display"]})
+        self.assertEqual([e["payload"] for e in self.st.events(sid)], [payload])
+
     def test_session_meta_and_settings(self):
         s = self.st.add_session(self.ws["id"], "标题", meta={"a": 1})
         self.st.set_session(s["id"], status="running", meta={"a": 2})
@@ -67,7 +86,8 @@ class Ledger(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
         os.chmod(self.tmp, 0o755)
         self.assertEqual(data_dir(self.tmp), self.tmp)                         # 已有目录不改权限
-        self.assertEqual(stat.S_IMODE(os.stat(self.tmp).st_mode), 0o755)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.tmp).st_mode), 0o755)
 
     def test_reopen_persists(self):
         sid = self.st.add_session(self.ws["id"])["id"]

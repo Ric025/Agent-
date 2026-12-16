@@ -82,12 +82,18 @@ class KBService:
     def close(self):
         self.cards.stop()
         self.indexer.stop()
+        with self.lock:
+            if self._vectors is not None:
+                self._vectors.close()
+                self._vectors = None
 
     # ---- 向量 ----
     def vectors(self):
         """当前这套向量库（langchain 或 builtin）。配置变了换一份。"""
-        from . import vectors as vmod
-        key = (vmod.engine_name(self.cfg),)
+        from . import embed, vectors as vmod
+        engine = vmod.engine_name(self.cfg)
+        # Chroma 包装器会缓存 OpenAIEmbeddings；换模型、地址、维数、凭据时要一起换。
+        key = (engine, embed.conf(self.cfg) if engine == "langchain" else None)
         with self.lock:
             if self._vectors is None or self._vec_key != key:
                 if self._vectors is not None:
@@ -320,6 +326,19 @@ def shared_doc_abs(store, doc):
     return os.path.join(root, *parts)
 
 
+def index_warning(doc):
+    """保存收录时生效的行数，后续修改设置或打开旧资料时不假设已有完整索引。"""
+    try:
+        meta = json.loads(doc.get("meta") or "{}")
+    except (TypeError, ValueError):
+        return ""
+    limited = meta.get("limited_sheets") if isinstance(meta, dict) else None
+    if not isinstance(limited, list) or not limited or not isinstance(meta.get("row_limit"), int):
+        return ""
+    names = "、".join(str(s)[:64] for s in limited[:3]) + ("等" if len(limited) > 3 else "")
+    return "「%s」仅收录前 %d 行，后面的内容请分批核对原表。" % (names, meta["row_limit"])
+
+
 def doc_ref(store, doc, lib_name=None):
     """给模型和界面看的路径：资料库名/相对路径（和检索结果的出处一致，resolve_read 认这种写法）。"""
     if lib_name is None:
@@ -350,6 +369,18 @@ def resolve_read(ctx, path):
     符号链接和 .. 逃出资料库文件夹的一律拒绝。返回绝对路径（已经 realpath）。"""
     if not isinstance(path, str) or not path.strip():
         raise ReadPathError("路径不能为空")
+    if policy.WINDOWS:
+        try:
+            policy.check_windows_path(path)
+        except policy.PathError as exc:
+            raise ReadPathError(str(exc)) from exc
+    from ..references import attached_path
+    try:
+        attached = attached_path(ctx, path)
+    except policy.PathError as exc:
+        raise ReadPathError(str(exc)) from exc
+    if attached is not None:
+        return attached
     raw = policy.expand(path)
     ws_err, ws_path = None, None
     try:
@@ -399,6 +430,8 @@ def _outside_refused(ctx):
     aid = getattr(ctx, "action_id", None)
     a = ctx.store.action(aid) if aid else None
     mode = (ctx.cfg.get("approval_mode") if getattr(ctx, "cfg", None) else None) or "auto"
+    if a and a.get("risk") == "original":
+        return "这次只批准了修改原件，不能同时读取外部文件。请把输出另存为新文件，再按外部读取权限处理。"
     if not a or a.get("risk") != "read_outside" or a.get("state") not in ("approved", "running"):
         return "读当前文件夹以外的文件要用户同意；批准方式是「全放行」时直接读。"
     if getattr(ctx, "is_sub", False) and mode != "full":
@@ -413,6 +446,8 @@ def outside_paths(ctx, args, keys):
         v = args.get(k) if isinstance(args, dict) else None
         if not isinstance(v, str) or not v.strip():
             continue
+        if policy.WINDOWS:
+            policy.check_windows_path(v)
         raw = policy.expand(v)
         try:
             policy.resolve(ctx.root, raw)
@@ -491,12 +526,11 @@ def display_path(store, real, root=None):
         rel = os.path.relpath(real, os.path.realpath(s["path"])).replace("\\", "/")
         return name if rel == "." else "%s/%s" % (name, rel)
     if root:
-        rel = policy.relpath(root, real)
-        return real if rel == ".." or rel.startswith("../") else rel     # 当前文件夹以外：写完整路径
+        return policy.workspace_relpath(root, real) or real
     return real
 
 
-WRITE_RISKS = ("create", "overwrite", "delete")
+WRITE_RISKS = ("create", "overwrite", "original", "delete")
 PATH_KEYS = ("path", "src", "dst", "output_path", "out", "target")
 
 
@@ -506,13 +540,62 @@ def _path_args(args):
             yield k, v
 
 
+OWN_TEXT = "不能改动本程序自己的文件（设置、钩子和程序代码都在里面）。要改设置，请用户在设置页里改。"
+# chrome-extension（版本 31）：扩展自己守着"只碰「助手」组、不碰 cookie、名单以外不去"，改了它这些就都没了
+OWN_APP_PARTS = ("agent", "ui", "setup", "skills", "examples", "chrome-extension")
+HOOK_SCRIPT_TEXT = "这个文件是一条钩子要运行的脚本，Agent 不能改动它。要改，请用户自己动手。"
+OWN_APP_FILES = ("site.json", "start.sh", "start.bat", "windows-acceptance.bat", "启动.command", "requirements.txt")
+
+
+def own_violation(ctx, args):
+    """写工具指向本程序的数据目录、或者程序目录里的代码和设置：返回一句拒绝的话；否则 None。
+    settings.json、site.json 里有会被执行的命令（钩子、连接器），Agent 不能自己改（docs/钩子.md 第 5 节）。
+    只在工作文件夹正好包着这些地方时才碰得到（例如把整个主目录连成了文件夹）。"""
+    root = getattr(ctx, "root", None)
+    if not root:
+        return None
+    home = getattr(getattr(ctx, "cfg", None), "home", None)
+    app = getattr(getattr(ctx, "rt", None), "app_dir", None)
+    realroot = os.path.realpath(root)
+    home = os.path.realpath(home) if home else None
+    app = os.path.realpath(app) if app else None
+    if home and _inside(os.path.join(home, "files"), realroot):
+        home = None                  # 工作文件夹就在 <数据目录>/files 里面（另指数据目录时的默认文件夹）：够不着设置文件
+    try:
+        from .. import hooks as hk
+        scripts = hk.script_paths(ctx.cfg, realroot, app)
+    except Exception:
+        scripts = set()
+    if not home and not app and not scripts:
+        return None
+    for _, v in _path_args(args):
+        try:
+            real = policy.resolve(root, v, write=True)
+        except policy.PathError:
+            continue
+        if real in scripts or any(_inside(real, s) for s in scripts):
+            return HOOK_SCRIPT_TEXT          # 脚本本身，或者包着它的文件夹（删除、改名）
+        if home and _inside(home, real):
+            return OWN_TEXT
+        if app and _inside(app, real) and real != app:
+            rel = os.path.relpath(real, app).replace("\\", "/")
+            if rel in OWN_APP_FILES or rel.split("/")[0] in OWN_APP_PARTS:
+                return OWN_TEXT
+    return None
+
+
 def write_violation(ctx, tool_name, args, risk):
     """写工具指向资料库里的路径：返回一句拒绝的话；否则 None。两个内核在批准之前调用（不弹批准卡片）。
     - 资料库来源是当前文件夹里的子文件夹或文件：里面一律不能写；
     - 来源就是当前文件夹或包着它（例如迁移来的库）：已经收进库的文件不能改、不能删，新建文件照常；
     - 来源在当前文件夹外面：policy.resolve 本来就不让写。"""
-    if risk not in WRITE_RISKS:
+    # Word / Excel 的原生调用按启动程序审批，仍须对写入位置应用同样的只读规则。
+    native_write = tool_name in ("desktop_word", "desktop_excel") and args.get("action") != "read"
+    if risk not in WRITE_RISKS and not native_write:
         return None
+    own = own_violation(ctx, args)
+    if own:
+        return own
     store = getattr(ctx, "store", None)
     root = getattr(ctx, "root", None)
     if store is None or not root:
@@ -628,34 +711,30 @@ def with_answers(store, lib_ids):
 KB_RESULT_TOOLS = ("kb_search", "kb_open")
 
 
-def _ledger_sessions(store, sid):
-    root = root_session(store, sid)
-    if not root:
-        return []
-    ids = [root["id"]] + [r["id"] for r in store.q("SELECT id FROM sessions WHERE parent_id=?", (root["id"],))]
-    return ids
-
-
 def cited_parts(store, sid, upto_seq=None):
     """这个对话（含子代理）里到 upto_seq 为止编过号的片段：{n: hit}。hit 就是 kb_search / kb_open 结果 payload 里的那一项
     （n、part_id、doc_id、title、loc、text……）。同一个编号以第一次出现的为准。
     给 9.3 的核对数字用：cited_parts(store, sid, msg_seq)[n]["text"] 是当时给模型看的原文；
     要片段所在整节的全文用 part_detail(store, hit["part_id"])["section"]["text"]。"""
     out = {}
-    ids = _ledger_sessions(store, sid)
-    if not ids:
+    root = root_session(store, sid)
+    if not root:
         return out
-    rows = store.q("SELECT seq, payload FROM events WHERE type='tool_result' AND session_id IN (%s) %s ORDER BY seq"
-                   % (",".join("?" * len(ids)), "AND seq<=?" if upto_seq else ""),
-                   tuple(ids) + ((int(upto_seq),) if upto_seq else ()))
+    # 长会话可能有数百个子任务和大量原始截图。让 SQLite 定位子会话，只取资料引用片段。
+    rows = store.q(
+        "SELECT seq,json_extract(payload,'$.hits') AS hits FROM events WHERE type='tool_result' "
+        "AND session_id IN (SELECT ? UNION ALL SELECT id FROM sessions WHERE parent_id=?) "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.tool') END IN (?,?) "
+        + ("AND seq<=? " if upto_seq is not None else "") + "ORDER BY seq",
+        (root["id"], root["id"], *KB_RESULT_TOOLS) + ((int(upto_seq),) if upto_seq is not None else ()))
     for r in rows:
         try:
-            p = json.loads(r["payload"]) if isinstance(r["payload"], str) else r["payload"]
-        except ValueError:
+            hits = json.loads(r["hits"] or "[]")
+        except (TypeError, ValueError):
             continue
-        if p.get("tool") not in KB_RESULT_TOOLS:
-            continue
-        for h in p.get("hits") or []:
+        for h in hits if isinstance(hits, list) else ():
+            if not isinstance(h, dict):
+                continue
             n = h.get("n")
             if isinstance(n, int) and n not in out:
                 out[n] = dict(h, seq=r["seq"])

@@ -22,12 +22,12 @@ class MemoryApi(ApiCase):
         self.assertEqual(st, 200)
         self.assertEqual(sorted(x["text"] for x in d["memories"]), ["喜欢简短的回答", "对账表放在 对账/ 目录", "我是财务总监", "汇报用万元"])
         self.assertEqual(set(d["memories"][0]), {"id", "target", "text", "origin", "session_id", "created", "updated"})
-        self.assertEqual(set(d["usage"]), {"user", "workspace"})
+        self.assertEqual(set(d["usage"]), {"user", "workspace", "profile"})      # profile：版本 27 的画像（开着就带）
         self.assertEqual(set(d["usage"]["user"]), {"used", "budget", "pct"})
-        self.assertEqual(d["settings"], {"enabled": True, "auto": True})
+        self.assertEqual(d["settings"], {"enabled": True, "auto": True, "profile": True})
         st, d = self.req("GET", "/api/memories")                       # 不带工作区：只有 user 的
         self.assertEqual({x["target"] for x in d["memories"]}, {"user"})
-        self.assertEqual(list(d["usage"]), ["user"])
+        self.assertEqual(list(d["usage"]), ["user", "profile"])
         st, r = self.req("PATCH", "/api/memories/" + m["id"], {"text": "我是财务总监，负责华东区"})
         self.assertEqual((st, r["text"]), (200, "我是财务总监，负责华东区"))
         st, r = self.req("DELETE", "/api/memories/" + w["id"])

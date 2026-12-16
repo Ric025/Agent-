@@ -1,6 +1,6 @@
 """历史回忆（docs/记忆设计.md 4.2、4.3）：msg_fts 索引、启动回填、session_search 工具、/api/search 的底层检索。"""
 from __future__ import annotations
-import json, unittest
+import json, time, unittest
 from helpers import Case
 from agent.tools import REGISTRY, ToolError
 from agent.tools import history
@@ -71,8 +71,11 @@ class History(Case):
 
     def test_snippet_and_limits(self):
         long = "开头" + "很长的内容" * 100 + "关键字在这里" + "后面的内容" * 100
-        sids = [self.task("任务%d" % i, ("u", long), ("u", "关键字在这里 第二条"), ("u", "关键字在这里 第三条"),
-                          ("u", "关键字在这里 第四条")) for i in range(7)]
+        sids = []
+        for i in range(7):
+            sids.append(self.task("任务%d" % i, ("u", long), ("u", "关键字在这里 第二条"), ("u", "关键字在这里 第三条"),
+                                  ("u", "关键字在这里 第四条")))
+            time.sleep(0.03)          # Windows 的时钟一格十几毫秒：连着建的任务"更新时间"会一样，先后就分不出来了
         cur = self.task("当前", ("u", "查一下"))
         r = self.call(cur, query="关键字在这里")
         self.assertEqual(len(r["hits"]), 5)                                    # 最多 5 个任务
@@ -82,6 +85,8 @@ class History(Case):
         snip = history._snippet(long, ["关键字在这里"])
         self.assertLessEqual(len(snip), 240)
         self.assertIn("关键字在这里", snip)
+        table = "工单号 TK111111 记录 A\n" * 110 + "工单号 TK123456 记录 B"
+        self.assertIn("TK123456", history._snippet(table, ["工单号", "TK123456"]))
 
     def test_workspace_isolation(self):
         other = self.store.add_workspace("别的", self.e.root)
@@ -121,6 +126,68 @@ class History(Case):
         self.assertIn("用法", str(cm.exception))
         with self.assertRaises(ToolError):
             self.call(cur, session_id="s_nope")
+
+    def test_current_ticket_asks_for_previous_versions_beyond_the_first_screen(self):
+        long = "无关条目\n" * 280
+        sid = self.task("工单",
+                        ("u", long + "TK717717 MD10101"), ("a", long + "TK717717 MD10101 已处理"),
+                        ("u", long + "TK717717 MD20202"), ("a", long + "TK717717 MD20202 已处理"),
+                        ("u", "之前的工单 TK717717 对应过哪些门店？"))
+        self.store.set_session(sid, status="running")
+        def page(**args):
+            return self.call(sid, session_id=sid, query="TK717717", **args)
+        latest = page()["hits"][0]
+        texts = [m["snippet"] for m in latest["matches"]]
+        self.assertTrue(any("MD10101" in t for t in texts))
+        self.assertTrue(any("MD20202" in t for t in texts))
+        self.assertFalse(any("哪些门店" in t for t in texts))
+        self.assertEqual(len(texts), history.MAX_MATCHES)
+        older = page(before=latest["earlier_before"])["hits"][0]
+        self.assertNotIn("earlier_before", older)
+        self.assertEqual(len(older["matches"]), 1)
+        self.assertIn("MD10101", older["matches"][0]["snippet"])
+        self.assertLess(older["matches"][0]["seq"], latest["matches"][0]["seq"])
+        around = page(around=latest["matches"][0]["seq"])["messages"]
+        for loc, msg in enumerate(around[:4]):
+            self.assertIn("MD10101" if loc < 2 else "MD20202", msg["text"])
+            self.assertLessEqual(len(msg["text"]), history.MSG_CHARS)
+        self.assertNotIn("哪些门店", str(around))
+
+    def test_history_page_boundaries_do_not_change_global_or_other_task_search(self):
+        sid = self.task("以前", *(("u", "单据 %d" % i) for i in range(8)))
+        cur = self.task("本次", ("u", "单据 4"))
+        first = self.call(cur, query="单据")["hits"][0]
+        self.assertNotIn("earlier_before", first)
+        last = self.call(cur, session_id=sid, query="单据")["hits"][0]
+        self.assertEqual(first["matches"], last["matches"])
+        seen = set()
+        while True:
+            for m in last["matches"]:
+                self.assertNotIn(m["seq"], seen)
+                seen.add(m["seq"])
+            if "earlier_before" not in last:
+                break
+            last = self.call(cur, session_id=sid, query="单据", before=last["earlier_before"])["hits"][0]
+        self.assertEqual(len(seen), 8)
+        for args in (dict(query="单据"), dict(session_id=sid), dict(session_id=sid, query="单据", around=2)):
+            with self.assertRaises(ToolError):
+                self.call(cur, before=1, **args)
+        for value in (0, -1, False, "1.2", 2**65):
+            with self.assertRaises(ToolError):
+                self.call(cur, session_id=sid, query="单据", before=value)
+
+    def test_history_excerpt_and_overview_do_not_load_entire_message_payloads(self):
+        from unittest.mock import patch
+        sid = self.task("以前", ("u", "  "), ("u", "第一次发言"), ("t", "工具内容"))
+        seq = self.rt.emit(sid, "assistant_message", {"content": "正文", "extra": "z" * 160000})["seq"]
+        self.rt.emit(sid, "assistant_message", {"content": "\n\t　"})
+        cur = self.task("本次", ("u", "查找"))
+        with patch.object(self.store, "events", side_effect=AssertionError("不能解码整段对话")):
+            result = self.call(cur, session_id=sid)
+            self.assertEqual(result["first_user_message"], "第一次发言")
+            self.assertEqual(result["last_assistant_message"], "正文")
+            part = self.call(cur, session_id=sid, around=seq)
+        self.assertEqual([m["text"] for m in part["messages"]], ["第一次发言", "正文"])
 
     def test_deleted_session(self):
         old = self.task("要删的", ("u", "季度奖金方案"))

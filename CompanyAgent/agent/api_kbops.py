@@ -252,7 +252,7 @@ def api_session_new(h, qs):
     tags = check_tags(b.get("tags"))
     text = str(b.get("text") or "")
     images = srv._check_images(b.get("images"), h.rt)
-    files = srv.check_files(ws, b.get("files"))
+    files = srv.check_files(ws, b.get("files"), h.rt.cfg.home)
     skill = srv.check_skill(h.rt, b.get("skill"))
     meta = {}
     if libs:
@@ -263,24 +263,26 @@ def api_session_new(h, qs):
         meta["tags"] = tags
     s = h.rt.store.add_session(ws["id"], mode=mode, meta=meta or None)
     if text.strip() or images or files or skill:
-        h.rt.send_message(s["id"], text, images, files, skill, srv._depth(b))
-    h.send_json(h.rt.store.session(s["id"]))
+        srv.send_first(h.rt, s["id"], text, images, files, skill, srv._depth(b))
+    h.send_json(srv.created_session(h.rt, s["id"], b))
 
 
 @replace_route("PATCH", "/api/sessions/([\\w-]+)")
 def api_session_patch(h, qs, sid):
     """多收 docs、tags（空列表表示不限）；title、libraries 照原来的处理（server.api_session_patch）。"""
-    s0 = srv._session_or_404(h.rt, sid)
+    srv._session_or_404(h.rt, sid)
     b = h.body()
     if "docs" in b or "tags" in b:
+        if "archived" in b:
+            raise HTTPError(400, "归档操作请单独提交。")
         docs = check_docs(h.rt, b["docs"]) if "docs" in b else None
         tags = check_tags(b["tags"]) if "tags" in b else None
-        meta = dict(s0.get("meta") or {})
+        meta = {}
         if docs is not None:
             meta["docs"] = docs
         if tags is not None:
             meta["tags"] = tags
-        h.rt.store.set_session(sid, meta=meta)
+        h.rt.update_session_meta(sid, **meta)
         rest = {k: v for k, v in b.items() if k not in ("docs", "tags")}
         if "title" not in rest and "libraries" not in rest:
             return h.send_json(h.rt.store.session(sid))
@@ -322,11 +324,11 @@ def api_kb_search(h, qs):
     svc = _svc(h)
     cw = _cw(h.rt)
     res = retrieve.search(svc, [q], libs, top_k=k, context_window=cw, doc_ids=doc_ids)
-    hits = retrieve.expand(h.rt.store, res["hits"])
+    hits = retrieve.expand(h.rt.store, res["hits"], [q])
     for i, x in enumerate(hits, 1):
         x["n"] = i
     _, kept = retrieve.render(hits, retrieve.budget(cw))
-    weak = retrieve.expand(h.rt.store, res.get("weak") or [])
+    weak = retrieve.expand(h.rt.store, res.get("weak") or [], [q])
     for i, x in enumerate(weak, 1):
         x["n"] = i
     h.send_json({"hits": [retrieve.public(x) for x in kept], "weak": [retrieve.public(x) for x in weak],

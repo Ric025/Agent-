@@ -37,7 +37,11 @@ class OfficeCase(Case):
         self.addCleanup(patcher.stop)
 
     def run_tool(self, _tool, **args):
-        return REGISTRY[_tool].handler(self.ctx, **args)
+        from agent.toolflow import check_output
+        tool = REGISTRY[_tool]
+        result = tool.handler(self.ctx, **args)
+        check_output(tool, result)
+        return result
 
     def p(self, rel):
         return os.path.join(self.e.root, rel)
@@ -355,6 +359,191 @@ class ExcelDiff(OfficeCase):
             self.run_tool("excel_diff", path_a="a.xlsx", path_b="b.xlsx", key_a=["单号"], key_b=["单号"], compare=[{"a": "金额"}], output_path="k.xlsx")
         with self.assertRaises(ToolError):
             self.run_tool("excel_diff", path_a="a.xlsx", path_b="b.xlsx", output_path="k.csv")
+
+
+class SavedOffice(OfficeCase):
+    def test_output_type_hint_preserves_explicit_filename_and_raw_id(self):
+        from docx import Document
+        from openpyxl import load_workbook
+        word = "Word 摘要.docx"
+        book = "Excel 清单.xlsx"
+        for tool, path in (("write_docx", word), ("write_xlsx", book)):
+            with self.subTest(tool=tool):
+                props = REGISTRY[tool].spec()["function"]["parameters"]["properties"]
+                self.assertIn("文件名", props["path"]["description"])
+                if tool == "write_docx":
+                    self.run_tool(tool, path=path, markdown="保留名称")
+                    self.assertEqual(Document(self.p(path)).paragraphs[0].text, "保留名称")
+                else:
+                    self.run_tool(tool, path=path, sheets=[{"name": "登记", "rows": [["编号"], ["00123"]]}])
+                    wb = load_workbook(self.p(path), read_only=True)
+                    try:
+                        self.assertEqual(wb.active["A2"].value, "00123")
+                    finally:
+                        wb.close()
+        self.assertFalse(os.path.exists(self.p("摘要.docx")))
+        self.assertFalse(os.path.exists(self.p("清单.xlsx")))
+
+    def test_word_preserves_blank_edge_cells_placeholders_and_escaped_pipes(self):
+        from docx import Document
+        text = ("|工号|金额|备注|\n|---|---|---|\n||123|缺工号|\n|002|||\n"
+                "|003|0|甲\\|乙|\n|-|-|-|\n|004|**11**|C:\\work\\file|\n")
+        self.run_tool("write_docx", path="核对.docx", markdown=text)
+        table, = Document(self.p("核对.docx")).tables
+        self.assertEqual([[c.text for c in row.cells] for row in table.rows], [
+            ["工号", "金额", "备注"], ["", "123", "缺工号"], ["002", "", ""],
+            ["003", "0", "甲|乙"], ["-", "-", "-"], ["004", "11", r"C:\work\file"]])
+        self.assertTrue(table.cell(5, 1).paragraphs[0].runs[-1].bold)
+
+    def test_xlsx_rejects_lossy_cells_and_renamed_sheets_before_publication(self):
+        from openpyxl import load_workbook
+        valid = [["编号", "备注", "是否在岗"], ["012345678901234567", "乙"*32767, False]]
+        def save(data, names=("清单",)):
+            return self.run_tool("write_xlsx", path="核对.xlsx", sheets=[{"name": n, "rows": data} for n in names])
+        save(valid)
+        path = self.p("核对.xlsx")
+        old = _bytes(path)
+        for value in ("甲"*32767 + "尾", 123456789012345678, float("nan"), float("inf")):
+            with self.subTest(case=type(value)), self.assertRaisesRegex(ToolError, "A2"):
+                save([["字段"], [value]])
+            self.assertEqual(_bytes(path), old)
+        for names in (["A", "a"], ["长"*32], ["不可/用"]):
+            with self.subTest(names=names), self.assertRaisesRegex(ToolError, "表名"):
+                save(valid, names)
+            self.assertEqual(_bytes(path), old)
+        book = load_workbook(path)
+        self.assertEqual([list(r) for r in book.active.values], valid)
+        book.close()
+
+    def test_modified_staged_workbook_or_word_never_replaces_an_existing_file(self):
+        import openpyxl
+        from docx.document import Document
+        for ext, name, cls, kwargs in [
+                ("xlsx", "write_xlsx", openpyxl.Workbook, dict(sheets=[{"name": "表", "rows": [["工号"], ["00123"]]}])),
+                ("docx", "write_docx", Document, dict(markdown="# 说明\n\n|员工|工号|\n|---|---|\n|甲|00123|"))]:
+            path = "已核实." + ext
+            self.run_tool(name, path=path, **kwargs)
+            before = _bytes(self.p(path))
+            save = cls.save
+            def damage(doc, target):
+                save(doc, target)
+                if ext == "xlsx":
+                    bad = openpyxl.load_workbook(target)
+                    bad.active["A2"] = "00124"
+                else:
+                    from docx import Document as load_doc
+                    bad = load_doc(target)
+                    bad.tables[0].cell(1, 1).text = "00124"
+                save(bad, target)
+            with self.subTest(ext=ext), mock.patch.object(cls, "save", damage), self.assertRaisesRegex(ToolError, "核对"):
+                self.run_tool(name, path=path, **kwargs)
+            self.assertEqual(_bytes(self.p(path)), before)
+
+
+class ExcelReconciliation(OfficeCase):
+    def test_cell_diff_reports_changed_formula_even_with_identical_cache(self):
+        import io, openpyxl
+        import xml.etree.ElementTree as ET
+        for name, formulas in (("上期.xlsx", ["=1-1", "=1+1", "=0", "=1>2"]),
+                               ("本期.xlsx", ["=3-3", 2, "=0", "=3>4"])):
+            self._xlsx(name, {"清单": [formulas]})
+            path = self.p(name)
+            with zipfile.ZipFile(io.BytesIO(_bytes(path))) as src, zipfile.ZipFile(path, "w") as dst:
+                for entry in src.infolist():
+                    data = src.read(entry.filename)
+                    if entry.filename == "xl/worksheets/sheet1.xml":
+                        root = ET.fromstring(data)
+                        for cell in root.findall(".//{*}c"):
+                            cell.find("{*}v").text = "2" if cell.get("r") == "B1" else "0"
+                            if cell.get("r") == "D1":
+                                cell.set("t", "b")
+                        data = ET.tostring(root)
+                    dst.writestr(entry, data)
+        r = self.run_tool("excel_diff", path_a="上期.xlsx", path_b="本期.xlsx", output_path="变动.xlsx")
+        self.assertEqual([v["cell"] for v in r["changes"]], ["A1", "B1", "D1"])
+        self.assertEqual(r["unverified_cells"], 0)
+        self.assertIn("=1-1", r["changes"][0]["old"])
+        self.assertIn("=3-3", r["changes"][0]["new"])
+        self.assertIn("False", r["changes"][2]["new"])
+        self.assertIn("缓存", r["note"])
+        wb = openpyxl.load_workbook(self.p("变动.xlsx"))
+        try:
+            self.assertIn("=1+1", wb["逐格差异"]["C3"].value)
+            self.assertFalse(any(c.data_type == "f" for row in wb["逐格差异"] for c in row))
+        finally:
+            wb.close()
+
+    def test_formula_without_cache_never_becomes_a_partial_sum_or_an_empty_row(self):
+        self._xlsx("人事.xlsx", {"清单": [["人员", "金额"], ["甲", 110], ["乙", "=1+2"], ["合计", "=SUM(B2:B3)"]],
+                                 "单列": [["金额"], [10], ["=123+2"]]})
+        before = _bytes(self.p("人事.xlsx"))
+        query = lambda **kw: self.run_tool("excel_query", path="人事.xlsx", **kw)
+        for args in ({"agg": {"金额": "sum"}}, {"where": [{"col": "金额", "op": ">", "value": 0}]},
+                     {"group_by": ["金额"]}, {"sort": {"col": "金额"}}):
+            with self.subTest(args=args), self.assertRaisesRegex(ToolError, "B3.*未计算"):
+                query(**args)
+        rows = query(sheet="单列")
+        self.assertEqual(rows["rows_total"], 2)
+        self.assertIn("未计算公式", rows["rows"][1][1])
+        self.assertIn("未计算", rows["note"])
+        self.assertEqual(query(agg={"人员": "count"})["rows"], [[2]])
+        self.assertEqual(query(agg={"金额": "sum"}, where=[{"col": "人员", "value": "甲"}])["rows"], [[110]])
+        self.assertEqual(_bytes(self.p("人事.xlsx")), before)
+
+    def test_uncached_differences_have_evidence_and_no_unverified_totals(self):
+        import openpyxl
+        names = ("上期.xlsx", "本期.xlsx")
+        for n, name in enumerate(names):
+            self._xlsx(name, {"清单": [["工号", "数量"], ["甲", 110], ["乙", "=2+%d" % n]]})
+        old = [_bytes(self.p(p)) for p in names]
+        for mode in ("cells", "key"):
+            file = mode + ".xlsx"
+            args = {} if mode == "cells" else dict(key_a=["工号"], key_b=["工号"])
+            r = self.run_tool("excel_diff", path_a=names[0], path_b=names[1], output_path=file, **args)
+            self.assertEqual(r.get("diff_cells", r.get("changed_cells")), 1)
+            self.assertIn("未计算", r["note"])
+            self.assertEqual(r["unverified_cells"], 2)
+            self.assertFalse(r.get("sums"))
+            wb = openpyxl.load_workbook(self.p(file))
+            self.assertIn("未计算", str(list(wb["汇总"].values)))
+            for ws in wb:
+                self.assertFalse(any(c.data_type == "f" for row in ws for c in row))
+            wb.close()
+        self.assertEqual([_bytes(self.p(p)) for p in names], old)
+
+    def test_error_cells_are_not_numbers_and_formula_keys_cannot_merge(self):
+        self._xlsx("异常.xlsx", {"工时": [["工号", "天数"], ["甲", 2], ["=1+2", "#DIV/0!"]]})
+        with self.assertRaisesRegex(ToolError, "B3"):
+            self.run_tool("excel_query", path="异常.xlsx", agg={"天数": "sum"})
+        with self.assertRaisesRegex(ToolError, "A3"):
+            self.run_tool("excel_diff", path_a="异常.xlsx", path_b="异常.xlsx", output_path="误报.xlsx",
+                          key_a=["工号"], key_b=["工号"])
+        self.assertFalse(os.path.exists(self.p("误报.xlsx")))
+
+    def test_duplicate_labels_and_unlabelled_tail_are_addressable_in_queries(self):
+        self._xlsx("清单.xlsx", {"明细": [["员工", "补贴", "补贴"], ["甲", 125, 315, "尾列"], [None, None, None, "附件"]]})
+        query = lambda **kw: self.run_tool("excel_query", path="清单.xlsx", **kw)
+        with self.assertRaisesRegex(ToolError, "第2列"):
+            query(agg={"补贴": "sum"})
+        page = self.run_tool("excel_read", path="清单.xlsx", sheet="明细")
+        self.assertEqual(query()["columns"][1:], page["columns"])
+        self.assertEqual(query()["rows"][-1][-1], "附件")
+        for pos, expected in ((1, 125), (2, 315)):
+            self.assertEqual(query(agg={page["columns"][pos]: "sum"})["rows"], [[expected]])
+        self.assertEqual(query(where=[{"col": "第4列", "value": "尾列"}])["rows_used"], 1)
+
+    def test_padded_codes_differ_in_filters_and_both_diff_modes(self):
+        for file, code in (("甲.xlsx", "00123"), ("乙.xlsx", "123")):
+            self._xlsx(file, {"明细": [["人员", "工号", "应付"], ["甲", code, "120.00"], ["乙", "123", 120]]})
+        for op, needle, names in (("=", "00123", ["甲"]), ("=", 123, ["乙"]), ("in", ["123"], ["乙"]),
+                                  ("!=", "00123", ["乙"])):
+            match = self.run_tool("excel_query", path="甲.xlsx", where=[{"col": "工号", "op": op, "value": needle}])
+            self.assertEqual([r[1] for r in match["rows"]], names)
+        self.assertEqual(self.run_tool("excel_query", path="甲.xlsx", where=[{"col": "应付", "value": 120}])["rows_used"], 2)
+        for mode in ("cells", "key"):
+            extra = {} if mode == "cells" else {"key_a": ["人员"], "key_b": ["人员"]}
+            diff = self.run_tool("excel_diff", path_a="甲.xlsx", path_b="乙.xlsx", output_path=mode+".xlsx", **extra)
+            self.assertEqual(diff.get("diff_cells", diff.get("changed_cells")), 1)
 
 
 # ---------------- excel_query ----------------

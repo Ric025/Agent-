@@ -68,8 +68,9 @@ class Numbers(Case):
         for mode in ("cariai", "hspace"):
             ts = _all_tools_toolset(mode)
             self.assertEqual(ts.chars_all(), total)
-            # CariAi 守 7,000；Hspace 放到 7,500：memory 工具挪回了常驻（见 agent/toolsets.py 里的说明）
-            cap = 7000 if mode == "cariai" else 7500
+            # 两个模式都守 7,500。CariAi 原来守 7,000，版本 21 给"整理文件"那一组加了 restore_file（恢复旧版本）后放到 7,500；
+            # Hspace 是 memory 工具挪回常驻时放的（见 agent/toolsets.py 里的说明）
+            cap = 7500
             self.assertLessEqual(ts.chars(), cap, "%s 默认带的工具定义超过 %d 字符：%d" % (mode, cap, ts.chars()))
             tl = spec_chars([ts.load_tool().spec()])
             self.assertLessEqual(tl, 500, "tool_load 的定义超过 500 字符：%d" % tl)
@@ -83,7 +84,7 @@ class Numbers(Case):
             sid = e.rt.store.add_session(e.ws["id"], mode=mode)["id"]
             r = Runner(e.rt, sid, e.mock)
             self.assertTrue(r.toolset.lazy)                    # 测试环境是 32K 窗口，auto → 开
-            self.assertLessEqual(spec_chars(r.specs), 7000 if mode == "cariai" else 7500)
+            self.assertLessEqual(spec_chars(r.specs), 7500)
             self.assertLess(spec_chars(r.specs), r.toolset.chars_all())
             self.assertEqual(set(r.tools) - {TOOL_LOAD}, {t.name for t in r.toolset.all.values()})   # 校验、执行按全部工具
 
@@ -134,6 +135,10 @@ class Signals(unittest.TestCase):
     def groups(self, text, files=(), mcp=()):
         return [g for g, _ in signals(text, files, mcp)]
 
+    def test_lookup_in_this_conversation_loads_history_without_the_tool_name(self):
+        for prompt in ("请回查本次对话前面几批的工单", "之前的工单有哪几次修改", "回看前几批的原始记录"):
+            self.assertIn("memory", self.groups(prompt))
+
     def test_rules(self):
         self.assertIn("excel", self.groups("看一下 销售.xlsx里的数"))         # 扩展名后面紧跟中文也认
         self.assertIn("excel", self.groups("把附件汇总一下", files=["上传/明细.csv"]))
@@ -161,6 +166,14 @@ class Signals(unittest.TestCase):
         self.assertEqual(self.groups("你好，今天怎么样"), [])
         self.assertNotIn("excel", self.groups("文件名是 a.xlsxx"))             # 扩展名后面跟字母不算
 
+    def test_route_questions_bring_the_browser(self):
+        """问路、问两地之间要多久：带上操作网页那一组（去地图上查）。2026-12-01 用户的原话在第一条。"""
+        for q in ("从19 allstate去owttawa的华为要多久", "从公司到机场开车多久", "从北京去上海要几个小时",
+                  "去多伦多怎么走", "看看地图上这两个地方多远"):
+            self.assertIn("browser", self.groups(q), q)
+        for q in ("这个报告从头到尾要写多久", "从一月到三月的销售额是多少", "帮我做个周报"):
+            self.assertNotIn("browser", self.groups(q), q)
+
     def test_skill_groups(self):
         skills = SimpleNamespace(get=lambda n: {"tools": ["browser", "run_python"]} if n == "自定义" else None)
         rt = SimpleNamespace(skills=skills)
@@ -173,6 +186,36 @@ class Signals(unittest.TestCase):
 
 
 class InRun(Case):
+    def test_current_signals_ignore_old_payloads_and_keep_interleaved_users(self):
+        from unittest.mock import patch
+        from agent.loop import Runner
+        e = self.env([])
+        sid = e.new_session()
+        def send(kind, **data):
+            return e.rt.emit(sid, kind, data)["seq"]
+        send("user_message", text="上轮", files=["先前.xlsx"], images=["x" * 200000])
+        send("assistant_message", content="已交付", tool_calls=[])
+        a = send("user_message", text="甲", files=["这里.docx"], skill="slides", images=["abc"])
+        send("assistant_message", content="读取中", tool_calls=[{"id": "r", "name": "read_file"}])
+        b = send("user_message", text="乙", depth="deep")
+        with patch.object(e.rt.store, "events", side_effect=AssertionError("不应加载完整事件")):
+            t = Runner(e.rt, sid, e.mock).toolset
+            rows = t.turn_messages(initial=True)
+            self.assertEqual([r["seq"] for r in rows], [a, b])
+            self.assertEqual(rows[0]["payload"]["files"], ["这里.docx"])
+            self.assertEqual(rows[0]["payload"]["skill"], "slides")
+            self.assertNotIn("images", rows[0]["payload"])
+            self.assertEqual(rows[1]["payload"]["depth"], "deep")
+            self.assertFalse(t.refresh())
+            send("user_message", text="再查前一批")
+            self.assertTrue(t.refresh())
+            self.assertFalse(t.refresh())
+            send("assistant_message", content="已查完")
+            after = Runner(e.rt, sid, e.mock).toolset
+            self.assertFalse(after.refresh())
+            send("user_message", text="新的要求")
+            self.assertTrue(after.refresh())
+
     def test_signal_and_skill_at_start(self):
         seen = []
         e = self.env([capture(seen, {"content": "好"})])
@@ -227,13 +270,13 @@ class InRun(Case):
         self.assertEqual(e.status(sid), "done")                     # 风险"无"：每步都问的模式下也不问
         self.assertFalse(e.events(sid, ("approval_requested",)))
         r = e.results(sid)
-        self.assertEqual(r[0]["content"], "已加载：运行代码（run_python）")
+        self.assertEqual(r[0]["content"], "已加载：代码和图表（xlsx_chart、pptx_chart、run_python、run_code）")
         self.assertFalse(r[1]["ok"])
         self.assertIn("没有这个组：飞行", r[1]["content"])
         self.assertNotIn("run_python", seen[0])
         self.assertIn("run_python", seen[1])
         st = [x["payload"] for x in e.events(sid, ("tool_started",))][0]
-        self.assertEqual(st["display"], {"kind": "tool_load", "title": "加载工具：运行代码", "group": "code"})
+        self.assertEqual(st["display"], {"kind": "tool_load", "title": "加载工具：代码和图表", "group": "code"})
         self.assertEqual(e.rt.store.session(sid)["meta"]["toolset"], ["code"])
         # tool_load 的说明里只列没带的组
         call0 = e.mock.calls[0]
@@ -244,8 +287,9 @@ class InRun(Case):
         sid = e.new_session()
         r = Runner(e.rt, sid, e.mock)
         d = r.toolset.load_tool().desc
-        self.assertIn("- browser：打开和操作网页", d) if "browser" in r.toolset.groups else None
-        self.assertIn("- code：运行 Python 做分析", d)
+        self.assertIn("- browser：要点、要填的网页", d) if "browser" in r.toolset.groups else None
+        self.assertIn("- web：搜索、读网页文字", d)
+        self.assertIn("- code：工具组合、Python、图表", d)
         self.assertNotIn("- excel：", d)
         for g in list(r.toolset.unloaded()):
             r.toolset.load(g, "tool_load")
@@ -363,7 +407,7 @@ class GuardInRun(Case):
     def test_changing_results_pass(self):
         e = self.env([tc(("read_file", {"path": "a.txt"})), tc(("write_file", {"path": "a.txt", "content": "2"})),
                       tc(("read_file", {"path": "a.txt"})), tc(("read_file", {"path": "a.txt"})), {"content": "好"}], mode="full")
-        e.write("a.txt", "1")
+        e.write("a.txt", "1", own=True)
         sid = e.start("x")
         self.assertTrue(e.rt.wait_idle(sid, 5))
         self.assertEqual(e.status(sid), "done")

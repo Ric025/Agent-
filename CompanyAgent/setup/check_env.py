@@ -36,6 +36,8 @@ CORE = [
 EXTRA = [
     ("playwright", "playwright", "操作网页"), ("chromadb", "chromadb", "向量存进 Chroma（可选，不装也能语义检索）"),
     ("langchain_chroma", "langchain-chroma", "同上"), ("langchain_classic", "langchain-classic", "同上"),
+    ("rapidocr_onnxruntime", "rapidocr-onnxruntime", "本机文字识别：扫描件、图片里的字（没有时模型能看图就直接看图）"),
+    ("pypdfium2", "pypdfium2", "把 PDF 的一页画成图"), ("xlrd", "xlrd", "读旧格式的 Excel（.xls）"),
 ]
 
 
@@ -292,6 +294,26 @@ def check(args):
         ok, why = can_import(mod) if (mod != "playwright" or v >= (3, 10)) else (False, "")
         R.add(GOOD if ok else OFF, pkg, ("%s（%s）" % (pkg_version(pkg) or "已装", what)) if ok else "没装（%s）" % what)
     office_ok = all(can_import(m)[0] for m in ("openpyxl", "docx", "pptx", "pypdf"))
+
+    R.section("Windows 桌面")
+    if sys.platform == "win32":
+        from agent.native import WindowsDriver
+        driver = WindowsDriver()
+        modules = (("win32gui", "pywin32"), ("win32com.client", "pywin32"), ("pythoncom", "pywin32"),
+                   ("uiautomation", "uiautomation"), ("comtypes", "comtypes"), ("PIL.Image", "Pillow"))
+        failed = []
+        for module, pkg in modules:
+            ok, why = can_import(module)
+            if not ok:
+                failed.append(module)
+            R.add(GOOD if ok else OFF, module, (pkg_version(pkg) or "已安装") if ok else why)
+        R.feature("操作 Windows 窗口", OFF if failed else GOOD, "缺少 " + "、".join(failed) if failed else "组件可导入")
+        for app in ("word", "excel"):
+            registered = driver.supports_office(app)
+            R.add(INFO if registered else OFF, app.title(), "存在 COM 注册，运行 windows-acceptance.bat 核实激活和读写"
+                  if registered else "未发现桌面版 COM 注册，仍可使用普通文件工具")
+    else:
+        R.add(INFO, "原生桌面", "只在 Windows 交互会话中提供。此处未执行原生验收。")
 
     # 4. 新内核
     R.section("执行内核")

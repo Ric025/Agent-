@@ -60,7 +60,8 @@ class Outside(Case):
         self.assertTrue(policy.is_secret(os.path.join(home, ".ssh", "config")))
         self.assertTrue(policy.is_secret("/some/where/id_ed25519"))
         self.assertTrue(policy.is_secret(os.path.join(home, "Library", "Keychains", "login.keychain-db")))
-        self.assertTrue(policy.is_secret("/data/app/settings.json", extra=("/data/app",)))
+        # is_secret 要的是真实路径（Windows 上 /data/app 会补上盘符）
+        self.assertTrue(policy.is_secret(os.path.realpath("/data/app/settings.json"), extra=("/data/app",)))
         self.assertFalse(policy.is_secret(os.path.join(home, "Documents", "报表.xlsx")))
         self.assertFalse(policy.is_secret(self.target))
 
@@ -74,7 +75,8 @@ class Outside(Case):
         res = e.results(sid)
         self.assertTrue(res[0]["ok"], res[0])
         self.assertIn("1234", res[0]["content"])
-        self.assertIn(self.target, res[0]["content"])          # 结果里写完整路径
+        # 结果里写完整路径（真实路径：Windows 的临时目录常是短文件名 RUNNER~1，结果里是展开后的）
+        self.assertIn(os.path.realpath(self.target), json.loads(res[0]["content"])["path"])
         self.assertIn("外面的报告.txt", res[1]["content"])
         self.assertIn("1234", res[2]["content"])
         self.assertEqual([a["risk"] for a in e.rt.store.actions(sid)], ["read_outside"] * 3)
@@ -241,7 +243,7 @@ class ModelIdentity(unittest.TestCase):
 
     def test_family(self):
         from agent.context import model_family
-        self.assertEqual(model_family("nvidia/Qwen3.8-Flash-Next-FP4-Local"), "通义千问系列，阿里巴巴开发；这是 NVIDIA 发布的版本")
+        self.assertEqual(model_family("nvidia/Qwen3-32B-FP4"), "通义千问系列，阿里巴巴开发；这是 NVIDIA 发布的版本")
         self.assertEqual(model_family("Qwen/Qwen3-32B"), "通义千问系列，阿里巴巴开发")
         self.assertEqual(model_family("zai-org/GLM-4.6"), "GLM 系列，智谱开发")
         self.assertEqual(model_family("openai/gpt-oss-120b"), "gpt-oss，OpenAI 开源的模型")
@@ -249,10 +251,10 @@ class ModelIdentity(unittest.TestCase):
 
     def test_line(self):
         from agent.context import model_line
-        ep = {"name": "GX10-A", "base_url": "http://10.0.0.11:8000/v1/", "model": "nvidia/Qwen3.8-Flash-Next-FP4-Local"}
+        ep = {"name": "模型甲", "base_url": "http://10.0.0.11:8000/v1/", "model": "nvidia/Qwen3-32B-FP4"}
         line = model_line(self.rt([ep]))
-        self.assertIn("nvidia/Qwen3.8-Flash-Next-FP4-Local（通义千问系列，阿里巴巴开发", line)
-        self.assertIn("「GX10-A」（http://10.0.0.11:8000/v1）", line)
+        self.assertIn("nvidia/Qwen3-32B-FP4（通义千问系列，阿里巴巴开发", line)
+        self.assertIn("「模型甲」（http://10.0.0.11:8000/v1）", line)
         self.assertIn("不要说自己是 Claude", line)
         self.assertNotIn("换成", line)
         two = model_line(self.rt([ep, {"name": "看图", "base_url": "http://x/v1", "model": "glm-4.5v"}], first=1))

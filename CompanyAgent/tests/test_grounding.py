@@ -3,7 +3,7 @@
 from __future__ import annotations
 import os, time, unittest
 
-from helpers import Case
+from helpers import Case, HAS_LG, LG_SKIP
 from agent import grounding as g, kb as kbm
 from test_kb import make_docx, SOP
 
@@ -17,6 +17,55 @@ PARTS = {
 
 def nums(text):
     return [x[0] for x in g.numbers_in(text)]
+
+
+class ReportEvidence(Case):
+    def test_explicit_sources_suggestions_and_uncertainty(self):
+        report = "上半年成本增加为一次性因素。净利率降至12%。"
+        for source in ("上年净利率为14%，本期为12%。成本增加为一次性因素。",
+                       "净利率从14%降至12%。本次成本变动属一次性影响。",
+                       "净利率同比下降2个百分点至12%。成本增加属一次性因素。"):
+            self.assertFalse(g.unsupported_report_claims(source, report))
+        for text in ("建议把毛利率提升至38%。", "预计毛利率将上升至38%。", "不排除为一次性影响。",
+                     "是否是阶段性因素？", "并非一次性因素。", "尚不能认定为一次性因素。",
+                     "毛利率为38%，另有成本增长。", "目标为毛利率提高到38%。"):
+            self.assertFalse(g.unsupported_report_claims("本期毛利率为36%。", text), text)
+
+    def test_use_only_one_fully_read_source_in_the_current_turn(self):
+        import json
+        e = self.env([])
+        sid = e.new_session()
+        def add(event, **fields):
+            e.rt.store.add_event(sid, event, fields)
+        def request(prompt="根据 月报.md 写一份简报。"):
+            add("user_message", text=prompt)
+        def read(name="月报.md", truncated=False):
+            text = "本月交付延期。"
+            data = dict(path=name, text=text, offset=0, total_chars=len(text), truncated=truncated)
+            add("tool_result", tool="read_file", ok=True, content=json.dumps(data))
+        def issues():
+            return g.report_issues(e.rt.store, sid, "延期属阶段性因素。")
+        request()
+        read()
+        self.assertTrue(issues())
+        add("steer", text="还需考虑本月的一次性问题")
+        self.assertFalse(issues())
+        request()
+        self.assertFalse(issues())
+        read(truncated=True)
+        self.assertFalse(issues())
+        request()
+        read()
+        read("补充.txt")
+        self.assertFalse(issues())
+        request()
+        read()
+        add("tool_result", tool="kb_search", ok=True, content="其他来源")
+        self.assertFalse(issues())
+        for prompt in ("根据 月报.md 写一份虚构简报。", "帮我写份简报", "依据 盘点.md 写报告。"):
+            request(prompt)
+            read()
+            self.assertFalse(issues())
 
 
 class Extract(unittest.TestCase):
@@ -162,6 +211,82 @@ class Events(Case):
         e.rt.send_message(sid, text)
         self.assertTrue(e.rt.wait_idle(sid, 20))
         return sid
+
+    def check_missing_code(self, make):
+        import tempfile
+        code = "AB-5429"
+        bad = "查不到 AB-5429。我推测是过热，先换保险丝。"
+        good = "AB-54291 是测试数据条目 [1]。"
+        search = {"tool_calls": [("kb_search", {"query": "故障码 数据条目"})]}
+        e = make([search, {"content": bad}, search, {"content": good}], mode="full")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "说明书.md"), "w", encoding="utf-8") as f:
+                f.write("故障码 AB-54291 是测试数据条目。")
+            lib = kbm.create_library(e.rt.store, "产品资料")
+            kbm.add_source(e.rt.store, lib["id"], d)
+            e.rt.kb.indexer.enqueue(lib["id"])
+            self.assertTrue(e.rt.kb.indexer.wait_idle(20))
+            sid = self._run(e, "cariai", "设备 M130 报错 " + code + " 是什么原因？")
+            self.assertTrue(e.results(sid)[0]["hits"])
+            answer = e.events(sid, ("assistant_message",))[-1]["payload"]["content"]
+            self.assertIn(code, answer)
+            self.assertIn("没有找到", answer)
+            self.assertNotIn("保险丝", answer)
+            sid = self._run(e, "hspace", "设备 M130 的故障码 AB-54291 表示什么？")
+            self.assertEqual(e.events(sid, ("assistant_message",))[-1]["payload"]["content"], good)
+
+    def test_exact_error_only_after_lookup_builtin(self):
+        self.check_missing_code(self.env)
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_exact_error_only_after_lookup_graph(self):
+        self.check_missing_code(self.lg_env)
+
+    def test_error_lookup_scope_and_evidence(self):
+        e = self.env([])
+        store = e.rt.store
+        sid = e.new_session()
+        def check(text="设备 M130 报错 AB-5429 是什么原因？", tools=(), interrupt=False):
+            event = store.add_event(sid, "user_message", {"text": text})
+            for tool, result, ok in tools:
+                store.add_event(sid, "tool_result", {"tool":tool, "ok":ok, "content":result})
+            if interrupt:
+                store.add_event(sid, "steer", {"text":"改做其它事情"})
+            return g.unverified_error(store, sid, {"seq":event["seq"], "text":text})
+
+        other = [("kb_search", "错误码 AB-54291 和 AB-5429A", True)]
+        self.assertEqual(check(tools=other), "AB-5429")
+        for prompt in ("报错 AB-5429 和 AB-5430 是什么原因？", "做一份故障码 AB-5429 的处置报告",
+                       "请推测故障码 AB-5429 的可能原因", "如何用 Python 打印错误码 AB-5429？",
+                       "报错 AB-5429 是什么原因？再安排明天的会", "给工程师写邮件询问报错 AB-5429 的原因"):
+            self.assertIsNone(check(prompt, other), prompt)
+        self.assertIsNone(check())
+        self.assertIsNone(check(tools=other, interrupt=True))
+        self.assertIsNone(check(tools=other + [("write_file", "交付物", True)]))
+        self.assertIsNone(check(tools=other + [("kb_open", "故障码 ａｂ－５４２９：样例", True)]))
+        self.assertIsNone(check(tools=other + [("read_file", "正文 (AB-5429) 见第一页", True)]))
+        self.assertIsNone(check(tools=[("kb_search", "服务离线", False)]))
+        self.assertEqual(check(tools=other + [("kb_open", "AB-5429", False)]), "AB-5429")
+
+    def test_cited_parts_do_not_copy_unrelated_images_or_bind_every_child(self):
+        from unittest.mock import patch
+        e = self.env([])
+        store = e.rt.store
+        sid = e.new_session()
+        children = [store.add_session(e.ws["id"], kind="sub", parent_id=sid)["id"] for _ in range(20)]
+        store.add_event(sid, "tool_result", {"tool":"read_file", "ok":True, "image":"A"*500000, "content":"其它材料"})
+        line = store.add_event(children[-1], "tool_result", {"tool":"kb_search", "hits":[PARTS[1]]})
+        store.add_event(children[-2], "tool_result", {"tool":"kb_open", "hits":[PARTS[1], PARTS[2]]})
+        old = store.q
+        def spy(sql, params=()):
+            rows = old(sql, params)
+            if "FROM events" in sql:
+                self.assertLess(len(params), 10)
+                self.assertLess(len(str(rows)), 2000)
+            return rows
+        with patch.object(store, "q", spy):
+            self.assertEqual(kbm.cited_parts(store, sid, line["seq"]), {1: dict(PARTS[1], seq=line["seq"])})
+            self.assertEqual(set(kbm.cited_parts(store, children[0])), {1, 2})
 
     def test_hspace_event(self):
         e = self._env([{"tool_calls": [("kb_search", {"query": "住宿标准"})]},

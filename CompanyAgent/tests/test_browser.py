@@ -87,6 +87,50 @@ class PageView(unittest.TestCase):
         self.assertTrue(rest)
         self.assertIn("browser_look(more=true)", text)
 
+    def test_names_with_colon_or_hash(self):
+        """2026-12-01 用户截图：Google 地图把起点认成"Allstate Insurance: West Ottawa Agency, … #18"，之后对这个输入框的每个动作
+        都是"页面已经变了"。原因：名字里有"冒号加空格""空格加 #"、花括号时，快照把整行用单引号包起来，原来的解析认不出这一行，
+        编号就没记下——模型看得见编号，用的时候却查不到。"""
+        snap = "\n".join([
+            "- main [ref=e2]:",
+            "  - 'textbox \"出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18\" [ref=e3]': \"Allstate Insurance: West Ottawa\"",
+            "  - 'button \"it''s: \\\"ok\\\"\" [ref=e4]'",
+            "  - 'link \"Issue #12\" [ref=e5] [cursor=pointer]':",
+            "    - /url: https://x.test/12",
+            "  - 'checkbox \"选项: 一\" [checked] [ref=e6]'",
+            "  - 'button \"{json} `code`\" [ref=e7]'",
+            "  - button \"两行\\n名字\" [ref=e8]",
+            "  - paragraph [ref=e9]: \"文字: 带冒号 \\\"引号\\\"\"",
+            "  - '???? 怪行 [ref=e10]'",
+        ])
+        refs = pageview.refs(pageview.parse(snap))
+        self.assertEqual(refs["e3"], ("textbox", "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18"))
+        self.assertEqual(refs["e4"], ("button", 'it\'s: "ok"'))
+        self.assertEqual(refs["e5"], ("link", "Issue #12"))
+        self.assertEqual(refs["e6"], ("checkbox", "选项: 一"))
+        self.assertEqual(refs["e7"], ("button", "{json} `code`"))
+        self.assertEqual(refs["e8"], ("button", "两行 名字"))
+        self.assertIn("e10", refs)                                  # 认不出的行：编号照样记下
+        text, _ = pageview.render(snap, "T", "u", 4000)
+        self.assertIn('- textbox "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18" [ref=e3]: Allstate Insurance: West Ottawa', text)
+        self.assertIn('- checkbox "选项: 一" [checked] [ref=e6]', text)
+        self.assertIn("  - /url: https://x.test/12", text)
+        self.assertIn('- paragraph [ref=e9]: 文字: 带冒号 "引号"', text)
+        self.assertNotIn("text: 'textbox", text)
+        self.assertEqual(len([ln for ln in text.splitlines() if "两行" in ln]), 1)     # 名字里的换行不把一行拆成两行
+        hits = pageview.find(snap, "West Ottawa")
+        self.assertTrue(hits)
+
+    def test_moved_ref(self):
+        """网页把元素重画了一遍：新旧两份里都只有一个同角色同名字的，才认它现在的编号。"""
+        from agent import browser as bmod
+        old = {"e1": ("button", "甲"), "e2": ("button", "删除"), "e3": ("button", "删除"), "e4": ("textbox", "")}
+        self.assertEqual(bmod.moved_ref(old, {"e9": ("button", "甲"), "e8": ("button", "删除")}, ("button", "甲")), "e9")
+        self.assertIsNone(bmod.moved_ref(old, {"e9": ("button", "删除")}, ("button", "删除")))        # 原来有两个，现在剩一个：不猜
+        self.assertIsNone(bmod.moved_ref(old, {"e9": ("button", "甲"), "e8": ("button", "甲")}, ("button", "甲")))
+        self.assertIsNone(bmod.moved_ref(old, {"e7": ("textbox", "")}, ("textbox", "")))              # 没名字的不认
+        self.assertIsNone(bmod.moved_ref(old, {}, ("button", "甲")))
+
     def test_find(self):
         hits, total = pageview.find(TABLE_SNAPSHOT, "BX-045")
         self.assertEqual(total, 1)
@@ -232,6 +276,99 @@ class Browser(Case):
         for h in homes:
             self.assertTrue(wait_until(lambda: not pw_procs(h), 10), "浏览器进程没有结束：%s" % h)
 
+    # ---- 2026-11-25 用户截图里的两处 ----
+    def test_page_rewrites_its_own_url(self):
+        """网页自己改了网址（没换页）：之前给的元素编号照样能用，不再误报"页面已经变了"。"""
+        url = self.site.url("/spa")
+        script = [call("browser_open", {"url": url}),
+                  # 模型想了 0.8 秒：这期间网页把网址改成了 /spa/@43.65,…
+                  lambda m, t: dict(call("browser_do", {"action": "type", "ref": ref(m, "起点"), "text": "Downtown Toronto, ON"}), delay=0.8),
+                  {"content": "好了"}]
+        e = self.benv(script)
+        sid = self.run_session(e)
+        res = e.results(sid)
+        self.assertTrue(res[1]["ok"], res[1]["content"][:200])
+        self.assertIn("Downtown Toronto, ON", res[1]["content"])
+        self.assertIn("/spa/@43.65", res[1]["content"])            # 网址确实变了
+
+    def test_route_form_like_google_maps(self):
+        """2026-12-01 用户截图：问"从 19 allstate 去 ottawa 的华为要多久"，在地图的路线表单里每个动作都是"页面已经变了"，
+        看一次、失败一次，四轮以后被当成重复调用停下。这里照那个页面走一遍：名字带冒号和 # 的输入框能填；
+        每 0.4 秒重画一遍的"您是不是要找"能点；最后读到时间。"""
+        url = self.site.url("/route")
+        think = 0.9                                                   # 模型每步想这么久：这期间建议列表已经重画过两遍
+        script = [call("browser_open", {"url": url}),
+                  lambda m, t: call("browser_do", {"action": "type", "ref": ref(m, "选择起点"), "text": "19 allstate"}),
+                  lambda m, t: call("browser_do", {"action": "key", "ref": ref(m, "选择起点"), "text": "Enter"}),
+                  # 起点被认成了保险公司：先在这个名字带冒号和 # 的输入框里改（原来这一步必报"页面已经变了"）
+                  lambda m, t: dict(call("browser_do", {"action": "type", "text": "19 allstate",
+                                                        "ref": ref(m, "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18, Ottawa")}), delay=think),
+                  lambda m, t: call("browser_do", {"action": "key", "text": "Enter",
+                                                   "ref": ref(m, "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18, Ottawa")}),
+                  # 点"您是不是要找"里的那一条：它在模型想的这段时间里被重画过，编号换了
+                  lambda m, t: dict(call("browser_do", {"action": "click", "ref": ref(m, "19 Allstate Pkwy, Markham, ON L3R 5A4")}), delay=think),
+                  lambda m, t: call("browser_do", {"action": "type", "ref": ref(m, "选择终点"), "text": "ottawa huawei"}),
+                  lambda m, t: call("browser_do", {"action": "key", "ref": ref(m, "选择终点"), "text": "Enter"}),
+                  {"content": "4 小时 3 分钟"}]
+        e = self.benv(script)
+        sid = self.run_session(e)
+        res = e.results(sid)
+        self.assertEqual(len(res), 8, [r["content"][:80] for r in res])
+        for i, r in enumerate(res):
+            self.assertTrue(r["ok"], "第 %d 步：%s" % (i, r["content"][:300]))
+            self.assertNotIn("页面已经变了", r["content"])
+        self.assertIn('textbox "出发地 Allstate Insurance: West Ottawa Agency, 462 Hazeldean Rd #18, Ottawa"', res[2]["content"])
+        self.assertIn("您是不是要找", res[2]["content"])
+        self.assertIn('button "Allstate Insurance: Jimmy Wong, 19 Allstate Pkwy #100"', res[2]["content"])
+        self.assertIn("出发地 19 Allstate Pkwy, Markham, ON L3R 5A4", res[5]["content"])
+        self.assertIn("4 小时 3 分钟，362 公里", res[7]["content"])
+        self.assertIn("页面：19 Allstate Pkwy, Markham, ON L3R 5A4至Huawei Ottawa Research & Development Centre", res[7]["content"])
+        self.assertFalse(e.events(sid, ("loop_guard",)))
+
+    def test_redrawn_twins_are_not_guessed(self):
+        """重画过、又有重名的：认不出是哪一个，照旧说"页面已经变了"，不去猜。"""
+        script = [call("browser_open", {"url": self.site.url("/twins")}),
+                  lambda m, t: dict(call("browser_do", {"action": "click", "ref": ref(m, "删除记录")}), delay=0.8),
+                  call("browser_look", {}),
+                  {"content": "好"}]
+        e = self.benv(script)
+        sid = self.run_session(e)
+        res = e.results(sid)
+        self.assertIn("页面已经变了，先用 browser_look 看一下", res[1]["content"])
+        self.assertNotIn("点了第", res[2]["content"])
+
+    def test_unknown_ref_says_so(self):
+        """编号不在最近那份页面概况里：说清楚是编号的事，不说"页面已经变了"（那句话会让模型一直重看同一页）。"""
+        script = [call("browser_open", {"url": self.site.url("/form")}),
+                  call("browser_do", {"action": "click", "ref": "e777"}),
+                  {"content": "好"}]
+        e = self.benv(script)
+        sid = self.run_session(e)
+        res = e.results(sid)
+        self.assertFalse(res[1]["ok"])
+        self.assertIn("最近一次的页面概况里没有编号 e777", res[1]["content"])
+        self.assertNotIn("页面已经变了", res[1]["content"])
+
+    def test_other_tools_spelling(self):
+        """模型按 Playwright 的习惯写 fill / value：换成我们的写法照常执行；真不认识的参数，说清楚能用哪几个。"""
+        url = self.site.url("/form")
+        script = [call("browser_open", {"url": url}),
+                  do(lambda m: {"action": "fill", "ref": ref(m, "事由"), "value": "去上海出差", "element": "事由输入框"}),
+                  do(lambda m: {"action": "type", "ref": ref(m, "金额"), "text": "1", "speed": "fast"}),
+                  {"content": "好了"}]
+        e = self.benv(script)
+        sid = self.run_session(e)
+        res = e.results(sid)
+        self.assertTrue(res[1]["ok"], res[1]["content"][:200])
+        self.assertIn("去上海出差", res[1]["content"])
+        args = [ev["payload"]["tool_calls"][0]["arguments"] for ev in e.events(sid, ("assistant_message",)) if ev["payload"].get("tool_calls")]
+        self.assertEqual(args[1]["action"], "type")
+        self.assertEqual(args[1]["text"], "去上海出差")
+        self.assertNotIn("value", args[1])
+        self.assertFalse(res[2]["ok"])
+        self.assertIn("不认识的参数 speed", res[2]["content"])
+        self.assertIn("能用的参数只有：action、ref、text、submit", res[2]["content"])
+
     # ---- 走完整一轮 ----
     def test_full_round(self):
         url = self.site.url("/form")
@@ -332,7 +469,8 @@ class Browser(Case):
         self.assertLessEqual(pageview.tokens(r[2]["content"]), pageview.budget(16384) + 20)
 
     # ---- 安全 ----
-    def test_password_and_captcha_refused(self):
+    def test_password_and_captcha_go_to_user(self):
+        """密码、验证码不代填。版本 18 起先请用户在面板里自己输（和人机验证同一条路）；同一页已经请过一次，就照旧报错让模型自己去问。"""
         box = {}
 
         def pw(m):
@@ -340,15 +478,52 @@ class Browser(Case):
             return {"action": "type", "ref": ref(m, "密码"), "text": "secret"}
         e = self.benv([call("browser_open", {"url": self.site.url("/login")}), do(pw),
                        do(lambda m: {"action": "type", "ref": box["captcha"], "text": "1234"}),
+                       call("browser_look", {}),
+                       do(lambda m: {"action": "type", "ref": ref(m, "验证码"), "text": "1234"}),
                        {"content": "需要你自己输"}])
-        sid = self.run_session(e)
+        sid = e.start("登录")
+        self.assertTrue(wait_until(lambda: e.events(sid, ("question",)), 30))
+        q = e.events(sid, ("question",))[-1]["payload"]
+        self.assertEqual((q["kind"], q["what"]), ("human_check", "password"))
+        self.assertIn("密码只能由你自己输", q["question"])
+        self.assertEqual(e.status(sid), "waiting_input")
+        card = e.events(sid, ("question",))[-1]
+        self.assertTrue(e.rt.answer_handoff(sid, card["seq"], q["call_id"], "做不了，换个办法"))
+        self.assertTrue(e.rt.wait_idle(sid, 30))
         r = e.results(sid)
-        self.assertFalse(r[1]["ok"])
-        self.assertIn("密码要由用户自己输入", r[1]["content"])
+        self.assertTrue(r[1]["ok"])
+        self.assertIn("【输入密码】用户说：做不了，换个办法", r[1]["content"])
+        self.assertIn("不要自己去做", r[1]["content"])
         self.assertFalse(r[2]["ok"])
-        self.assertIn("验证码要由用户自己", r[2]["content"])
+        self.assertIn("页面已经变了", r[2]["content"])
+        self.assertTrue(r[3]["ok"])
+        self.assertFalse(r[4]["ok"])                                   # 交还后重新读回的同一页：仍不能代填
+        self.assertIn("验证码要由用户自己", r[4]["content"])
+        self.assertEqual(len(e.events(sid, ("question",))), 1)
         acts = e.rt.store.actions(sid)
-        self.assertEqual([a["risk"] for a in acts[1:]], ["none", "none"])
+        self.assertEqual([a["risk"] for a in acts[1:]], ["none", "none", "read", "none"])
+        # 没有往密码框里填任何东西
+        self.assertEqual(e.rt.browser.call(lambda d: d.tabs[0]["page"].input_value("input[name=pw]"), 10), "")
+
+    def test_password_done_by_employee_card(self):
+        """员工在原卡交还后，模型才能拿到登录后的页面。"""
+        e = self.benv([call("browser_open", {"url": self.site.url("/login")}),
+                       do(lambda m: {"action": "type", "ref": ref(m, "密码"), "text": "secret"}),
+                       {"content": "登录好了，看到报销记录"}])
+        sid = e.start("登录 OA")
+        self.assertTrue(wait_until(lambda: e.events(sid, ("question",)), 30))
+        e.rt.browser.user_nav(sid, "go", self.site.url("/table"))      # 用户登录成功后页面跳走了
+        q = e.events(sid, ("question",))[-1]
+        self.assertTrue(e.rt.answer_handoff(sid, q["seq"], q["payload"]["call_id"], "我做完了，继续"))
+        self.assertTrue(e.rt.wait_idle(sid, 8))
+        a = e.events(sid, ("answer",))[-1]["payload"]
+        self.assertEqual(a["source"], "card")
+        r = e.results(sid)[1]
+        self.assertTrue(r["ok"])
+        self.assertIn("【输入密码】用户已在原卡交还网页", r["content"])
+        self.assertIn("不要再去填那个框", r["content"])
+        self.assertIn("报销记录", r["content"])
+        self.assertEqual(e.status(sid), "done")
 
     def test_own_ui_never(self):
         from agent.server import make_server
@@ -456,7 +631,7 @@ class Browser(Case):
         sid = self.run_session(e)
         r = e.results(sid)
         self.assertIn("新按钮", r[1]["content"])
-        self.assertIn("页面已经变了，先用 browser_look 看一下", r[2]["content"])
+        self.assertIn("最近一次的页面概况里没有编号 %s" % self.old, r[2]["content"])       # 旧编号：说清楚，不让它反复重看
         self.assertIn("需要 ref", r[3]["content"])
         self.assertIn("需要 text", r[4]["content"])
 

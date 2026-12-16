@@ -6,10 +6,58 @@ import os
 # · skill 技能（存成技能会影响以后所有同类任务：任何批准模式下都问，只有用户把工具设成"总是允许"才放行）
 # · web 网页操作（每步都问时问，自动、全放行直接做）· submit 提交（每步都问、自动都问，全放行直接做）
 # · read_outside 读当前文件夹以外的文件（每步都问、自动都问，全放行直接读；存密码、密钥的地方任何方式都不读，见 is_secret）
+# · own_submit 在你自己的 Chrome 里提交（版本 30）：任何批准方式下都问，也不给"以后都允许"
 RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": "覆盖", "delete": "删除",
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
-              "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件"}
+              "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
+              "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件",
+              "write_outside": "存到文件夹外面", "native_input": "操作当前桌面控件"}
+# · write_outside 把工作区里的文件另存一份到工作区以外（版本 34，save_copy）：每步都问、自动都问，全放行直接存。
+#   只能存到放文档的地方，见 outside_target
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
+WINDOWS = os.name == "nt"
+
+
+# 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
+# original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
+# 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
+ALWAYS_ASK = ("delete", "own_submit", "original", "native_input")
+
+
+def always_asks(risk):
+    return risk in ALWAYS_ASK
+
+
+# 派出去的助手（子代理）不能停下来问人（版本 31）。以前是"它只有只读工具，一律放行"，但联网搜索、读网页、搜 GitHub
+# 也在它能用的工具里：主对话做要先问的事，换成派助手去做就不问了。现在：只读的照旧直接做；其余按主对话的规矩判，
+# 主对话要先问的，助手不做，把原因告诉模型。
+SUB_FREE = ("none", "read")
+SUB_REFUSE_TEXT = "未执行：这一步要先问用户（%s），派出去的助手不能问。让主对话自己做这一步，或者换不用批准的办法。"
+
+
+def sub_decide(risk, mode="auto", setting=None):
+    """子代理的一步：allow | deny | refuse（不做，把 SUB_REFUSE_TEXT 告诉模型）。"""
+    if setting == "deny":
+        return "deny"
+    if setting == "ask":
+        return "refuse"
+    if risk in SUB_FREE:
+        return "allow"
+    return "allow" if decide(risk, mode, setting) == "allow" else "refuse"
+
+
+def sub_refuse_text(risk):
+    return SUB_REFUSE_TEXT % RISK_LABEL.get(risk, risk)
+
+
+def drifted(risk_then, risk_now, mode="auto", setting=None):
+    """批准（或自动放行）之后、动手之前，这一步的级别变了，而且现在这一级是要先问的 → True（不做，让模型重新发，重新走批准）。
+    例：同一条回复里先打开网页、再点一个编号——判定时还没有这个网页，动手时那个编号是"提交"按钮。"""
+    return risk_now != risk_then and decide(risk_now, mode, setting) != "allow"
+
+
+def setting_allows(setting, risk):
+    return setting == "allow" or (setting == "allow_inside" and risk == "read")
 
 
 def decide(risk, mode="auto", setting=None):
@@ -18,9 +66,9 @@ def decide(risk, mode="auto", setting=None):
         return "deny"
     if risk == "skill":
         return "allow" if setting == "allow" else "ask"
-    if risk == "delete":
+    if risk in ALWAYS_ASK:
         return "ask"
-    if setting == "allow":
+    if setting_allows(setting, risk):
         return "allow"
     if setting == "ask":
         return "ask"
@@ -85,10 +133,56 @@ class PathError(Exception):
     pass
 
 
+def check_windows_path(path):
+    """在查询文件系统前检查模型给的路径。Windows 3.11 环境没有 os.path.isreserved。允许常规 UNC 共享。"""
+    raw = path.replace("\\", "/")
+    if raw.startswith(("//./", "//?/", "/??/")):
+        raise PathError("不能操作设备路径，请指定普通文件或目录")
+    if len(raw) > 1 and raw[1] == ":" and raw[0].isascii() and raw[0].isalpha():
+        if raw[2:3] != "/":
+            raise PathError("请写完整盘符路径或工作区相对路径")
+        raw = raw[2:]
+    for name in raw.split("/"):
+        if name in ("", ".", ".."):
+            continue
+        if name.endswith((" ", ".")) or any(c in ':*?"<>|' or ord(c) < 32 for c in name):
+            raise PathError("Windows 文件名含有保留字符或数据流，请指定普通文件或目录")
+        stem = name.partition(".")[0].rstrip(" ").upper()
+        if stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or (
+                len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3] in "0123456789¹²³"):
+            raise PathError("不能把 Windows 设备名称作为文件名")
+
+
+def new_folder_path(parent, name, home):
+    """校验一个新目录名。界面显式选择上级，工具先用 resolve 限定在当前工作区。"""
+    if (not isinstance(name, str) or not name.strip() or name != name.strip() or len(name) > 255
+            or name in (".", "..") or "/" in name or "\\" in name or name.casefold() == INTERNAL_DIR):
+        raise PathError("请填写一个文件夹名称，不要包含路径、首尾空格或保留目录名。")
+    check_windows_path(name)  # 项目可能在 Windows 和 macOS 之间拷贝
+    if not isinstance(parent, str) or not parent.strip() or "\0" in parent:
+        raise PathError("请先选择上级文件夹。")
+    parent = os.path.expanduser(parent)
+    if WINDOWS:
+        check_windows_path(parent)
+    if not os.path.isabs(parent) or (WINDOWS and not os.path.splitdrive(parent)[0]):
+        raise PathError("上级文件夹需要完整路径。")
+    parent = os.path.realpath(parent)
+    if not os.path.isdir(parent):
+        raise PathError("上级文件夹不存在或无法访问，请重新选择。")
+    dest = os.path.join(parent, name)  # 末段不 realpath，已有链接也必须被 mkdir 拒绝
+    rel = _parts_under(parent, os.path.realpath(home))
+    if (is_secret(parent) or is_secret(dest) or INTERNAL_DIR in parent.replace("\\", "/").casefold().split("/")
+            or (rel is not None and (not rel or rel[0] != "files"))):
+        raise PathError("不能在凭据或程序数据目录内创建文件夹，请换一个位置。")
+    return dest
+
+
 def resolve(root, rel, write=False):
     """把模型给的路径解析成工作区内的绝对路径。符号链接和 .. 逃逸会被拒绝。"""
     if not isinstance(rel, str) or not rel.strip():
         raise PathError("路径不能为空")
+    if WINDOWS:
+        check_windows_path(rel)
     rel = rel.strip().replace("\\", "/")
     realroot = os.path.realpath(root)
     cand = rel if os.path.isabs(rel) else os.path.join(realroot, rel)
@@ -100,10 +194,125 @@ def resolve(root, rel, write=False):
     if not inside:
         raise PathError("路径在工作区之外：%s" % rel)
     parts = os.path.relpath(real, realroot).replace("\\", "/").split("/")
-    if write and parts and parts[0] == INTERNAL_DIR:
+    if write and parts and parts[0].casefold() == INTERNAL_DIR:
         raise PathError("不能改动 %s 目录" % INTERNAL_DIR)
     return real
 
 
+# ---------------- 另存到工作区以外（版本 34，save_copy） ----------------
+# 新建、修改都在工作区里做（留旧版本、成品登记、预览都靠它）；做好的文件可以另存一份到外面。
+# 能存到的只是"放文档的地方"。不能存的：存密码的地方、程序放设置的地方（AppData、~/Library、点开头的目录——
+# Windows 的"启动"文件夹就在 AppData 里，往里放一个脚本下次开机就会运行）、系统目录、本程序自己的目录；
+# 程序和脚本类的文件；「资料不外传」开着时，个人网盘的同步文件夹（存进去就传到公司外面了）。
+EXEC_EXT = {".exe", ".com", ".scr", ".pif", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+            ".msi", ".msp", ".dll", ".sys", ".cpl", ".lnk", ".url", ".reg", ".inf", ".jar", ".sh", ".command", ".app", ".scpt",
+            ".workflow", ".desktop", ".py", ".pyw"}
+SETTINGS_PARTS = ("appdata", "library", "application data", "local settings")
+CLOUD_PARTS = ("onedrive", "dropbox", "google drive", "googledrive", "my drive", "icloud drive", "iclouddrive", "mobile documents",
+               "baidusyncdisk", "baidunetdiskworkspace", "nutstore", "nutstore files", "我的坚果云", "weiyundisk", "box", "box sync")
+WIN_SYSTEM_PARTS = ("windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information",
+                    "recovery", "perflogs", "boot", "efi", "msocache", "config.msi", "documents and settings", "users")
+KNOWN_FOLDERS = {"桌面": ("Desktop", "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"),
+                 "文档": ("Documents", "FDD39AD0-238F-46AF-ADB4-6C85480369C7"),
+                 "下载": ("Downloads", "374DE290-123F-4565-9164-39C4925E467B")}
+
+
+def known_folder(name):
+    """"桌面""文档""下载"在这台电脑上的真实位置。Windows 上问系统（公司电脑常把桌面挪到 OneDrive 里，~/Desktop 不一定对）；
+    问不到、别的系统：主目录下的 Desktop / Documents / Downloads。"""
+    en, guid = KNOWN_FOLDERS[name]
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import uuid
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+            u = uuid.UUID(guid)
+            g = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+            out = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(out)) == 0 and out.value:
+                p = out.value
+                ctypes.windll.ole32.CoTaskMemFree(out)
+                return p
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), en)
+
+
+def expand_known(raw):
+    """模型给的目标：开头是 桌面 / 文档 / 下载（或 Desktop / Documents / Downloads）的换成真实位置；~ 开头的换成主目录。"""
+    raw = (raw or "").strip().replace("\\", "/")
+    head, _, tail = raw.partition("/")
+    for name, (en, _) in KNOWN_FOLDERS.items():
+        if head == name:
+            return os.path.join(known_folder(name), tail) if tail else known_folder(name)
+        if raw.rstrip("/") == "~/" + en or raw.startswith("~/" + en + "/"):
+            tail = raw[len("~/" + en):].strip("/")
+            return os.path.join(known_folder(name), tail) if tail else known_folder(name)
+    return expand(raw)
+
+
+def _parts_under(real, base):
+    """real 在 base 里面时，返回它相对 base 的各级名字（小写）；不在返回 None。"""
+    try:
+        r, b = os.path.normcase(real), os.path.normcase(base)
+        if os.path.commonpath([b, r]) != b:
+            return None
+    except ValueError:
+        return None
+    rel = os.path.relpath(r, b)
+    return [] if rel == "." else [x.lower() for x in rel.replace("\\", "/").split("/")]
+
+
+def outside_target(real, own_dirs=(), keep_inside=True):
+    """另存到工作区以外的这个位置（已经化成真实路径）行不行。行 → None；不行 → 一句原因（给模型和用户看）。"""
+    name = os.path.basename(real)
+    if os.path.splitext(name)[1].lower() in EXEC_EXT:
+        return "程序、脚本、快捷方式这类文件不能存到工作区外面。"
+    if is_secret(real, own_dirs):
+        return "那是存放密码、密钥或本程序自己数据的地方，不能往里存文件。"
+    for d in own_dirs:
+        if d and _parts_under(real, os.path.realpath(d)) is not None:
+            return "那是本程序自己的目录，不能往里存文件。"
+    home = os.path.realpath(os.path.expanduser("~"))
+    parts = _parts_under(real, home)
+    cloud = "那是网盘的同步文件夹（%s），存进去会传到公司外面；「资料不外传」开着，所以不存。换一个本机的文件夹。"
+    if parts is not None:
+        folders = parts[:-1]
+        if any(p.startswith(".") for p in folders) or (folders and folders[0] in SETTINGS_PARTS):
+            return "那是程序放设置的地方，不能往里存文件。存到桌面、文档、下载这类文件夹。"
+        hit = next((p for p in folders if p in CLOUD_PARTS), None) if keep_inside else None
+        return cloud % hit if hit else None
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(real)
+        top = [x.lower() for x in rest.replace("\\", "/").strip("/").split("/") if x]
+        sysdrive = (os.environ.get("SystemDrive") or "C:").lower()
+        if drive.lower() == sysdrive and (len(top) < 2 or top[0] in WIN_SYSTEM_PARTS):
+            return "那是系统的地方，不能往里存文件。存到桌面、文档、下载，或者别的盘。"
+        if top and top[0] in ("$recycle.bin", "system volume information"):
+            return "那是系统的地方，不能往里存文件。"
+        hit = next((p for p in top[:-1] if p in CLOUD_PARTS), None) if keep_inside else None
+        return cloud % hit if hit else None
+    for base in ("/Volumes", "/mnt", "/media", "/run/media"):
+        sub = _parts_under(real, base)
+        if sub is not None and len(sub) >= 2:
+            return None                       # 外接的盘、挂上来的共享盘
+    return "只能存到你自己的文件夹（桌面、文档、下载等）或者外接的盘里。"
+
+
 def relpath(root, path):
-    return os.path.relpath(path, os.path.realpath(root)).replace("\\", "/")
+    """path 相对工作区的写法，分隔符一律用正斜杠（给模型和界面看的）。
+    两边都先化成真实路径再算：工作区的路径里有符号链接（macOS 的 /tmp、/var）、Windows 的短文件名（RUNNER~1）时，
+    只化一边会算出一串 ../../ 来（版本 32 在 Windows 上第一次跑测试时发现）。"""
+    return os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace("\\", "/")
+
+
+def workspace_relpath(root, path):
+    """显示已授权的读取位置。工作区外或 Windows 跨盘、跨共享目录时返回 None，不在这里授予权限。"""
+    try:
+        rel = relpath(root, path)
+    except ValueError:
+        return None
+    return None if rel == ".." or rel.startswith("../") or os.path.isabs(rel) else rel

@@ -74,6 +74,9 @@ def pick_folder(timeout=TIMEOUT):
     kw = {}
     if sys.platform == "win32":
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if os.path.basename(cmd[0]).lower().startswith("powershell"):
+            from .instance import ps_env        # 从 PowerShell 7 的窗口里启动时，自带的 powershell 要去掉 PSModulePath
+            kw["env"] = ps_env()
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout, **kw)

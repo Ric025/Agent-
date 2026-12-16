@@ -22,6 +22,55 @@ class ToolCase(Case):
 
 
 class Files(ToolCase):
+    def test_staged_document_is_not_a_batch_input(self):
+        from unittest.mock import patch
+        from agent import versions
+        user_file = ".agent-abcdefgh.txt"
+        self.e.write(user_file, "批次标识 001")
+        install = versions.install
+        seen = []
+
+        def check(tmp, *args, **kwargs):
+            seen.append(os.path.basename(tmp))
+            names = [i["name"] for i in self.run_tool("list_dir")["items"]]
+            self.assertEqual(names, [user_file])
+            self.assertEqual(self.run_tool("search_files", query=".agent-")["name_matches"], [user_file])
+            hits = self.run_tool("search_files", query="批次标识")["content_matches"]
+            self.assertEqual([h["file"] for h in hits], [user_file])
+            return install(tmp, *args, **kwargs)
+
+        with patch.object(versions, "install", check):
+            self.run_tool("write_file", path="成品.txt", content="批次标识 002")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(self.e.read("成品.txt"), "批次标识 002")
+        self.e.write(seen[0], "员工新建")
+        self.assertIn(seen[0], self.run_tool("search_files", query=".agent-")["name_matches"])
+        self.assertEqual(self.e.read(user_file), "批次标识 001")
+        self.assertFalse(self.ctx.store.q("SELECT key FROM meta WHERE key LIKE 'document_stage:%'"))
+
+    def test_replaced_stage_path_is_visible_after_interruption(self):
+        from agent.tools import fs
+        name = ".agent-example.txt"
+        self.e.write(name, "待交付")
+        path = self.p(name)
+        self.ctx.store.meta_set(fs._stage_key(path), fs._stage_identity(path, False))
+        self.assertFalse(self.run_tool("list_dir")["items"])
+        self.assertFalse(self.run_tool("search_files", query="待交付")["content_matches"])
+        self.e.write("普通文件.txt", "员工文本")
+        os.replace(self.p("普通文件.txt"), path)
+        self.assertEqual([i["name"] for i in self.run_tool("list_dir")["items"]], [name])
+        self.assertEqual(self.run_tool("search_files", query="员工文本")["content_matches"][0]["file"], name)
+        self.assertEqual(self.e.read(name), "员工文本")
+
+    def test_aborted_stage_does_not_hide_any_future_file(self):
+        from agent.tools import fs
+        def interrupted(_):
+            raise RuntimeError("停止")
+        with self.assertRaisesRegex(RuntimeError, "停止"):
+            fs.save_document(self.ctx, self.p("未生成.txt"), interrupted, "")
+        self.assertFalse(self.ctx.store.q("SELECT key FROM meta WHERE key LIKE 'document_stage:%'"))
+        self.assertFalse(self.run_tool("list_dir")["items"])
+
     def test_write_read_edit_versions(self):
         r = self.run_tool("write_file", path="报告/q3.md", content="收入 100 万\n利润 10 万\n")
         self.assertEqual((r["version"], r["previous_saved_as"]), (1, None))
@@ -56,7 +105,7 @@ class Files(ToolCase):
             self.run_tool("write_file", path=".agent/x.txt", content="x")
 
     def test_list_search_move_delete(self):
-        self.e.write("a/一.txt", "订单号 SO-001 已发货")
+        self.e.write("a/一.txt", "订单号 SO-001 已发货", own=True)
         self.e.write("a/二.csv", "单号,金额\nSO-002,5\n")
         self.e.write(".agent/hidden.txt", "内部")
         r = self.run_tool("list_dir", path=".")
@@ -74,6 +123,28 @@ class Files(ToolCase):
 
 
 class Office(ToolCase):
+    def test_office_previous_versions_can_be_read_and_compared_but_not_overwritten(self):
+        from pathlib import Path
+        from agent import doctext
+        for ver in ("第一版", "第二版"):
+            word = self.run_tool("write_docx", path="项目/报告.docx", markdown="# 项目\n" + ver)
+            excel = self.run_tool("write_xlsx", path="项目/明细.xlsx", sheets=[
+                {"name": "记录", "rows": [["工号", "版本", "待算"], ["001", ver, "=1+2"]]}])
+        paths = [v["previous_saved_as"] for v in (word, excel)]
+        for old in paths:
+            with self.subTest(old=old):
+                self.assertIn("第一版", self.run_tool("read_file", path=old)["text"])
+                self.assertIn("第一版", doctext.read(Path(self.p(old))).text)
+                with self.assertRaises(PathError):
+                    self.run_tool("write_file", path=old, content="改坏")
+                self.assertEqual(doctext.read_extension(self.p(os.path.basename(old))), os.path.splitext(old)[1])
+                self.assertEqual(doctext.split_view(old + "#图1"), (old, "pic", [1]))
+                self.assertIsNone(doctext.split_view(os.path.basename(old) + "#图1")[1])
+        diff = self.run_tool("excel_diff", path_a=paths[1], path_b="项目/明细.xlsx", output_path="对照.xlsx",
+                             key_a=["工号"], key_b=["工号"])
+        self.assertEqual((diff["matched_keys"], diff["diff_cells"], diff["unverified_cells"]), (1, 1, 2))
+        self.assertEqual((diff["samples"][0]["a"], diff["samples"][0]["b"]), ("第一版", "第二版"))
+
     def _xlsx(self, rel, rows, sheet="Sheet1"):
         import openpyxl
         wb = openpyxl.Workbook()
@@ -116,6 +187,51 @@ class Office(ToolCase):
         r = self.run_tool("excel_read", path="t.xlsx", sheet="Sheet1", start=2, limit=5)
         self.assertEqual(r["records"], [{"姓名": "李四", "金额": "2"}])
 
+    def test_duplicate_and_blank_columns_keep_all_values(self):
+        headers = ["编号", "金额", "金额", "", "金额（第3列）", None]
+        values = ["A-1", "12", "15", "折扣", "17", "备注"]
+        self._xlsx("重复.xlsx", [headers, values])
+        preview = self.run_tool("excel_inspect", path="重复.xlsx")["sheets"][0]
+        page = self.run_tool("excel_read", path="重复.xlsx", sheet="Sheet1")
+        self.assertEqual(len(set(page["columns"])), len(values))
+        self.assertTrue(all(page["columns"]))
+        self.assertEqual(preview["columns"], page["columns"])
+        self.assertEqual(preview["sample"], [values])
+        self.assertEqual(list(page["records"][0].values()), values)
+        self.assertEqual(page["original_columns"], [name or "" for name in headers])
+
+    def test_large_sheet_slice_has_correct_next_record_and_empty_rows(self):
+        self._xlsx("长.xlsx", [["ID"], [None], [" "]] + [[i] for i in range(1, 2504)])
+        result = self.run_tool("excel_inspect", path="长.xlsx")["sheets"][0]
+        self.assertEqual(result["rows"], 2503)
+        self.assertEqual(result["sample"], [["1"], ["2"], ["3"]])
+        self.assertEqual(result["next_start"], 4)
+        page = self.run_tool("excel_read", path="长.xlsx", sheet="Sheet1", start=2498, limit=5)
+        self.assertEqual(page["total_rows"], 2503)
+        self.assertEqual(page["next_start"], 2503)
+        self.assertEqual(page["records"][-1], {"ID": "2502"})
+        tail = self.run_tool("excel_read", path="长.xlsx", sheet="Sheet1", start=2503)
+        self.assertEqual(tail["records"], [{"ID": "2503"}])
+        self.assertNotIn("next_start", tail)
+
+    def test_inspect_closes_book_after_xml_error(self):
+        from unittest.mock import MagicMock, patch
+        book = MagicMock()
+        sheet = MagicMock()
+        sheet.iter_rows.side_effect = ValueError("cannot decode")
+        book.worksheets = [sheet]
+        # 保留真实的路径和版本检查，只在打开工作簿的位置模拟解析失败。
+        self.e.write("f.xlsx", "测试替身")
+        for tool, args in (("excel_inspect", {}), ("excel_read", {"sheet": "明细"})):
+            book.reset_mock()
+            book.sheetnames = ["明细"]
+            book.__getitem__.return_value = sheet
+            with self.subTest(tool=tool), patch("openpyxl.load_workbook", return_value=book) as load, \
+                    self.assertRaisesRegex(ValueError, "cannot decode"):
+                self.run_tool(tool, path="f.xlsx", **args)
+            self.assertTrue(load.call_args.kwargs["read_only"])
+            book.close.assert_called_once()
+
     def test_write_xlsx_formula(self):
         import openpyxl
         r = self.run_tool("write_xlsx", path="汇总.xlsx", sheets=[{"name": "合计", "rows": [["a", "b", "和"], [1, 2, "=A2+B2"]]}])
@@ -139,6 +255,41 @@ class Office(ToolCase):
         self.assertEqual(len(d.tables), 1)
         self.assertEqual(d.tables[0].cell(2, 1).text, "80")
         self.assertEqual(r["version"], 1)
+
+    def test_docx_emphasis_preserves_literal_stars(self):
+        import docx
+        md = ("*数据来源：台账。* **加粗**，*待确认*。\n"
+              "A*B*C、4 * 2 * 1、*.pdf 和 *.txt、*未闭合\n"
+              "|项目|结果|\n|---|---|\n|抽查|*已核对*|")
+        self.run_tool("write_docx", path="说明.docx", markdown=md)
+        doc = docx.Document(self.p("说明.docx"))
+        p = doc.paragraphs[0]
+        self.assertEqual(p.text, "数据来源：台账。 加粗，待确认。")
+        self.assertEqual([run.text for run in p.runs if run.italic], ["数据来源：台账。", "待确认"])
+        self.assertEqual([run.text for run in p.runs if run.bold], ["加粗"])
+        self.assertEqual(doc.paragraphs[1].text, md.splitlines()[1])
+        runs = doc.tables[0].cell(1, 1).paragraphs[0].runs
+        self.assertEqual([run.text for run in runs if run.italic], ["已核对"])
+
+    def test_docx_lists_do_not_number_across_headings_or_tables(self):
+        import docx
+        md = ("# 简报\n## 风险\n1. **甲**\n2. 乙\n## 建议\n1. 丙\n\n2. 丁\n"
+              "|栏|值|\n|---|---|\n|A|1|\n4) 戊\n5) 己")
+        self.run_tool("write_docx", path="建议.docx", markdown=md)
+        book = docx.Document(self.p("建议.docx"))
+        items = [p for p in book.paragraphs if p.style.name == "List Number"]
+        self.assertEqual([p.text for p in items], list("甲乙丙丁戊己"))
+        self.assertTrue(items[0].runs[0].bold)
+        nums = book.part.numbering_part.element
+        groups = []
+        for p in items:
+            props = p._p.pPr.numPr
+            self.assertIsNotNone(props, "每列序号需要独立的 Word 编号定义")
+            groups.append(props.numId.val)
+        self.assertEqual(groups[::2], groups[1::2])
+        self.assertEqual(len(set(groups)), 3)
+        starts = [nums.num_having_numId(i).lvlOverride_lst[0].startOverride.val for i in groups[::2]]
+        self.assertEqual(starts, [1, 1, 4])
 
     def test_write_pptx(self):
         import pptx
@@ -204,11 +355,16 @@ class Misc(ToolCase):
         with self.assertRaises(ToolError):
             self.run_tool("skill_load", name="没有的技能")
 
-    def test_web_hidden_by_default(self):
+    def test_web_fetch_follows_web_switch(self):
+        """版本 29：读网页和联网搜索跟着同一个"允许联网"开关（默认开），不再要文件夹的网络设成开放。"""
         from agent.tools import available
         names = [t.name for t in available(self.ctx)]
-        self.assertNotIn("web_fetch", names)
+        self.assertIn("web_fetch", names)
         self.assertIn("read_file", names)
+        self.ctx.cfg.update({"web": {"enabled": False}})
+        names = [t.name for t in available(self.ctx)]
+        self.assertNotIn("web_fetch", names)
+        self.assertNotIn("web_search", names)
 
 
 if __name__ == "__main__":

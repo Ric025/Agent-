@@ -13,6 +13,15 @@ def _has_image(messages):
     return False
 
 
+def _count_images(messages):
+    n = 0
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+    return n
+
+
 def _text(messages):
     out = []
     for m in messages or []:
@@ -26,12 +35,19 @@ def _text(messages):
 
 class FakeOpenAI:
     def __init__(self, name, model="m", tools=True, vision=False, point="", max_len=32768, reply=None,
-                 vision_lies=False, fail_chat=0):
+                 vision_lies=False, fail_chat=0, limit_tokens=None, limit_chars=None, limit_style="openai", native=None):
         self.name, self.model = name, model
+        # 版本 22：装不下。正常对话里消息文字超过 limit_chars 个字符就回 400，报上限 limit_tokens（按 limit_style 的说法）
+        self.limit_tokens, self.limit_chars, self.limit_style = limit_tokens, limit_chars, limit_style
+        self.native = native or {}          # 本地推理服务自己的接口：{"/props": {...}, "/api/ps": {...}}
+        self.overflows = 0
+        self.extra_models = []              # 这台服务上还有哪些别的模型（版本 23：/模型 现取列表）
         self.tools, self.vision, self.point, self.max_len = tools, vision, point, max_len
         self.vision_lies = vision_lies        # 探测时答得出颜色，真用图时却回 400
         self.fail_chat = fail_chat            # 正常对话请求回 500 的次数（模拟出错）
         self.reply = reply or ("来自%s的回答" % name)
+        self.max_images = None                # 一次请求最多收几张图（版本 34）：多了回 400 "At most N image(s) ..."
+        self.image_fail = ""                  # 带图的对话请求回这句 400（"图片太大"这类和看不看得了图无关的错）
         self.requests = []
         self.down = False
         self.lock = threading.Lock()
@@ -45,16 +61,27 @@ class FakeOpenAI:
                 body = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
+                if code in (429, 503) and getattr(fake, "retry_after", None) is not None:
+                    self.send_header("Retry-After", str(fake.retry_after))
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self):
+                if getattr(fake, "seen_auth", None) is not None:
+                    fake.seen_auth.append(self.headers.get("Authorization"))
                 if fake.down:
                     self.send(503, {"error": "down"})
                     return
-                if self.path.endswith("/models"):
-                    self.send(200, {"data": [{"id": fake.model, "max_model_len": fake.max_len}]})
+                if self.path in fake.native:
+                    self.send(200, fake.native[self.path])
+                elif self.path.endswith("/v1/models"):
+                    entry = {"id": fake.model}
+                    if isinstance(fake.max_len, dict):
+                        entry.update(fake.max_len)             # 别的报法，例如 {"context_length": 8192}
+                    elif fake.max_len:
+                        entry["max_model_len"] = fake.max_len
+                    self.send(200, {"data": [entry] + [dict(entry, id=x) for x in fake.extra_models]})
                 else:
                     self.send(404, {})
 
@@ -74,14 +101,23 @@ class FakeOpenAI:
                     chunks = []
                     if msg.get("content"):
                         chunks.append({"choices": [{"index": 0, "delta": {"content": msg["content"]}}]})
+                    for fragment in msg.get("_fragments", []):
+                        chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": fragment}}]})
                     for i, tc in enumerate(msg.get("tool_calls") or []):
                         chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [dict(tc, index=i)]}}]})
-                    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                   "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
-                    raw = "".join("data: %s\n\n" % json.dumps(c, ensure_ascii=False) for c in chunks) + "data: [DONE]\n\n"
+                    if msg.get("_usage_only"):
+                        chunks.append({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}})
+                    end = msg.get("_finish", "stop")
+                    if end is not None:
+                        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": end}],
+                                       "usage": msg.get("_usage", {"prompt_tokens": 1, "completion_tokens": 1})})
+                    raw = "".join("data: %s\n\n" % json.dumps(c, ensure_ascii=False) for c in chunks)
+                    if msg.get("_done", True):
+                        raw += "data: [DONE]\n\n"
                     self.send(200, raw=raw.encode("utf-8"), ctype="text/event-stream")
                 else:
-                    self.send(200, {"choices": [{"index": 0, "message": msg, "finish_reason": "stop"}], "usage": {}})
+                    self.send(200, {"choices": [{"index": 0, "message": msg,
+                                                "finish_reason": msg.get("_finish", "stop")}], "usage": {}})
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
@@ -101,6 +137,10 @@ class FakeOpenAI:
         probing = not body.get("stream")
         if img and (not self.vision or (self.vision_lies and not probing)):
             return 400, "The model %s is not a multimodal model" % self.model
+        if img and not probing and self.image_fail:
+            return 400, self.image_fail
+        if img and not probing and self.max_images is not None and _count_images(msgs) > self.max_images:
+            return 400, "At most %d image(s) may be provided in one request." % self.max_images
         if img and "什么颜色" in text:
             return 200, {"role": "assistant", "content": "红色"}
         if img and "中心点的坐标" in text:
@@ -110,6 +150,16 @@ class FakeOpenAI:
                 return 200, {"role": "assistant", "content": "现在是下午三点"}
             return 200, {"role": "assistant", "content": None, "tool_calls": [
                 {"id": "t1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]}
+        said = _text([m for m in msgs if m.get("role") != "system"])      # 系统提示不算，只看对话有多长
+        if self.limit_chars and not probing and len(said) > self.limit_chars:
+            self.overflows += 1
+            n = self.limit_tokens
+            if self.limit_style == "llamacpp":
+                return 400, "the request exceeds the available context size (%d tokens), try increasing it" % n
+            if self.limit_style == "plain":
+                return 400, "prompt is too long"
+            return 400, ("This model's maximum context length is %d tokens. However, you requested %d tokens "
+                         "(%d in the messages, 4096 in the completion)." % (n, n + 5000, n + 904))
         if self.fail_chat > 0:
             self.fail_chat -= 1
             return 500, "boom"

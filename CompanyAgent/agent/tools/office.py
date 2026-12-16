@@ -1,10 +1,13 @@
 """Office 文档工具。数字由程序算，模型只负责说要比什么、要写什么。"""
 from __future__ import annotations
-import os, re
+import json, math, os, re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
+from itertools import zip_longest
 from . import tool, S, I, A, O, ToolError
-from .. import policy
-from .fs import backup, publish, write_risk, read_risk
+from .. import cancellation, policy
+from ..doctext import ExcelValues, UnverifiedCell
+from .fs import save_document, write_risk, read_risk, checked_read, local_read_key
 
 
 def _need(mod, pip):
@@ -25,16 +28,15 @@ def _read_path(ctx, path):
 
 def _shown(ctx, p, given):
     """给模型看的路径：在当前文件夹里就写相对路径，否则照用户给的写法（资料库路径）。"""
-    rel = policy.relpath(ctx.root, p)
-    return given if rel == ".." or rel.startswith("../") else rel
+    return policy.workspace_relpath(ctx.root, p) or given
 
 
-def _open_wb(ctx, path):
-    openpyxl = _need("openpyxl", "openpyxl")
+def _workbook_path(ctx, path):
+    _need("openpyxl", "openpyxl")
     p = _read_path(ctx, path)
     if not os.path.isfile(p):
         raise ToolError("找不到文件：%s" % path)
-    return p, openpyxl.load_workbook(p, read_only=True, data_only=True)
+    return p
 
 
 def _sheet(wb, name, path):
@@ -43,20 +45,47 @@ def _sheet(wb, name, path):
     raise ToolError("%s 里没有工作表「%s」，可用的有：%s" % (path, name, "、".join(wb.sheetnames)))
 
 
-def _table(ws, limit=None):
-    """读出表头和数据行。第一个非空行当表头。返回 (表头, [(行号, 值列表)])。"""
-    header, rows = None, []
-    for n, row in enumerate(ws.iter_rows(values_only=True), 1):
+def _table_window(source, start=1, limit=None):
+    """首个非空行是表头。单次遍历统计数据行总数，只保留请求中的行。"""
+    header, rows, count = None, [], 0
+    for n, row in enumerate(source, 1):
+        cancellation.checkpoint()
+        if not any(c is not None and str(c).strip() for c in row):
+            continue
         if header is None:
-            if any(c is not None and str(c).strip() for c in row):
-                header = [("" if c is None else str(c).strip()) for c in row]
+            header = [("" if c is None else str(c).strip()) for c in row]
             continue
-        if not any(c is not None and str(c).strip() != "" for c in row):
-            continue
-        rows.append((n, list(row) + [None] * (len(header) - len(row))))
-        if limit and len(rows) >= limit:
-            break
-    return header or [], rows
+        # 首行可能比后面某行短。空表头列仍需可寻址，分页时也要保持相同列名。
+        if len(row) > len(header):
+            width = len(row)
+            while width > len(header) and row[width - 1] is None:
+                width -= 1
+            header.extend([""] * (width - len(header)))
+        count += 1
+        if count >= start and (limit is None or len(rows) < limit):
+            rows.append((n, list(row[:len(header)])))
+    for _, cells in rows:
+        cells.extend([None] * (len(header) - len(cells)))
+    return header or [], rows, count
+
+
+def _table(reader, ws):
+    header, rows, _ = _table_window(reader.rows(ws))
+    return _column_info(header)["columns"], rows
+
+
+def _column_info(header):
+    """JSON 键不能重复。原列名保留，冲突或空白时用列号消歧。"""
+    used, reserved, keys = set(), Counter(map(_norm, header)), []
+    for pos, name in enumerate(header, 1):
+        key = name
+        if not key or reserved[_norm(key)] > 1:
+            key = (name + "（第%d列）" % pos) if name else "第%d列" % pos
+            while _norm(key) in reserved or _norm(key) in used:
+                key += "_"
+        used.add(_norm(key))
+        keys.append(key)
+    return {"columns": keys, **({"original_columns": header} if keys != header else {})}
 
 
 def _key(v):
@@ -65,6 +94,19 @@ def _key(v):
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
     return str(v).strip()
+
+
+def _padded(v):
+    # 员工号、单号以文本保留的前导零属于原值。普通数字与金额仍允许按数值比较。
+    return isinstance(v, str) and re.fullmatch(r"0[0-9]+", v.strip()) is not None
+
+
+def _verified(value, sheet, n, col):
+    if isinstance(value, UnverifiedCell):
+        from openpyxl.utils import get_column_letter
+        raise ToolError("工作表「%s」的 %s%d 存在未计算公式或错误值。请先核实该格，不能按空白或零处理。"
+                        % (sheet, get_column_letter(col + 1), n))
+    return value
 
 
 def _num(v):
@@ -85,46 +127,122 @@ def _show(v):
     if v is None:
         return ""
     if isinstance(v, float):
-        return ("%.6f" % v).rstrip("0").rstrip(".")
+        from ..docparse import _cell
+        return _cell(v)
     return str(v)
 
 
-@tool("excel_inspect", "查看工作簿结构：有哪些工作表、列名、行数、前几行样例。处理表格前先用它", {"path": S("xlsx 路径")}, risk=read_risk("path"), sub_ok=True)
+@tool("excel_inspect", "读表前先查工作表名、列名、行数和样例", {"path": S("xlsx 路径")}, risk=read_risk("path"),
+      sub_ok=True, parallel_key=local_read_key, timeout=180,
+      output=O({"path": S(""), "sheets": A("", {"type": "object"})}))
 def excel_inspect(ctx, path):
-    p, wb = _open_wb(ctx, path)
+    return checked_read(ctx, _read_path(ctx, path), _inspect, ctx, path)
+
+
+def _inspect(p, ctx, path):
+    _need("openpyxl", "openpyxl")
     sheets = []
-    for ws in wb.worksheets:
-        header, rows = _table(ws)
-        sheets.append({"name": ws.title, "rows": len(rows), "columns": header,
-                       "sample": [[_show(c) for c in r[:len(header)]] for _, r in rows[:3]]})
-    wb.close()
-    return {"path": _shown(ctx, p, path), "sheets": sheets}
+    with ExcelValues(p) as reader:
+        for ws in reader.book.worksheets:
+            header, rows, total = _table_window(reader.rows(ws), limit=3)
+            sheets.append({"name": ws.title, "rows": total, **_column_info(header),
+                           "sample": [[_show(c) for c in r[:len(header)]] for _, r in rows],
+                           **({"next_start": len(rows) + 1} if total > len(rows) else {})})
+    return {"path": _shown(ctx, p, path), "sheets": sheets,
+            **({"note": reader.CACHE_NOTE} if reader.cached else {})}
 
 
-@tool("excel_read", "读取工作表的部分数据行（返回带列名的记录）",
-      {"path": S("xlsx 路径"), "sheet": S("工作表名"), "start": I("从第几条数据开始，默认 1"), "limit": I("最多多少条，默认 30，最多 200")},
-      required=["path", "sheet"], risk=read_risk("path"), sub_ok=True)
-def excel_read(ctx, path, sheet, start=1, limit=30):
-    p, wb = _open_wb(ctx, path)
-    header, rows = _table(_sheet(wb, sheet, path))
-    wb.close()
-    limit = max(1, min(int(limit or 30), 200))
+@tool("excel_read", "按工作表名分页读 xlsx，返回带列名的记录",
+      {"path": S(""), "sheet": S(""), "start": I("起始数据行，默认1"), "limit": I("默认30，最多200"),
+       "row_offset": I("仅填 next_row_offset，不递增")},
+      required=["path", "sheet"], risk=read_risk("path"), sub_ok=True, parallel_key=local_read_key, timeout=180,
+      output=O({"path": S(""), "sheet": S(""), "records": A("", {"type": "object"}), "total_rows": I("")}))
+def excel_read(ctx, path, sheet, start=1, limit=30, row_offset=0):
+    return checked_read(ctx, _read_path(ctx, path), _rows_window, ctx, path, sheet, start, limit, row_offset)
+
+
+def _rows_window(p, ctx, path, sheet, start, limit, row_offset=0):
+    from .. import context
+    from . import to_text
+    _need("openpyxl", "openpyxl")
+    if type(row_offset) is not int or row_offset < 0:
+        raise ToolError("行内续读位置 row_offset 应为非负整数。")
+    limit = 1 if row_offset else max(1, min(int(limit or 30), 200))
     start = max(1, int(start or 1))
-    part = rows[start - 1: start - 1 + limit]
-    return {"columns": header, "total_rows": len(rows), "start": start,
-            "records": [dict(zip(header, [_show(c) for c in r])) for _, r in part]}
+    with ExcelValues(p) as reader:
+        sheets = [ws.title for ws in reader.book.worksheets]
+        ws = _sheet(reader.book, sheet, path)
+        header, part, total = _table_window(reader.rows(ws), start, limit)
+    columns = _column_info(header)
+    out = {"path": _shown(ctx, p, path), "sheet": sheet, "sheet_names": sheets,
+           **columns, "total_rows": total, "start": start,
+           **({"next_start": start + len(part)} if start + len(part) <= total else {}),
+           "records": [dict(zip(columns["columns"], map(_show, r))) for _, r in part]}
+    if reader.cached:
+        out["note"] = reader.CACHE_NOTE
+    if not part:
+        if row_offset:
+            raise ToolError("要续读的数据行不存在，请重新确认工作表和 start。")
+        return out
+    budget = context.result_chars(ctx.cfg, ctx.rt)
+    first = dict(out, records=out["records"][:1], next_start=start + 1)
+    if to_text(first, budget)[1]:
+        return _row_fragment(out, row_offset, budget)
+    if row_offset:
+        # 普通行或重启后预算已变大。返回当前完整的一行，绝不把随意指定的尾段当作一行。
+        # 仅当纠正提示也放得下才附加，避免把本来完整的单行截断。
+        corrected = dict(out, row_offset_ignored=True, notice=(
+            "本行已完整返回。换行用 next_start，只有返回 next_row_offset 时才填 row_offset，不要递增。"))
+        if not to_text(corrected, budget)[1]:
+            return corrected
+    return out
+
+
+def _row_fragment(out, offset, budget):
+    """单行装不下时分段返回，保留列名与原值。进度只认实际返回的字符区间。"""
+    from . import to_text
+    raw = json.dumps(out["records"][0], ensure_ascii=False, separators=(",", ":"))
+    if offset >= len(raw):
+        raise ToolError("行内位置已超出本条记录，请从 row_offset=0 重新核对。")
+    page = {k: out[k] for k in ("path", "sheet", "sheet_names", "start", "total_rows")}
+    # 只给完整记录分配行数。需要按序拼接片段，不能把中间一段当作新的一行。
+    page.update(records=[], row_offset=offset, row_chars=len(raw), next_start=out["start"],
+                next_row_offset=len(raw), notice="本行 JSON 分段返回。沿用原表和 start，用 next_row_offset 作为 row_offset 续读。")
+    # 外层 JSON 还会转义换行、引号等字符，按真正交付的长度计算。
+    lo, hi = 0, min(len(raw) - offset, budget)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        page["row_fragment"] = raw[offset:offset + mid]
+        if to_text(page, budget)[1]:
+            hi = mid - 1
+        else:
+            lo = mid
+    if not lo:
+        raise ToolError("当前返回上限连工作表信息和一个字符都放不下。请调大工具返回上限，尚未读完。")
+    page["row_fragment"] = raw[offset:offset + lo]
+    if offset + lo == len(raw):
+        page.pop("next_row_offset")
+        page["notice"] = "这是本行的末段，请核对前面各段。"
+        if out["start"] < out["total_rows"]:
+            page["next_start"] = out["start"] + 1
+        else:
+            page.pop("next_start")
+    else:
+        page["next_row_offset"] = offset + lo
+    return page
 
 
 _STR = {"type": "string"}
 
 
 @tool("excel_diff", "比两张表（A 旧 B 新），出差异工作簿 output_path(.xlsx)。mode=key：按 key_a/key_b 主键逐行对账，compare 默认同名列；"
-      "cells：按位置逐格比，不给 sheet 就比全部同名表。不给 mode：有 key_a 用 key，否则 cells",
+      "cells：逐格比值和公式，不给 sheet 就比全部同名表。不给 mode：有 key_a 用 key，否则 cells",
       {"path_a": _STR, "path_b": _STR, "output_path": _STR, "mode": {"type": "string", "enum": ["key", "cells"]},
        "sheet_a": _STR, "sheet_b": _STR, "key_a": {"type": "array", "items": _STR}, "key_b": {"type": "array", "items": _STR},
        "compare": {"type": "array", "items": {"type": "object", "properties": {"a": _STR, "b": _STR}}}},
       required=["path_a", "path_b", "output_path"],
-      risk=read_risk("path_a", "path_b", base=lambda ctx, a: write_risk(ctx, {"path": a.get("output_path", "")})))
+      risk=read_risk("path_a", "path_b", base=lambda ctx, a: write_risk(ctx, {"path": a.get("output_path", "")})),
+      output=O({"output": S(""), "version": I("")}))
 def excel_diff(ctx, path_a, path_b, output_path, mode=None, sheet_a=None, sheet_b=None, key_a=None, key_b=None, compare=None):
     _need("openpyxl", "openpyxl")
     if mode not in (None, "", "key", "cells"):
@@ -138,16 +256,25 @@ def excel_diff(ctx, path_a, path_b, output_path, mode=None, sheet_a=None, sheet_
     return _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a or [], key_b or [], compare, out)
 
 
-def _save_diff(ctx, wb, out, note):
+def _save_diff(ctx, wb, out, note, warnings):
     from openpyxl.styles import Font
+    for text in warnings:
+        wb["汇总"].append(["注意", text])
     for sh in wb.worksheets:
+        # 源表的单元格是对照证据，不能在差异表里变成可执行公式。
+        for row in sh:
+            for cell in row:
+                if cell.data_type in ("f", "e"):
+                    cell.data_type = "s"
         for c in sh[1]:
             c.font = Font(bold=True)
         sh.freeze_panes = "A2"
-    old = backup(ctx, out)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    wb.save(out)
-    return publish(ctx, out, note), old
+    return save_document(ctx, out, _checked_xlsx_save(wb), note)
+
+
+def _diff_warnings(unverified):
+    return (["有 %d 个未计算公式或错误值，只能对照现有文字，不能据此确认计算结果一致。" % unverified]
+            if unverified else [])
 
 
 def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out):
@@ -156,12 +283,12 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
         raise ToolError("key_a 和 key_b 必须一一对应且不能为空")
     if compare is not None and not all(isinstance(c, dict) and "a" in c and "b" in c for c in compare):
         raise ToolError('compare 的每一项要写成 {"a": 表A列名, "b": 表B列名}')
-    sides = []
+    sides, cached = [], 0
     for path, sheet in ((path_a, sheet_a), (path_b, sheet_b)):
-        p, wb = _open_wb(ctx, path)
-        ws = _sheet(wb, sheet, path) if sheet else wb.worksheets[0]
-        header, rows = _table(ws)
-        wb.close()
+        with ExcelValues(_workbook_path(ctx, path)) as reader:
+            ws = _sheet(reader.book, sheet, path) if sheet else reader.book.worksheets[0]
+            header, rows = _table(reader, ws)
+            cached += reader.cached
         sides.append((path, ws.title, header, rows))
     if compare is None:     # 没给要比的列：比两边同名的列（主键除外）
         compare = [{"a": c, "b": c} for c in sides[0][2] if c and c in sides[1][2] and c not in key_a and c not in key_b]
@@ -171,8 +298,9 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
         if missing:
             raise ToolError("%s 的「%s」里没有这些列：%s。实际列名：%s" % (path, sheet, "、".join(missing), "、".join(header)))
         index, dups = {}, {}
+        indices = [header.index(c) for c in keys]
         for n, r in rows:
-            k = tuple(_key(r[header.index(c)]) for c in keys)
+            k = tuple(_key(_verified(r[i], sheet, n, i)) for i in indices)
             if k in index:
                 dups.setdefault(k, [index[k][0]]).append(n)
             else:
@@ -181,8 +309,12 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
     a, b = built
     tol = Decimal("0.005")
     mismatches, sums = [], []
+    unverified = 0
     for c in compare:
         ia, ib = a["header"].index(c["a"]), b["header"].index(c["b"])
+        issues = sum(isinstance(r[i], UnverifiedCell) for side, i in ((a, ia), (b, ib))
+                     for _, r in side["rows"])
+        unverified += issues
         sa = sb = Decimal(0)
         numeric = False
         for k, (na, ra) in a["index"].items():
@@ -196,7 +328,7 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
             nb, rb = b["index"][k]
             vb = rb[ib]
             y = _num(vb)
-            if x is not None and y is not None:
+            if x is not None and y is not None and not (_padded(va) or _padded(vb)):
                 if abs(x - y) > tol:
                     mismatches.append((k, c["a"], _show(va), _show(vb), str(x - y), na, nb))
             elif _key(va) != _key(vb):
@@ -205,7 +337,7 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
             y = _num(rb[ib])
             if y is not None:
                 sb += y
-        if numeric:
+        if numeric and not issues:
             sums.append({"column": c["a"], "sum_a": str(sa), "sum_b": str(sb), "diff": str(sa - sb)})
     only_a = [(k, a["index"][k][0]) for k in a["index"] if k not in b["index"]]
     only_b = [(k, b["index"][k][0]) for k in b["index"] if k not in a["index"]]
@@ -236,21 +368,30 @@ def _diff_keys(ctx, path_a, sheet_a, path_b, sheet_b, key_a, key_b, compare, out
     for name, side in (("表A", a), ("表B", b)):
         for k, ns in side["dups"].items():
             w.append([name, " / ".join(k), "、".join(map(str, ns))])
-    ver, old = _save_diff(ctx, wb, out, "对账差异表")
+    warnings = _diff_warnings(unverified)
+    if cached:
+        warnings.append("按主键对比的是值。" + ExcelValues.CACHE_NOTE + "核对公式本身请用 cells 模式。")
+    if unverified:
+        warnings.append("含这些值的比较列未给合计。")
+    if a["dups"] or b["dups"]:
+        warnings.append("有重复主键，对账和合计只计每个主键的第一行，详情见重复键。")
+    ver, old = _save_diff(ctx, wb, out, "对账差异表", warnings)
     return {"output": policy.relpath(ctx.root, out), "version": ver, "rows_a": len(a["rows"]), "rows_b": len(b["rows"]),
             "matched_keys": matched, "keys_with_diff": len(bad_keys), "diff_cells": len(mismatches),
             "only_in_a": len(only_a), "only_in_b": len(only_b), "duplicate_keys_a": len(a["dups"]), "duplicate_keys_b": len(b["dups"]),
             "sums": sums, "samples": [{"key": " / ".join(m[0]), "column": m[1], "a": m[2], "b": m[3], "diff": m[4]} for m in mismatches[:10]],
-            "note": "以上数字由程序计算。向用户汇报时请原样引用，不要改动。", "previous_saved_as": old}
+            "unverified_cells": unverified, "note": "".join(warnings) or "以上数字由程序计算。向用户汇报时请原样引用，不要改动。",
+            "previous_saved_as": old}
 
 
 _CELL_LIST = 20          # 返回值里最多列多少个变了的格子
 _CELL_SHEET_MAX = 100000  # 差异工作簿里最多写多少行
 
 
-def _grid(ws):
+def _grid(reader, ws):
     """整张表按位置读成二维列表，去掉末尾的空行空列。"""
-    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    formulas = {}
+    rows = list(reader.rows(ws, formulas_by_cell=formulas))
     blank = lambda v: v is None or (isinstance(v, str) and not v.strip())
     while rows and all(blank(v) for v in rows[-1]):
         rows.pop()
@@ -260,14 +401,21 @@ def _grid(ws):
             if not blank(r[i]):
                 ncol = max(ncol, i + 1)
                 break
-    return [r[:ncol] + [None] * (ncol - len(r[:ncol])) for r in rows], ncol
+    return rows, ncol, formulas
+
+
+def _cell_evidence(value, formula):
+    text = _show(value)
+    if not formula or text == "〔未计算公式〕" + formula:
+        return text
+    return "〔公式〕%s（缓存 %s）" % (formula, text)
 
 
 def _same(x, y):
     if (x is None or x == "") and (y is None or y == ""):
         return True, ""
     nx, ny = _num(x), _num(y)
-    if nx is not None and ny is not None:
+    if nx is not None and ny is not None and not (_padded(x) or _padded(y)):
         return nx == ny, str(ny - nx)
     return _key(x) == _key(y), ""
 
@@ -275,9 +423,10 @@ def _same(x, y):
 def _diff_cells(ctx, path_a, path_b, out, sheet_a, sheet_b):
     openpyxl = _need("openpyxl", "openpyxl")
     from openpyxl.utils import get_column_letter
-    pa, wa = _open_wb(ctx, path_a)
-    pb, wbb = _open_wb(ctx, path_b)
-    try:
+    pa, pb = _workbook_path(ctx, path_a), _workbook_path(ctx, path_b)
+    unverified = 0
+    with ExcelValues(pa) as left, ExcelValues(pb) as right:
+        wa, wbb = left.book, right.book
         if sheet_a or sheet_b:
             na, nb = sheet_a or sheet_b, sheet_b or sheet_a
             pairs = [(_sheet(wa, na, path_a), _sheet(wbb, nb, path_b))]
@@ -288,28 +437,30 @@ def _diff_cells(ctx, path_a, path_b, out, sheet_a, sheet_b):
             only_b = [n for n in wbb.sheetnames if n not in wa.sheetnames]
         sheets, changes, total = [], [], 0
         for sa, sb in pairs:
-            ga, ca = _grid(sa)
-            gb, cb = _grid(sb)
+            ga, ca, fa = _grid(left, sa)
+            gb, cb, fb = _grid(right, sb)
             name = sa.title if sa.title == sb.title else "%s / %s" % (sa.title, sb.title)
             n = 0
             for r in range(max(len(ga), len(gb))):
+                cancellation.checkpoint()
                 ra = ga[r] if r < len(ga) else []
                 rb = gb[r] if r < len(gb) else []
-                for c in range(max(ca, cb)):
+                for c in range(min(max(ca, cb), max(len(ra), len(rb)))):
                     x = ra[c] if c < len(ra) else None
                     y = rb[c] if c < len(rb) else None
+                    unverified += isinstance(x, UnverifiedCell) + isinstance(y, UnverifiedCell)
                     eq, d = _same(x, y)
-                    if not eq:
+                    fx, fy = fa.get((r, c)), fb.get((r, c))
+                    if not eq or fx != fy or isinstance(x, UnverifiedCell) != isinstance(y, UnverifiedCell):
                         n += 1
-                        changes.append((name, "%s%d" % (get_column_letter(c + 1), r + 1), _show(x), _show(y), d))
+                        if len(changes) < _CELL_SHEET_MAX:
+                            changes.append((name, "%s%d" % (get_column_letter(c + 1), r + 1),
+                                            _cell_evidence(x, fx), _cell_evidence(y, fy), d if not eq else ""))
             total += n
             info = {"name": name, "rows": [len(ga), len(gb)], "cols": [ca, cb], "changed_cells": n}
             if len(ga) != len(gb) and n > max(ca, cb) * 3 and n * 2 > max(ca, cb) * max(1, min(len(ga), len(gb))):
                 info["hint"] = "行数变了且很多格子不同，可能是中间插入或删除了行，按主键比更准"
             sheets.append(info)
-    finally:
-        wa.close()
-        wbb.close()
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "汇总"
@@ -322,11 +473,16 @@ def _diff_cells(ctx, path_a, path_b, out, sheet_a, sheet_b):
         ws.append([n, "仅表B有"])
     w = wb.create_sheet("逐格差异")
     w.append(["工作表", "位置", "旧值(A)", "新值(B)", "差(B-A)"])
-    for ch in changes[:_CELL_SHEET_MAX]:
+    for ch in changes:
         w.append([ch[0], ch[1], ch[2], ch[3], float(ch[4]) if ch[4] else ""])
-    if len(changes) > _CELL_SHEET_MAX:
-        w.append(["（另有 %d 处没写入）" % (len(changes) - _CELL_SHEET_MAX)])
-    ver, old = _save_diff(ctx, wb, out, "逐格差异表")
+    if total > _CELL_SHEET_MAX:
+        w.append(["（另有 %d 处没写入）" % (total - _CELL_SHEET_MAX)])
+    warnings = _diff_warnings(unverified)
+    if left.cached or right.cached:
+        warnings.append("逐格核对包含公式变更。" + ExcelValues.CACHE_NOTE)
+    if total > _CELL_SHEET_MAX:
+        warnings.append("差异工作簿仅列出前 %d 处，另有 %d 处没写入。" % (_CELL_SHEET_MAX, total - _CELL_SHEET_MAX))
+    ver, old = _save_diff(ctx, wb, out, "逐格差异表", warnings)
     res = {"mode": "cells", "output": policy.relpath(ctx.root, out), "version": ver, "a": _shown(ctx, pa, path_a), "b": _shown(ctx, pb, path_b),
            "sheets_only_in_a": only_a, "sheets_only_in_b": only_b, "sheets": sheets, "changed_cells": total,
            "changes": [{"sheet": c[0], "cell": c[1], "old": c[2], "new": c[3], "diff": c[4]} for c in changes[:_CELL_LIST]]}
@@ -334,14 +490,61 @@ def _diff_cells(ctx, path_a, path_b, out, sheet_a, sheet_b):
         res["more"] = "另有 %d 处没列出，见差异工作簿的「逐格差异」" % (total - _CELL_LIST)
     if not pairs:
         res["more"] = "两个文件没有同名的工作表，请用 sheet_a、sheet_b 指定要比的表"
-    res["note"] = "以上数字由程序计算，diff 是新值减旧值。向用户汇报时请原样引用。"
+    res["unverified_cells"] = unverified
+    res["note"] = "".join(warnings) or "以上数字由程序计算，diff 是新值减旧值。向用户汇报时请原样引用。"
     res["previous_saved_as"] = old
     return res
 
 
-@tool("write_xlsx", "生成 Excel 工作簿。每个单元格是一个值；以 = 开头的字符串会成为公式",
-      {"path": S("输出路径，.xlsx"), "sheets": A("工作表", O({"name": S("表名"), "rows": A("行，第一行是表头", {"type": "array", "items": {}})}))},
-      risk=write_risk)
+def _checked_xlsx_save(wb):
+    """只核对写入的值和公式文本，不把文件库当成公式计算引擎。"""
+    from openpyxl import load_workbook
+
+    def values(sheet):
+        for n, row in enumerate(sheet.rows, 1):
+            cancellation.checkpoint()
+            for j, cell in enumerate(row, 1):
+                value = cell.value
+                if value is None or value == "":
+                    continue
+                if cell.data_type == "n" and isinstance(value, (int, float)):
+                    value = format(value, ".15g")
+                yield n, j, cell.data_type, value
+
+    def save(target):
+        wb.save(target)
+        other = load_workbook(target, read_only=True, data_only=False)
+        try:
+            if (other.sheetnames != wb.sheetnames or
+                    any(a != b for ws in wb for a, b in zip_longest(values(ws), values(other[ws.title])))):
+                raise ToolError("Excel 保存后重新核对发现数据或公式不同，未交付。")
+        finally:
+            other.close()
+    return save
+
+
+def _xlsx_row(sheet, n, row):
+    from openpyxl.utils import get_column_letter
+    if n > 1048576 or len(row) > 16384:
+        raise ToolError("工作表「%s」超出 Excel 行列范围，请拆成多张表。" % sheet)
+    out = []
+    for j, v in enumerate(row, 1):
+        if isinstance(v, (int, float)):
+            if not (-10**15 < v < 10**15) or not math.isfinite(v):
+                raise ToolError("「%s」%s%d 的数字无法保证精度。长编号请按字符串传入，数值须为有限数。"
+                                % (sheet, get_column_letter(j), n))
+        elif v is not None:
+            v = str(v)
+            if len(v) > 32767 or (v.startswith("=") and len(v) > 8192):
+                raise ToolError("「%s」%s%d 的内容超过 Excel 上限，请拆分后重试。未截断写入。"
+                                % (sheet, get_column_letter(j), n))
+        out.append(v)
+    return out
+
+
+@tool("write_xlsx", "生成 Excel。长编号用字符串，= 开头是公式",
+      {"path": S(".xlsx 文件名按原要求，勿加 Excel 前缀"), "sheets": A("工作表", O({"name": S("表名"), "rows": A("首行表头，原值不加标签", {"type": "array", "items": {}})}))},
+      risk=write_risk, output=O({"path":S(""), "version":I(""), "sheets":I(""), "cells":I("")}))
 def write_xlsx(ctx, path, sheets):
     openpyxl = _need("openpyxl", "openpyxl")
     from openpyxl.styles import Font
@@ -353,11 +556,18 @@ def write_xlsx(ctx, path, sheets):
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     cells = 0
+    names = set()
     for sh in sheets:
-        ws = wb.create_sheet(str(sh["name"])[:31] or "Sheet")
+        name = str(sh["name"]) or "Sheet"
+        if (not name.strip() or len(name) > 31 or re.search(r"[\\/*?:\[\]]", name)
+                or name.casefold() in names or name.startswith("'") or name.endswith("'")):
+            raise ToolError("工作表名「%s」无效或重复。请使用不重复的有效表名，最长 31 个字符。" % name)
+        names.add(name.casefold())
+        ws = wb.create_sheet(name)
         widths = {}
-        for row in sh["rows"]:
-            ws.append([c if isinstance(c, (int, float, str)) or c is None else str(c) for c in row])
+        for n, row in enumerate(sh["rows"], 1):
+            cancellation.checkpoint()
+            ws.append(_xlsx_row(name, n, row))
             cells += len(row)
             for i, c in enumerate(row):
                 w = sum(2 if ord(ch) > 255 else 1 for ch in str(c if c is not None else ""))
@@ -367,32 +577,65 @@ def write_xlsx(ctx, path, sheets):
         ws.freeze_panes = "A2"
         for i, w in widths.items():
             ws.column_dimensions[openpyxl.utils.get_column_letter(i + 1)].width = w
-    old = backup(ctx, p)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    wb.save(p)
-    ver = publish(ctx, p, "工作簿")
+    ver, old = save_document(ctx, p, _checked_xlsx_save(wb), "工作簿")
     return {"path": policy.relpath(ctx.root, p), "sheets": len(sheets), "cells": cells, "version": ver, "previous_saved_as": old}
 
 
-_INLINE = re.compile(r"(\*\*[^*]+\*\*)")
+_INLINE = re.compile(
+    r"\*\*(?P<bold>[^*]+)\*\*"
+    r"|(?<![\w*\\])\*(?![\s./\\])(?P<italic>[^*]+)(?<!\s)\*(?![\w*])")
+
+
+def _check_report(ctx, text):
+    from .. import grounding
+    issues = grounding.report_issues(ctx.store, ctx.sid, text)
+    if issues:
+        raise ToolError("未写入。请核对“%s”的依据。只有本期比率就写本期数值，不推断升降。"
+                        "材料未说明影响的持续时间时，不给它定性。修正后重新生成。" % "、".join(issues))
 
 
 def _runs(par, text):
-    for part in _INLINE.split(text):
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
-            par.add_run(part[2:-2]).bold = True
-        elif part:
-            par.add_run(part)
+    start = 0
+    for match in _INLINE.finditer(text):
+        if match.start() > start:
+            par.add_run(text[start:match.start()])
+        if match["bold"] is not None:
+            par.add_run(match["bold"]).bold = True
+        else:
+            par.add_run(match["italic"]).italic = True
+        start = match.end()
+    if start < len(text):
+        par.add_run(text[start:])
 
 
-@tool("write_docx", "根据 Markdown 生成 Word 文档。支持标题(#)、段落、列表(- 或 1.)、表格(|)、加粗(**)",
-      {"path": S("输出路径，.docx"), "markdown": S("正文 Markdown")}, risk=write_risk)
+def _new_list(document, start):
+    """复用模板内置的十进制样式，每段有序列表用独立实例，避免跨章节续号。"""
+    numbering = document.part.numbering_part.element
+    style_id = document.styles["List Number"].element.pPr.numPr.numId.val
+    definition = numbering.num_having_numId(style_id).abstractNumId.val
+    num = numbering.add_num(definition)
+    num.add_lvlOverride(ilvl=0).add_startOverride(start)
+    return num.numId
+
+
+def _word_cells(line):
+    # 每侧只去掉一个边界符，空白的首尾列和单元格内的转义竖线要保留。
+    parts = re.split(r"(?<!\\)\|", line.strip()[1:])
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    return [s.strip().replace(r"\|", "|") for s in parts]
+
+
+@tool("write_docx", "Markdown 生成 Word。支持标题#、段落、列表-/1.、表格|、粗体**、斜体*。汇报区分事实和建议，单页控制篇幅",
+      {"path": S(".docx 文件名按原要求，勿加 Word 前缀"), "markdown": S("正文 Markdown")}, risk=write_risk,
+      output=O({"path":S(""), "version":I(""), "blocks":I("")}))
 def write_docx(ctx, path, markdown):
     docx = _need("docx", "python-docx")
     from docx.oxml.ns import qn
     p = policy.resolve(ctx.root, path, write=True)
     if not p.lower().endswith(".docx"):
         raise ToolError("path 必须以 .docx 结尾")
+    _check_report(ctx, markdown)
     d = docx.Document()
     for name in ("Normal", "Heading 1", "Heading 2", "Heading 3", "List Bullet", "List Number"):
         try:
@@ -403,27 +646,30 @@ def write_docx(ctx, path, markdown):
             pass
     lines = markdown.replace("\r\n", "\n").split("\n")
     i, blocks = 0, 0
+    list_id = None
     while i < len(lines):
         ln = lines[i].rstrip()
         if not ln.strip():
             i += 1
             continue
+        item = re.match(r"^\s*(\d{1,9})[.)]\s+", ln)
+        if not item:
+            list_id = None
         m = re.match(r"^(#{1,6})\s+(.*)$", ln)
         if m:
             d.add_heading(m.group(2).strip(), level=min(len(m.group(1)), 3))
         elif ln.lstrip().startswith("|") and i + 1 < len(lines) and re.match(r"^\s*\|?[\s:\-|]+\|?\s*$", lines[i + 1]) and "-" in lines[i + 1]:
-            rows = []
+            rows = [_word_cells(ln)]
+            i += 2  # 只跳过紧跟表头的分隔行，数据行全是短横线也要保留。
             while i < len(lines) and lines[i].lstrip().startswith("|"):
-                if not re.match(r"^\s*\|?[\s:\-|]+\|?\s*$", lines[i]):
-                    rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                rows.append(_word_cells(lines[i]))
                 i += 1
             ncol = max(len(r) for r in rows)
             t = d.add_table(rows=len(rows), cols=ncol)
             t.style = "Table Grid"
-            for ri, r in enumerate(rows):
-                for ci in range(ncol):
-                    cell = t.cell(ri, ci)
-                    cell.text = ""
+            for ri, (row, r) in enumerate(zip(t.rows, rows)):
+                cancellation.checkpoint()
+                for ci, cell in enumerate(row.cells):
                     _runs(cell.paragraphs[0], r[ci] if ci < len(r) else "")
                     if ri == 0:
                         for run in cell.paragraphs[0].runs:
@@ -432,16 +678,24 @@ def write_docx(ctx, path, markdown):
             continue
         elif re.match(r"^\s*[-*]\s+", ln):
             _runs(d.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*]\s+", "", ln))
-        elif re.match(r"^\s*\d+[.)]\s+", ln):
-            _runs(d.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", ln))
+        elif item:
+            if list_id is None:
+                list_id = _new_list(d, int(item[1]))
+            par = d.add_paragraph(style="List Number")
+            props = par._p.get_or_add_pPr().get_or_add_numPr()
+            props.get_or_add_ilvl().val = 0
+            props.get_or_add_numId().val = list_id
+            _runs(par, ln[item.end():])
         else:
             _runs(d.add_paragraph(), ln.strip())
         blocks += 1
         i += 1
-    old = backup(ctx, p)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    d.save(p)
-    ver = publish(ctx, p, "Word 文档")
+    def save(target):
+        d.save(target)
+        if docx.Document(target).element.body.xml != d.element.body.xml:
+            raise ToolError("Word 保存后重新核对发现正文或表格不同，未交付。")
+
+    ver, old = save_document(ctx, p, save, "Word 文档")
     return {"path": policy.relpath(ctx.root, p), "blocks": blocks, "version": ver, "previous_saved_as": old}
 
 
@@ -651,17 +905,33 @@ def _blank_slide(prs, layout):
     return s
 
 
-@tool("write_pptx", "根据大纲生成 PPT。每页一个标题和几条要点，要点要短，前面空两格是下一级。"
+def _check_slide_count(ctx, total):
+    from .. import completion
+    user = ctx.store.one("SELECT seq,json_extract(payload,'$.text') AS text FROM events "
+                         "WHERE session_id=? AND type='user_message' ORDER BY seq DESC LIMIT 1", (ctx.sid,))
+    limit = completion.slide_limit(user["text"]) if user else None
+    if limit and total > limit and not ctx.store.one(
+            "SELECT 1 FROM events WHERE session_id=? AND seq>? AND type='steer' LIMIT 1", (ctx.sid, user["seq"])):
+        raise ToolError("含封面将有 %d 页，超过用户要求的 %d 页，未写入。write_pptx 自动加 1 页封面，"
+                        "请合并内容，正文与图表合计最多 %d 页。" % (total, limit, limit - 1))
+
+
+@tool("write_pptx", "根据大纲生成 PPT。自动加 1 页封面，总页数为 slides 长度加 1。每页一个标题和几条短要点，前面空两格是下一级。"
       "template：公司已有的 .pptx，用它的母版和版式（先用 pptx_outline 看）",
       {"path": S("输出路径，.pptx"), "title": S("整份的标题"), "subtitle": _STR, "template": _STR,
        "slides": A("", O({"title": _STR, "bullets": {"type": "array", "items": _STR}, "notes": S("备注")}, ["title", "bullets"]))},
-      required=["path", "title", "slides"], risk=read_risk("template", base=write_risk))
+      required=["path", "title", "slides"], risk=read_risk("template", base=write_risk),
+      output=O({"path": S(""), "version": I(""), "slides": I("")}))
 def write_pptx(ctx, path, title, slides, subtitle="", template=None):
     pptx = _need("pptx", "python-pptx")
     from pptx.util import Inches
     p = policy.resolve(ctx.root, path, write=True)
     if not p.lower().endswith(".pptx"):
         raise ToolError("path 必须以 .pptx 结尾")
+    _check_slide_count(ctx, len(slides) + 1)
+    _check_report(ctx, "\n".join([title, subtitle] + [
+        text for slide in slides for text in
+        (slide.get("title"), slide.get("notes"), *(slide.get("bullets") or [])) if text]))
     info, notes = {}, []
     if template:
         tp = _read_path(ctx, template)
@@ -705,10 +975,7 @@ def write_pptx(ctx, path, title, slides, subtitle="", template=None):
             s.notes_slide.notes_text_frame.text = sl["notes"]
     if template and content_l is None:
         notes.append("模板里没有带正文的版式，内容页用了默认画法")
-    old = backup(ctx, p)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    prs.save(p)
-    ver = publish(ctx, p, "演示文稿")
+    ver, old = save_document(ctx, p, prs.save, "演示文稿")
     res = {"path": policy.relpath(ctx.root, p), "slides": len(slides) + 1, "version": ver, "previous_saved_as": old}
     res.update(info)
     if notes:
@@ -748,7 +1015,8 @@ def _shape_items(shapes, acc):
 
 
 @tool("pptx_outline", "看一份 PPT 的结构：每页的版式、标题、要点（前面空两格是下一级）、表格、图表图片、备注，和可用的版式",
-      {"path": _STR}, risk=read_risk("path"), sub_ok=True)
+      {"path": _STR}, risk=read_risk("path"), sub_ok=True,
+      output=O({"path": S(""), "slides_total": I(""), "slides": A("", {"type": "object"})}))
 def pptx_outline(ctx, path):
     _need("pptx", "python-pptx")
     p = _read_path(ctx, path)
@@ -892,6 +1160,8 @@ def _match(x, op, y):
         return _norm(y) in _norm(x)
     if x is None or (isinstance(x, str) and not x.strip()):
         return op == "!=" if y not in (None, "") else op == "="
+    if op in ("=", "!=") and (_padded(x) or _padded(y)):
+        return (_norm(x) == _norm(y)) == (op == "=")
     a, b = _cmp_pair(x, y)
     if op == "=":
         return a == b
@@ -935,14 +1205,17 @@ def _out(v):
       {"path": _STR, "sheet": _STR, "where": {"type": "array", "items": {"type": "object"}},
        "group_by": {"type": "array", "items": _STR}, "agg": {"type": "object"}, "sort": {"type": "object"},
        "limit": {"type": "integer"}},
-      required=["path"], risk=read_risk("path"), sub_ok=True)
+      required=["path"], risk=read_risk("path"), sub_ok=True,
+      output=O({"source": O({"path": S(""), "sheet": S("")}), "columns": A("", S("")),
+                "rows": A("", {"type": "array"}), "rows_total": I(""), "rows_used": I("")}))
 def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort=None, limit=50):
-    p, wb = _open_wb(ctx, path)
-    try:
-        ws = _sheet(wb, sheet, path) if sheet else wb.worksheets[0]
-        header, rows = _table(ws)
-    finally:
-        wb.close()
+    return checked_read(ctx, _workbook_path(ctx, path), _query, ctx, path, sheet, where, group_by, agg, sort, limit)
+
+
+def _query(p, ctx, path, sheet, where, group_by, agg, sort, limit):
+    with ExcelValues(p) as reader:
+        ws = _sheet(reader.book, sheet, path) if sheet else reader.book.worksheets[0]
+        header, rows = _table(reader, ws)
     if not header:
         raise ToolError("「%s」是空的" % ws.title)
     limit = max(1, min(int(limit or 50), 200))
@@ -963,7 +1236,14 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
             totals.append(n)
         else:
             data.append((n, r))
-    hit = [(n, r) for n, r in data if all(_match(r[i], op, v) for i, op, v in conds)]
+    hit = []
+    for n, r in data:
+        # 先排除有明确依据的不符合行，不让条件的先后顺序影响公式缺口判定。
+        if any(not _match(r[i], op, v) for i, op, v in conds if not isinstance(r[i], UnverifiedCell)):
+            continue
+        for i, _, _ in conds:
+            _verified(r[i], ws.title, n, i)
+        hit.append((n, r))
     gcols = [_col(header, g) for g in (group_by or [])]
     aggs = []
     for k, fn in (agg or {}).items():
@@ -978,7 +1258,10 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
         if not aggs:
             aggs = [("*", None, "count")]
         groups, shown = {}, {}
+        required = set(gcols) | {idx for _, idx, _ in aggs if idx is not None}
         for n, r in hit:
+            for i in required:
+                _verified(r[i], ws.title, n, i)
             key = tuple(_norm(_key(r[i])) for i in gcols)     # 空格、全半角不同算同一组
             groups.setdefault(key, []).append(r)
             shown.setdefault(key, [_key(r[i]) for i in gcols])
@@ -1017,9 +1300,8 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
         if not gcols and not table:
             table = [[0 if fn == "count" or idx is None else None for _, idx, fn in aggs]]
     else:
-        columns = ["行号"] + [h for h in header if h]
-        keep = [i for i, h in enumerate(header) if h]
-        table = [[n] + [r[i] for i in keep] for n, r in hit]
+        columns = ["行号"] + header
+        table = [[n] + r for n, r in hit]
     if sort:
         if not isinstance(sort, dict) or "col" not in sort:
             raise ToolError('sort 要写成 {"col": 列名, "desc": true}')
@@ -1031,7 +1313,12 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
             cand = [i for i, c in enumerate(norm_cols) if c.startswith(s)]
             if not cand:
                 raise ToolError("sort 的列「%s」不在结果里。结果的列：%s" % (sort["col"], "、".join(columns)))
+            if len(cand) > 1:
+                raise ToolError("排序列不明确，请指定列名：%s" % "、".join(columns[i] for i in cand))
             si = cand[0]
+        if not (gcols or aggs) and si:
+            for n, r in hit:
+                _verified(r[si - 1], ws.title, n, si - 1)
 
         def sk(line):
             v = line[si]
@@ -1063,6 +1350,152 @@ def excel_query(ctx, path, sheet=None, where=None, group_by=None, agg=None, sort
         res["non_numeric_skipped"] = bad
     if not hit and rows:
         res["note"] = "没有符合条件的行。检查条件的写法，或先用 excel_read 看看这一列的值长什么样"
+    elif not (gcols or aggs) and any(isinstance(v, UnverifiedCell) for _, r in hit for v in r):
+        res["note"] = "有未计算公式或错误值，保留了原文，请核实后再用于计算。"
     else:
         res["note"] = "数字由程序计算。回答时原样引用，并写明出处（文件、工作表）"
+    if reader.cached:
+        res["note"] += " " + reader.CACHE_NOTE
     return res
+
+
+# ---------------- 图表（版本 21）----------------
+# 成品里带图表：给已有的 Excel 加一张图（数据取自表里的一块区域），给已有的 PPT 加一页图表（数据直接给）。
+# 两个都是程序画的原生图表（Excel、PowerPoint 里能点开改），不是图片。
+
+CHART_TYPES = ["bar", "line", "pie"]
+CHART_WORDS = {"bar": "柱状图", "line": "折线图", "pie": "饼图"}
+
+
+def _chart_kind(kind):
+    k = str(kind or "").strip().lower()
+    k = {"column": "bar", "柱状图": "bar", "柱形图": "bar", "条形图": "bar", "折线图": "line", "曲线图": "line", "饼图": "pie"}.get(k, k)
+    if k not in CHART_TYPES:
+        raise ToolError("type 只能是 bar（柱状图）、line（折线图）或 pie（饼图）")
+    return k
+
+
+@tool("xlsx_chart", "给一份已有的 Excel 加图表。数据取自工作表里的一块区域：第一行是表头，第一列是类别，后面每列是一组数",
+      {"path": S("Excel 文件，.xlsx"), "range": S("数据区域，如 A1:C13"), "type": S("bar 柱状图、line 折线图、pie 饼图"),
+       "sheet": S("数据在哪张表；不填是第一张"), "title": S("图表标题")},
+      required=["path", "range", "type"], risk=write_risk,
+      output=O({"path": S(""), "version": I(""), "sheet": S(""), "chart": S(""),
+                "series": I(""), "points": I("")}))
+def xlsx_chart(ctx, path, range, type, sheet=None, title=""):
+    openpyxl = _need("openpyxl", "openpyxl")
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    from openpyxl.utils import get_column_letter, range_boundaries
+    import zipfile
+    kind = _chart_kind(type)
+    p = policy.resolve(ctx.root, path, write=True)
+    if not p.lower().endswith(".xlsx") or not os.path.isfile(p):
+        raise ToolError("找不到这份 Excel（要 .xlsx）：%s。先用 write_xlsx 把数据写成表，再加图表。" % path)
+    try:
+        c1, r1, c2, r2 = range_boundaries(str(range).replace("$", "").strip())
+    except Exception:
+        raise ToolError("range 要写成 A1:C13 这样的区域")
+    if None in (c1, r1, c2, r2) or c2 - c1 < 1 or r2 - r1 < 1:
+        raise ToolError("数据区域至少要两列两行：第一行表头，第一列类别，后面是数")
+    try:
+        with zipfile.ZipFile(p) as z:
+            had = any(n.startswith(("xl/charts/", "xl/media/", "xl/pivotTables/")) for n in z.namelist())
+        wb = openpyxl.load_workbook(p)
+    except Exception as e:
+        raise ToolError("这份 Excel 打不开：%s" % e)
+    if sheet and sheet not in wb.sheetnames:
+        raise ToolError("没有叫「%s」的工作表。有的是：%s" % (sheet, "、".join(wb.sheetnames[:20])))
+    ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
+    r2, c2 = min(r2, ws.max_row), min(c2, ws.max_column)
+    if c2 - c1 < 1 or r2 - r1 < 1:
+        raise ToolError("这块区域里没有足够的数据（表里只有 %d 行 %d 列）" % (ws.max_row, ws.max_column))
+    if kind == "pie":
+        c2 = c1 + 1                                   # 饼图只画一组数
+    chart = {"bar": BarChart, "line": LineChart, "pie": PieChart}[kind]()
+    chart.add_data(Reference(ws, min_col=c1 + 1, min_row=r1, max_col=c2, max_row=r2), titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=c1, min_row=r1 + 1, max_row=r2))
+    chart.title = str(title or "")[:80] or None
+    chart.width, chart.height = 18, 10
+    anchor = "%s%d" % (get_column_letter(max(c2, ws.max_column) + 2), r1)
+    ws.add_chart(chart, anchor)
+    ver, old = save_document(ctx, p, wb.save, "加了%s" % CHART_WORDS[kind])
+    out = {"path": policy.relpath(ctx.root, p), "sheet": ws.title, "chart": CHART_WORDS[kind], "series": c2 - c1, "points": r2 - r1,
+           "at": anchor, "version": ver, "previous_saved_as": old}
+    if had:
+        out["note"] = "原文件里已有的图表、图片或透视表可能没有保留下来（旧的那份已经留着，需要时用 restore_file 恢复）。"
+    return out
+
+
+@tool("pptx_chart", "给一份已有的 PPT 加一页图表，数据直接给",
+      {"path": S("PPT 文件，.pptx"), "title": S("这一页的标题"), "type": S("bar 柱状图、line 折线图、pie 饼图"),
+       "categories": A("类别（横轴上的名字）", _STR),
+       "series": A("数据系列", O({"name": S("系列名"), "values": A("和类别一一对应的数", {"type": "number"})}))},
+      required=["path", "title", "type", "categories", "series"], risk=write_risk,
+      output=O({"path": S(""), "version": I(""), "slide": I(""), "chart": S(""),
+                "series": I(""), "points": I("")}))
+def pptx_chart(ctx, path, title, type, categories, series):
+    _need("pptx", "python-pptx")
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+    from pptx.util import Emu, Pt
+    kind = _chart_kind(type)
+    p = policy.resolve(ctx.root, path, write=True)
+    if not p.lower().endswith(".pptx") or not os.path.isfile(p):
+        raise ToolError("找不到这份 PPT（要 .pptx）：%s。先用 write_pptx 生成，再加图表页。" % path)
+    cats = [str(c) for c in (categories or [])]
+    if not 1 <= len(cats) <= 40:
+        raise ToolError("categories 要有 1 到 40 个")
+    rows = []
+    for sr in (series or [])[:8]:
+        vals = sr.get("values") if isinstance(sr, dict) else None
+        if not isinstance(vals, list) or len(vals) != len(cats) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            raise ToolError("每个系列的 values 要是 %d 个数，和 categories 一一对应" % len(cats))
+        rows.append((str(sr.get("name") or "数据")[:60], vals))
+    if not rows:
+        raise ToolError("series 至少要有一个")
+    if kind == "pie":
+        rows = rows[:1]
+    try:
+        prs = _open_pptx(p)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError("这份 PPT 打不开：%s" % e)
+    _check_slide_count(ctx, len(prs.slides) + 1)
+    _, content_l, blank_l = _pick_layouts(prs)
+    layout = content_l or blank_l
+    if layout is None:
+        raise ToolError("这份 PPT 里一个版式都没有，加不了页")
+    slide = prs.slides.add_slide(layout)
+    W, H = prs.slide_width, prs.slide_height
+    top = int(H * 0.22)
+    placed = False
+    for ph in list(slide.placeholders):
+        t = _ph_type(ph)
+        if t in (1, 3) and not placed:
+            ph.text_frame.text = str(title)[:120]
+            top = max(top, ph.top + ph.height + int(H * 0.02)) if ph.height else top
+            placed = True
+        else:
+            ph._element.getparent().remove(ph._element)      # 正文占位符不要，位置留给图表
+    if not placed:
+        box = slide.shapes.add_textbox(int(W * 0.06), int(H * 0.06), int(W * 0.88), int(H * 0.12))
+        box.text_frame.text = str(title)[:120]
+        box.text_frame.paragraphs[0].runs[0].font.size = Pt(28)
+    data = CategoryChartData()
+    data.categories = cats
+    for name, vals in rows:
+        data.add_series(name, vals)
+    xl = {"bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS, "pie": XL_CHART_TYPE.PIE}[kind]
+    top = min(top, int(H * 0.4))
+    frame = slide.shapes.add_chart(xl, Emu(int(W * 0.07)), Emu(top), Emu(int(W * 0.86)), Emu(int(H * 0.94) - top), data)
+    ch = frame.chart
+    ch.has_legend = kind == "pie" or len(rows) > 1
+    if ch.has_legend:
+        ch.legend.position = XL_LEGEND_POSITION.BOTTOM
+        ch.legend.include_in_layout = False
+    if kind == "pie":
+        ch.plots[0].has_data_labels = True
+        ch.plots[0].data_labels.show_percentage = True
+    ver, old = save_document(ctx, p, prs.save, "加了一页%s" % CHART_WORDS[kind])
+    return {"path": policy.relpath(ctx.root, p), "slide": len(prs.slides), "chart": CHART_WORDS[kind], "series": len(rows),
+            "points": len(cats), "version": ver, "previous_saved_as": old}

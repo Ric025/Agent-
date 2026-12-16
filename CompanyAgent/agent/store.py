@@ -1,12 +1,15 @@
 """账本：一个 SQLite 库，按顺序记下发生过的每件事。它是唯一的事实来源。"""
 from __future__ import annotations
-import json, os, sqlite3, threading, time, uuid, hashlib
+import json, logging, os, sqlite3, threading, time, uuid, hashlib
+from contextlib import closing, contextmanager, nullcontext
+from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT, path TEXT, instructions TEXT DEFAULT '',
   egress TEXT DEFAULT 'intranet', created REAL);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, workspace_id TEXT, title TEXT, status TEXT, revision INTEGER DEFAULT 1,
   kind TEXT DEFAULT 'task', parent_id TEXT, meta TEXT DEFAULT '{}', created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS pending_checkpoint_deletions(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, revision INTEGER, type TEXT,
   payload TEXT, ts REAL);
 CREATE INDEX IF NOT EXISTS ix_events_session ON events(session_id, seq);
@@ -26,6 +29,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, 
 CREATE TABLE IF NOT EXISTS memory_log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, memory_id TEXT, workspace_id TEXT,
   op TEXT, before TEXT, after TEXT, origin TEXT, session_id TEXT, undone INTEGER DEFAULT 0, entry TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS message_queue(id TEXT PRIMARY KEY, session_id TEXT, payload TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS kb_libraries(id TEXT PRIMARY KEY, name TEXT, note TEXT DEFAULT '', created REAL, updated REAL,
   workspace_id TEXT, synced REAL);
 CREATE TABLE IF NOT EXISTS kb_sources(id TEXT PRIMARY KEY, library_id TEXT, path TEXT, kind TEXT, added REAL);
@@ -53,8 +57,23 @@ INDEXED = {"user_message": ("user", "text"), "assistant_message": ("assistant", 
 #          denied 被拒绝 · voided 因改指令作废 · unknown 执行中途中断，结果未知
 
 
+_clock = threading.Lock()
+_last = 0.0
+
+
 def now():
-    return time.time()
+    """记账用的时间戳：保证这个进程里每取一次都比上一次大。
+    Windows 上自带的 Python 3.12，time.time() 一格大约 15 毫秒：连着记的几条（派工、子任务、插话、记忆）
+    会拿到同一个时间，"谁先谁后"就比不出来了（版本 37 第一次在 Windows 上跑测试时查出来的）。
+    同一格里的第二次起每次加一微秒；一格里记不了几千条，和真实时间的偏差可以不计。
+    电脑的钟真的被往回拨了（差一秒以上）就照新的钟走，不卡在旧时间上。"""
+    global _last
+    with _clock:
+        t = time.time()
+        if t <= _last and _last - t < 1.0:
+            t = _last + 1e-6
+        _last = t
+        return t
 
 
 def new_id(prefix=""):
@@ -94,6 +113,7 @@ class Store:
         self._migrate()
         self._migrate_kb()
         self._backfill_fts()
+        self._retry_checkpoint_deletions()
 
     # ---- 启动时的迁移（幂等） ----
     def _migrate(self):
@@ -246,10 +266,11 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
             self.db.execute("BEGIN")
             try:
                 self.db.execute("DELETE FROM msg_fts")
+                # 旧会话的发言里可能有大批附件。逐条补索引，避免一次拉回全部事件。
                 rows = self.db.execute(
                     "SELECT e.seq, e.session_id, e.type, e.payload, e.ts, s.workspace_id FROM events e "
                     "JOIN sessions s ON s.id=e.session_id WHERE s.kind='task' AND e.type IN ('user_message','assistant_message') "
-                    "ORDER BY e.seq").fetchall()
+                    "ORDER BY e.seq")
                 for r in rows:
                     try:
                         payload = json.loads(r["payload"])
@@ -273,6 +294,51 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
     def delete_fts(self, sid):
         self.x("DELETE FROM msg_fts WHERE session_id=?", (sid,))
 
+    @contextmanager
+    def _stage_checkpoint_deletion(self, thread_ids):
+        """SqliteSaver 用独立的库；先执行删除，把事务保持到调用方完成账本提交之后。"""
+        path = os.path.join(os.path.dirname(self.path), "checkpoints.db")
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            yield
+            return
+        with closing(sqlite3.connect(path)) as checkpoints, checkpoints:
+            tables = {r[0] for r in checkpoints.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('checkpoints','writes')")}
+            for table in sorted(tables):
+                checkpoints.executemany("DELETE FROM " + table + " WHERE thread_id=?", [(sid,) for sid in thread_ids])
+            yield
+
+    def delete_sessions(self, ids):
+        if not ids:
+            return
+        with self._stage_checkpoint_deletion(ids):
+            with self.tx():
+                for sid in ids:
+                    self.delete_fts(sid)
+                    self.x("DELETE FROM events WHERE session_id=?", (sid,))
+                    self.x("DELETE FROM actions WHERE session_id=?", (sid,))
+                    self.x("DELETE FROM message_queue WHERE session_id=?", (sid,))
+                    self.x("DELETE FROM sessions WHERE id=?", (sid,))
+                    self.x("INSERT OR IGNORE INTO pending_checkpoint_deletions(thread_id) VALUES(?)", (sid,))
+        self._finish_checkpoint_deletions(ids)
+
+    def _finish_checkpoint_deletions(self, ids):
+        with self.tx():
+            self.db.executemany("DELETE FROM pending_checkpoint_deletions WHERE thread_id=?", [(sid,) for sid in ids])
+
+    def _retry_checkpoint_deletions(self):
+        # 账本先提交。崩溃在两个库的提交之间时，只补删用户确实删除的会话。
+        ids = [r["thread_id"] for r in self.q("SELECT thread_id FROM pending_checkpoint_deletions")]
+        if ids:
+            try:
+                with self._stage_checkpoint_deletion(ids):
+                    pass
+                self._finish_checkpoint_deletions(ids)
+            except (sqlite3.Error, OSError) as e:
+                logging.getLogger(__name__).warning("尚有对话的检查点未清理，下次启动重试：%s", e)
+
     # ---- 键值 ----
     def meta_get(self, key, default=None):
         r = self.one("SELECT value FROM meta WHERE key=?", (key,))
@@ -284,6 +350,15 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
     def tx(self):
         """一段要么全做、要么全不做的写操作：with store.tx(): ...（持有账本锁）。"""
         return _Tx(self)
+
+    @contextmanager
+    def read_snapshot(self):
+        """独立的只读连接。自首条查询到退出都看同一版 WAL，不挡住投递和停止。"""
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            yield _ReadSnapshot(self, db)
 
     # ---- 基础 ----
     def q(self, sql, args=()):
@@ -307,7 +382,7 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
     def add_workspace(self, name, path, instructions="", is_default=False):
         wid = new_id("w_")
         self.x("INSERT INTO workspaces(id,name,path,instructions,created,is_default) VALUES(?,?,?,?,?,?)",
-               (wid, name, os.path.abspath(path), instructions, now(), 1 if is_default else 0))
+               (wid, name, os.path.realpath(path), instructions, now(), 1 if is_default else 0))
         return self.workspace(wid)
 
     def workspace(self, wid):
@@ -341,8 +416,14 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
             s["mode"] = s.get("mode") or "cariai"
         return s
 
-    def sessions(self, workspace_id=None, kind="task", mode=None):
-        sql, args = "SELECT * FROM sessions WHERE kind=?", [kind]
+    def sessions(self, workspace_id=None, kind="task", mode=None, recoverable=False, live_sids=()):
+        if recoverable:
+            sql = ("SELECT s.*, COALESCE(q.n,0) AS queue_count FROM sessions s LEFT JOIN "
+                   "(SELECT session_id, COUNT(*) AS n FROM message_queue GROUP BY session_id) q ON q.session_id=s.id "
+                   "WHERE kind=? AND (status IN ('paused','failed','waiting_input') OR (status IN ('done','idle') AND q.n>0))")
+        else:
+            sql = "SELECT * FROM sessions WHERE kind=?"
+        args = [kind]
         if workspace_id:
             sql += " AND workspace_id=?"
             args.append(workspace_id)
@@ -350,10 +431,36 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
             sql += " AND COALESCE(mode,'cariai')=?"
             args.append(mode)
         rows = self.q(sql + " ORDER BY updated DESC", tuple(args))
+        out = []
         for s in rows:
             s["meta"] = json.loads(s["meta"] or "{}")
+            if recoverable and s["status"] == "waiting_input":
+                card = self.pending_handoff(s["id"]) if s["meta"].get("handoff_seq") or s["id"] in live_sids else None
+                if card is None:
+                    continue
+                s["handoff_seq"] = card["seq"]
             s["mode"] = s.get("mode") or "cariai"
-        return rows
+            out.append(s)
+        return out
+
+    def pending_handoff(self, sid):
+        """只读取本任务最后的提问，再检查它之后是否有对应的回答或工具结果。"""
+        session = self.session(sid)
+        seq = (session or {}).get("meta", {}).get("handoff_seq")
+        if seq:
+            q = self.one("SELECT seq, payload FROM events WHERE seq=? AND session_id=? AND type='question'", (seq, sid))
+        else:
+            q = self.one("SELECT seq, payload FROM events WHERE session_id=? AND type='question' ORDER BY seq DESC LIMIT 1", (sid,))
+        if not q:
+            return None
+        p = q["payload"] = json.loads(q["payload"])
+        if p.get("kind") != "human_check" or not p.get("call_id"):
+            return None
+        resolved = self.one(
+            "SELECT 1 FROM events WHERE session_id=? AND seq>? AND type IN ('answer','tool_result') "
+            "AND json_extract(payload,'$.call_id')=? AND COALESCE(json_extract(payload,'$.question_seq'),?)=? LIMIT 1",
+            (sid, q["seq"], p["call_id"], q["seq"], q["seq"]))
+        return None if resolved else q
 
     def set_session(self, sid, **fields):
         if "meta" in fields:
@@ -374,8 +481,15 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
                 s = self.one("SELECT revision FROM sessions WHERE id=?", (sid,))
                 revision = s["revision"] if s else 0
             t = now()
-            seq = self.x("INSERT INTO events(session_id,revision,type,payload,ts) VALUES(?,?,?,?,?)",
-                         (sid, revision, etype, json.dumps(payload, ensure_ascii=False), t))
+            media = etype == "tool_result" and payload.get("image") and payload.get("action_id")
+            with self.tx() if media and not self.db.in_transaction else nullcontext():
+                seq = self.x("INSERT INTO events(session_id,revision,type,payload,ts) VALUES(?,?,?,?,?)",
+                             (sid, revision, etype, json.dumps(payload, ensure_ascii=False), t))
+                if media:
+                    # 动作落盘后，事件提交前也能恢复图片。提交事件时同时清掉动作中暂存的图。
+                    self.x("UPDATE actions SET result=json_remove(result,'$.extra.image','$.extra.images') "
+                           "WHERE id=? AND session_id=? AND call_id=? AND state='done' AND result IS NOT NULL",
+                           (payload["action_id"], sid, payload.get("call_id")))
             if etype in INDEXED:
                 s = self.one("SELECT kind, workspace_id FROM sessions WHERE id=?", (sid,))
                 if s and s["kind"] == "task":
@@ -383,17 +497,93 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
             return {"seq": seq, "session_id": sid, "revision": revision, "type": etype, "payload": payload, "ts": t}
 
     def events(self, sid, since=0, types=None):
-        rows = self.q("SELECT * FROM events WHERE session_id=? AND seq>? ORDER BY seq", (sid, since))
-        out = []
+        # 先筛类型再取 payload。长任务的工具结果可能包含数十 MB 的图片和文件内容。
+        wanted = tuple(types or ())
+        where = " AND type IN (%s)" % ",".join("?" for _ in wanted) if wanted else ""
+        rows = self.q("SELECT * FROM events WHERE session_id=? AND seq>?" + where + " ORDER BY seq",
+                      (sid, since, *wanted))
         for r in rows:
-            if types and r["type"] not in types:
-                continue
             r["payload"] = json.loads(r["payload"])
-            out.append(r)
+        return rows
+
+    def result_index(self, sid, since):
+        """运行中的图增量取索引，避免每个工具调用都反序列化所有历史图片。"""
+        return self.q(
+            "SELECT seq, json_extract(payload,'$.call_id') AS cid, json_extract(payload,'$.source_version') AS version, "
+            "CASE WHEN json_type(payload,'$.image')='text' THEN max(1,coalesce(json_array_length(payload,'$.images'),0)) "
+            "ELSE 0 END AS pictures FROM events WHERE session_id=? AND seq>? AND type='tool_result' ORDER BY seq",
+            (sid, since))
+
+    def copy_events(self, src, dst, before_seq, types, void_text=""):
+        """把 src 对话里 before_seq 之前、类型在 types 里的事件抄进 dst（分出新对话用，版本 21）。
+        时间照抄，编号是新的；摘要事件里记的"覆盖到哪个编号"换成新编号；带着调用却没有结果的（被截在半路的），补一条作废的结果。
+        返回抄了多少条。"""
+        with self.lock:
+            d = self.one("SELECT kind, workspace_id FROM sessions WHERE id=?", (dst,)) or {}
+            rows = self.q("SELECT * FROM events WHERE session_id=? AND seq<? ORDER BY seq", (src, int(before_seq)))
+            seqmap, calls, done, last_ts, n = [], {}, set(), now(), 0
+            for r in rows:
+                if r["type"] not in types:
+                    continue
+                payload = json.loads(r["payload"])
+                if r["type"] in ("assistant_message", "model_retry", "summary", "summary_skipped", "image_observation") and isinstance(payload, dict):
+                    payload["inherited"] = True   # 分支保留历史，复制本身不再计用量
+                if r["type"] == "summary" and isinstance(payload, dict):
+                    upto = int(payload.get("upto_seq") or 0)
+                    payload["upto_seq"] = max([new for old, new in seqmap if old <= upto] or [0])
+                if r["type"] == "assistant_message":
+                    for c in (payload.get("tool_calls") or []):
+                        if isinstance(c, dict) and c.get("id"):
+                            calls[c["id"]] = c.get("name") or ""
+                elif r["type"] == "tool_result":
+                    done.add(payload.get("call_id"))
+                seq = self.x("INSERT INTO events(session_id,revision,type,payload,ts) VALUES(?,?,?,?,?)",
+                             (dst, 1, r["type"], json.dumps(payload, ensure_ascii=False), r["ts"]))
+                seqmap.append((r["seq"], seq))
+                last_ts = r["ts"]
+                n += 1
+                if r["type"] in INDEXED and d.get("kind") == "task":
+                    self._index(seq, dst, d.get("workspace_id"), r["type"], payload, r["ts"])
+            for cid, name in calls.items():
+                if cid not in done:
+                    self.x("INSERT INTO events(session_id,revision,type,payload,ts) VALUES(?,?,?,?,?)",
+                           (dst, 1, "tool_result", json.dumps({"call_id": cid, "tool": name, "ok": False, "content": void_text},
+                                                              ensure_ascii=False), last_ts))
+                    n += 1
+            return n
+
+    def usage(self, sid=None, since_ts=None, *, children_only=False):
+        """统计已记录的请求和服务返回的用量。子任务单列，摘要重试合计，本地整理和分组不计费。"""
+        # 统计全天时不把每个会话的回复和附件传回 Python。旧记录可能没有 usage。
+        sql = ("SELECT CASE WHEN type IN ('summary','summary_skipped') THEN json_extract(payload,'$.attempts') ELSE 1 END AS calls,"
+               "json_extract(payload,'$.usage.prompt_tokens') AS prompt,"
+               "json_extract(payload,'$.usage.completion_tokens') AS completion "
+               "FROM events WHERE type IN ('assistant_message','model_retry','summary','summary_skipped','image_observation') "
+               "AND json_valid(payload) AND json_extract(payload,'$.inherited') IS NOT 1 "
+               "AND json_extract(payload,'$.auto_read') IS NOT 1 AND json_extract(payload,'$.auto_overview') IS NOT 1 "
+               "AND json_type(payload,'$.auto_groups') IS NOT 'array' "
+               "AND json_extract(payload,'$.local_reply') IS NOT 1")
+        args = []
+        if sid is not None:
+            sql += (" AND session_id IN (SELECT id FROM sessions WHERE parent_id=? AND kind='sub')"
+                    if children_only else " AND session_id=?")
+            args.append(sid)
+        if since_ts is not None:
+            sql += " AND ts>=?"
+            args.append(float(since_ts))
+        out = {"calls": 0, "prompt": 0, "completion": 0}
+        for r in self.q(sql, tuple(args)):
+            for k in out:
+                try:
+                    out[k] += max(0, int(r[k] or 0))
+                except (TypeError, ValueError, OverflowError):
+                    pass
         return out
 
-    def events_all(self, since=0, limit=500):
-        rows = self.q("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?", (since, limit))
+    def events_all(self, since=0, limit=500, *, before=None):
+        where = "seq>?" if before is None else "seq>? AND seq<?"
+        args = (since, limit) if before is None else (since, before, limit)
+        rows = self.q("SELECT * FROM events WHERE " + where + " ORDER BY seq LIMIT ?", args)
         for r in rows:
             r["payload"] = json.loads(r["payload"])
         return rows
@@ -411,16 +601,14 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
         return self.action(aid)
 
     def action(self, aid):
-        a = self.one("SELECT * FROM actions WHERE id=?", (aid,))
-        if a:
-            a["args"] = json.loads(a["args"] or "{}")
-            a["result"] = json.loads(a["result"]) if a["result"] else None
-        return a
+        return _action(self.one("SELECT * FROM actions WHERE id=?", (aid,)))
 
     def actions(self, sid, states=None):
-        rows = self.q("SELECT id FROM actions WHERE session_id=? ORDER BY created", (sid,))
-        out = [self.action(r["id"]) for r in rows]
-        return [a for a in out if not states or a["state"] in states]
+        # 只取需要的动作。加载审批卡不应逐条读取和反序列化已经完成的工具结果。
+        wanted = (states,) if isinstance(states, str) else tuple(states or ())
+        where = " AND state IN (%s)" % ",".join("?" for _ in wanted) if wanted else ""
+        rows = self.q("SELECT * FROM actions WHERE session_id=?" + where + " ORDER BY created, rowid", (sid, *wanted))
+        return [_action(a) for a in rows]
 
     def set_action(self, aid, state, result=None):
         if result is None:
@@ -448,6 +636,21 @@ CREATE TABLE IF NOT EXISTS kb_eval_runs(id TEXT PRIMARY KEY, ts REAL, mode TEXT,
             self.x("DELETE FROM tool_settings WHERE tool=?", (tool,))
         else:
             self.x("INSERT INTO tool_settings(tool,setting) VALUES(?,?) ON CONFLICT(tool) DO UPDATE SET setting=excluded.setting", (tool, setting))
+
+
+class _ReadSnapshot(Store):
+    """复用相同的行解码规则，不运行建库、迁移或后台清理。SQLite 以只读方式打开。"""
+    def __init__(self, source, db):
+        self.path, self.trigram = source.path, source.trigram
+        self.db = db
+        self.lock = threading.RLock()
+
+
+def _action(a):
+    if a:
+        a["args"] = json.loads(a["args"] or "{}")
+        a["result"] = json.loads(a["result"]) if a["result"] else None
+    return a
 
 
 def _ws(w):

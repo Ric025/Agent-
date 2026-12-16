@@ -7,7 +7,8 @@ LangGraph 恢复时会把被中断的节点从头再跑一遍。这里验证：�
 会一路冲出 LangGraph 和任务线程，留下 actions 表里一条 running 的动作和停在工具节点上的检查点，
 和进程被杀掉时的现场一样。"""
 from __future__ import annotations
-import os, unittest
+import os, sqlite3, subprocess, sys, unittest
+from contextlib import closing
 from helpers import Case, wait_until, HAS_LG, LG_SKIP
 from agent.llm import MockLLM
 from agent.loop import UNKNOWN_TEXT
@@ -19,6 +20,96 @@ def tc(*calls, content=""):
 
 class Crash(BaseException):
     """模拟进程在工具执行中途被杀。"""
+
+
+@unittest.skipUnless(HAS_LG, LG_SKIP)
+class CheckpointDeletion(Case):
+    def populated(self):
+        e = self.lg_env([{"content": "完成"}] * 4)
+        parent = e.start("目标")
+        self.assertTrue(e.rt.wait_idle(parent))
+        child = e.rt.store.add_session(e.ws["id"], kind="sub", parent_id=parent)["id"]
+        grandchild = e.rt.store.add_session(e.ws["id"], kind="sub", parent_id=child)["id"]
+        other = e.new_session()
+        for sid in (child, grandchild, other):
+            e.rt.send_message(sid, "记住这一步")
+            self.assertTrue(e.rt.wait_idle(sid))
+        return e, (parent, child, grandchild), other
+
+    def check_deleted(self, e, targets, other):
+        for sid in targets:
+            self.assertIsNone(e.rt.store.session(sid))
+            self.assertEqual(e.rt.store.events(sid), [])
+        self.assertIsNotNone(e.rt.store.session(other))
+        with closing(sqlite3.connect(os.path.join(e.home, "checkpoints.db"))) as db:
+            for table in ("checkpoints", "writes"):
+                ids = {row[0] for row in db.execute("SELECT DISTINCT thread_id FROM " + table)}
+                self.assertEqual(ids, {other}, table)
+
+    def test_delete_restarted_tree(self):
+        for kernel in ("langgraph", "builtin"):
+            with self.subTest(kernel=kernel):
+                e, targets, other = self.populated()
+                e.cfg.update({"kernel": kernel})
+                e.restart()
+                e.rt.delete_session(targets[0])
+                self.check_deleted(e, targets, other)
+
+    def test_cleanup_failure_preserves_chat_for_retry(self):
+        e, targets, other = self.populated()
+        e.restart()
+        with closing(sqlite3.connect(os.path.join(e.home, "checkpoints.db"))) as db:
+            db.execute("CREATE TRIGGER stop_cleanup BEFORE DELETE ON writes "
+                       "BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable'); END")
+            db.commit()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "checkpoint unavailable"):
+                e.rt.delete_session(targets[0])
+            for sid in targets:
+                self.assertTrue(e.rt.store.events(sid))
+                self.assertGreater(db.execute("SELECT count(*) FROM checkpoints WHERE thread_id=?", (sid,)).fetchone()[0], 0)
+            db.execute("DROP TRIGGER stop_cleanup")
+            db.commit()
+        e.rt.delete_session(targets[0])
+        self.check_deleted(e, targets, other)
+
+    def test_process_dies_around_ledger_commit(self):
+        # 真子进程在账本事务提交的两侧分别退出，不会运行 finally 或正常关闭 SQLite。
+        child = """
+import os, sys
+from contextlib import contextmanager
+from agent.config import Config
+from agent.runtime import Runtime
+from agent.llm import MockLLM
+home, sid, edge = sys.argv[1:]
+rt = Runtime(Config(home), lambda: MockLLM([]))
+transaction = rt.store.tx
+@contextmanager
+def cut():
+    with transaction():
+        yield
+        deleted = not rt.store.session(sid)
+        if deleted and edge == 'before':
+            os._exit(91)
+    if deleted and edge == 'after':
+        os._exit(92)
+rt.store.tx = cut
+rt.delete_session(sid)
+"""
+        for edge, rc in (("before", 91), ("after", 92)):
+            with self.subTest(edge=edge):
+                e, targets, other = self.populated()
+                work = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                proc = subprocess.run([sys.executable, "-c", child, e.home, targets[0], edge], cwd=work, timeout=30)
+                self.assertEqual(proc.returncode, rc)
+                e.restart()
+                if edge == "before":
+                    # 尚未提交删除。任务和检查点应同时在原位，用户仍可重试。
+                    with closing(sqlite3.connect(os.path.join(e.home, "checkpoints.db"))) as db:
+                        for sid in targets:
+                            self.assertTrue(e.rt.store.session(sid))
+                            self.assertGreater(db.execute("SELECT count(*) FROM checkpoints WHERE thread_id=?", (sid,)).fetchone()[0], 0)
+                    e.rt.delete_session(targets[0])
+                self.check_deleted(e, targets, other)
 
 
 @unittest.skipUnless(HAS_LG, LG_SKIP)
@@ -159,6 +250,64 @@ class LGRecovery(Case):
         self.assertEqual(e.read("b.txt"), "2")
         ids = [c["id"] for ev in rt.store.events(sid, types=("assistant_message",)) for c in ev["payload"]["tool_calls"]]
         self.assertEqual(len(ids), len(set(ids)))
+
+    def test_only_ledger_no_replay_of_running_or_completed_write(self):
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                self.runs.clear()
+                e = self.lg_env([tc(("_crash_test", {"path": "r.txt"}))])
+                sid, aid = self._crash_run(e)
+                if completed:
+                    e.rt.store.set_action(aid, "done", {"ok": True, "content": "文件已写好"})
+                rt = e.restart(MockLLM([{"content": "复核了文件。"}]))
+                rt.lg.reset_thread(sid)
+                rt.recover()
+                self.assertFalse(e.mock.calls)
+                rt.control(sid, "resume")
+                self.assertTrue(rt.wait_idle(sid, 10))
+                self.assertEqual(rt.store.action(aid)["state"], "done" if completed else "unknown")
+                self.assertEqual(len(e.results(sid)), 1)
+                self.assertEqual(e.results(sid)[0]["content"], "文件已写好" if completed else UNKNOWN_TEXT)
+                self.assertEqual(self.runs, ["r.txt"])
+
+    def test_only_ledger_preserve_approval_after_previous_tool(self):
+        for allow in (False, True):
+            with self.subTest(allow=allow):
+                e = self.lg_env([tc(("read_file", {"path": "a.txt"})),
+                                 tc(("write_file", {"path": "a.txt", "content": "新"}))], mode="full")
+                e.write("a.txt", "旧")
+                sid = e.start("核对后更新")
+                self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
+                aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
+                rt = e.restart(MockLLM([{"content": "已核对。"}]))
+                rt.lg.reset_thread(sid)
+                rt.recover()
+                rt.control(sid, "resume")
+                self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=6), e.results(sid))
+                self.assertEqual(e.read("a.txt"), "旧")
+                self.assertEqual(len(e.events(sid, ("approval_requested",))), 1)
+                self.assertEqual(e.mock.calls, [])
+                rt.decide(aid, allow)
+                self.assertTrue(rt.wait_idle(sid, 10))
+                self.assertEqual(e.read("a.txt"), "新" if allow else "旧")
+                self.assertEqual([r["ok"] for r in e.results(sid)], [True, allow])
+                self.assertEqual(len(e.mock.calls), 1)
+
+    def test_only_ledger_superseded_write_stays_void(self):
+        e = self.lg_env([tc(("write_file", {"path": "b.txt", "content": "新"}))])
+        e.write("b.txt", "旧")
+        sid = e.start("请更新")
+        self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=8))
+        aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
+        rt = e.restart(MockLLM([{"content": "按新的要求不修改。"}]))
+        rt.lg.reset_thread(sid)
+        rt.recover()
+        rt.decide(aid, True)
+        rt.send_message(sid, "不要更新了")
+        self.assertTrue(rt.wait_idle(sid, 10))
+        self.assertEqual(e.read("b.txt"), "旧")
+        self.assertEqual(rt.store.action(aid)["state"], "voided")
+        self.assertEqual(e.mock.calls[0][-1]["content"], "不要更新了")
 
     def test_task_from_builtin_kernel(self):
         """旧内核留下的任务（没有检查点）：继续时把账本投影成消息交给新内核，执行中的动作判为结果未知。"""

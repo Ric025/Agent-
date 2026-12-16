@@ -1,6 +1,7 @@
 """定时任务：到点新开一个任务。时间规则用大白话。"""
 from __future__ import annotations
 import re, threading, time
+from .hooks import HookDenied
 
 WEEK = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6,
         "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
@@ -59,6 +60,14 @@ class Scheduler(threading.Thread):
                     reviewer.scan_idle()
             except Exception:
                 pass
+            try:
+                # 版本 27：每 6 小时整理一次自己学的技能（很久没用的标出来、更久的归档，见 skills.curate）
+                last = getattr(self, "_curated", 0)
+                if time.time() - last > 6 * 3600 and not getattr(self.rt, "closing", False):
+                    self._curated = time.time()
+                    self.rt.skills.curate()
+            except Exception:
+                pass
 
     def fire_due(self, at=None):
         at = at or time.time()
@@ -69,6 +78,9 @@ class Scheduler(threading.Thread):
                 self.rt.store.x("UPDATE schedules SET enabled=0, last_run=? WHERE id=?", (at, sc["id"]))
             else:
                 self.rt.store.x("UPDATE schedules SET next_run=?, last_run=? WHERE id=?", (next_run(sc["spec"], at), at, sc["id"]))
-            self.rt.send_message(s["id"], sc["prompt"])
+            try:
+                self.rt.send_message(s["id"], sc["prompt"])
+            except HookDenied as e:
+                self.rt.emit(s["id"], "notice", {"text": "这次定时任务没有开始。%s" % e})
             fired.append(s["id"])
         return fired

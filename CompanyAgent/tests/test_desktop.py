@@ -2,7 +2,7 @@
 from __future__ import annotations
 import unittest
 
-from helpers import Case
+from helpers import Case, HAS_LG, LG_SKIP
 from agent import capability, context, desktop, pageview
 
 
@@ -43,6 +43,10 @@ def names(e):
 class Desktop(Case):
     def setUp(self):
         super().setUp()
+        from unittest.mock import patch
+        builtin = patch.object(desktop, "_windows", return_value=desktop.Driver())
+        builtin.start()  # 本组独立测试无组件和自定义组件，与构建机是否有 Office 无关。
+        self.addCleanup(builtin.stop)
         self.drv = None
         from agent import browser
         self._orig_comp = browser.component_ok
@@ -124,6 +128,68 @@ class Desktop(Case):
         self.assertEqual((f["ok"], f["reason_kind"]), (False, "component"))
         self.assertEqual(f["reason"], "这台电脑上还没有桌面操控组件，无法使用「操作桌面程序」。")
         self.assertNotIn("desktop_do", names(e))
+
+    def test_launch_signal_is_not_a_file_read_or_an_instructions_question(self):
+        from agent import toolsets
+        for text in ("帮我打开 Excel，把 报销单.xlsx 的 A1 改成 100。", "启动桌面版 Word", "Open Microsoft Excel."):
+            self.assertIn("desktop", dict(toolsets.signals(text)), text)
+        for text in ("打开 Excel 表格看看", "打开 Excel.xlsx", "我想知道怎么打开 Excel", "不要打开 Excel",
+                     "打开 Word 文档", "打开 Excel 网页版"):
+            self.assertNotIn("desktop", dict(toolsets.signals(text)), text)
+
+    def check_unavailable(self, make):
+        reason = capability.component_reason("desktop")
+        e = make([{"content": "好的，已取消。"}, {"content": "成功打开了 Excel。"},
+                  {"content": reason}, {"content": "可以双击文档。"},
+                  {"content": "我没有成功打开 Excel。尚未修改文件。"},
+                  {"content": "已打开 Excel，但尚未修改文件。请手工核对。"},
+                  {"content": "Excel 已打开的工作簿只能手动另存。"}],
+                 model={"caps": {"vision": True, "pointing": "pixel"}})
+        sid = e.new_session()
+        for text, expected in [("帮我打开 Excel，把 报销单.xlsx 的 A1 改成 100。", reason + "\n\n好的，已取消。"),
+                               ("请启动 Excel。", reason), ("打开 Word。", reason),
+                               ("怎么打开 Excel？", "可以双击文档。"),
+                               ("请打开 Excel。", reason + "\n\n我没有成功打开 Excel。尚未修改文件。"),
+                               ("请打开 Excel。", reason + "\n\n尚未修改文件。请手工核对。"),
+                               ("请打开 Excel。", reason + "\n\nExcel 已打开的工作簿只能手动另存。")]:
+            e.rt.send_message(sid, text)
+            self.assertTrue(e.rt.wait_idle(sid, 10))
+            self.assertEqual(e.events(sid, ("assistant_message",))[-1]["payload"]["content"], expected)
+        self.assertFalse(e.events(sid, ("tool_result",)))
+
+    def test_unavailable_reason_survives_short_or_conflicting_replies(self):
+        self.check_unavailable(self.env)
+
+    def check_failed_search(self, make):
+        text = "工作区和常见的桌面、下载目录里都没找到报销单.xlsx。\n请拖入文件。"
+        e = make([{"tool_calls": [("list_dir", {"path": "不存在的目录"})]}, {"content": text},
+                  {"tool_calls": [("list_dir", {"path": "."})]}, {"content": "当前工作区没找到。"}],
+                 mode="full", model={"caps": {"vision": True, "pointing": "pixel"}})
+        sid = e.new_session()
+        for idx in range(2):
+            e.rt.send_message(sid, "帮我打开 Excel，把报销单.xlsx 的 A1 改成 100。")
+            self.assertTrue(e.rt.wait_idle(sid, 10))
+            result = e.events(sid, ("assistant_message",))[-1]["payload"]["content"]
+            self.assertIn(capability.component_reason("desktop"), result)
+            if not idx:
+                self.assertFalse(e.results(sid)[0]["ok"])
+                self.assertNotIn("都没找到", result)
+                self.assertIn("未能查完", result)
+                self.assertIn("请拖入文件", result)
+            else:
+                self.assertIn("当前工作区没找到", result)
+                self.assertNotIn("未能查完", result)
+
+    def test_failed_directory_search_cannot_prove_absence(self):
+        self.check_failed_search(self.env)
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_graph_failed_directory_search_cannot_prove_absence(self):
+        self.check_failed_search(self.lg_env)
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_graph_unavailable_reason_survives_short_or_conflicting_replies(self):
+        self.check_unavailable(self.lg_env)
 
     def test_platform_filter(self):
         d = FakeDriver()

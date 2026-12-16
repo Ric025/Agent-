@@ -75,6 +75,15 @@ class Overlay(unittest.TestCase):
     def parse(self, raw):
         return shm.parse_overlay(self.cfg, raw)
 
+    def test_shared_desktop_policy_can_only_turn_off_native_control(self):
+        for value in (True, 0, 1, "false", None, {}):
+            overlay, report, _ = self.parse({"locked": {"desktop": {"enabled": value}}})
+            self.assertEqual(overlay["locked"], {})
+            self.assertIn("desktop.enabled", [entry["key"] for entry in report["ignored"]])
+        overlay, report, _ = self.parse({"locked": {"desktop": {"enabled": False}}})
+        self.assertEqual(overlay["locked"], {("desktop", "enabled"): False})
+        self.assertEqual(report["locked"], ["desktop.enabled"])
+
     def test_whitelist_and_reasons(self):
         ov, rep, prob = self.parse(SETTINGS)
         self.assertEqual(prob, "")
@@ -177,6 +186,15 @@ class Base(ApiCase):
 
 
 class SettingsApi(Base):
+    def test_corp_can_disable_desktop_without_disabling_other_controls(self):
+        write_json(os.path.join(self.share, "settings.json"), {"locked": {"desktop": {"enabled": False}}})
+        self.configure()
+        _, current = self.req("GET", "/api/settings")
+        self.assertFalse(current["config"]["desktop"]["enabled"])
+        self.assertIn("desktop.enabled", current["locked"])
+        self.assertEqual(self.req("POST", "/api/settings", {"desktop": {"enabled": True}})[0], 400)
+        self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"sub_agent_steps": 0}})[0], 200)
+
     def test_unconfigured(self):
         st, r = self.req("GET", "/api/shared")
         self.assertEqual(st, 200)
@@ -467,7 +485,9 @@ class Libraries(Base):
         fake = FakeEmbedding()
         try:
             emb = {"engine": "openai", "base_url": fake.base_url, "model": "fake-embed"}
-            self.admin.cfg.update({"embedding": emb})
+            # 共享包复用的是 SQLite 里的向量；使用 Chroma 的员工在本机单独建向量索引。
+            self.admin.cfg.update({"embedding": emb, "kb": {"engine": "builtin"}})
+            self.e.cfg.update({"kb": {"engine": "builtin"}})
             self.admin.rt.kb.indexer.enqueue(self.lib["id"])
             self.assertTrue(self.admin.rt.kb.indexer.wait_idle(20))
             self.assertTrue(wait_until(lambda: self.admin.rt.store.one("SELECT COUNT(*) AS n FROM kb_vectors")["n"] > 0, 10))

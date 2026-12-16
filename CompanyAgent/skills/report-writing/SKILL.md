@@ -10,7 +10,7 @@ description: 写汇报材料（周报、月报、经营分析、专题汇报）�
 ## 步骤
 
 1. **弄清三件事**（不清楚就用 `ask_user` 问，一次问完）：给谁看、讲什么事、篇幅（一页纸还是完整报告）。
-2. **收集素材。** `list_dir`、`search_files` 找相关文件；`read_file` 读文字材料，`excel_inspect` / `excel_read` 读表格。材料多时可以用 `spawn_agent` 派助手分头读，让它带回要点和出处。
+2. **收集素材。** `list_dir`、`search_files` 找相关文件；`read_file` 读文字材料，`excel_inspect` / `excel_read` 读表格。材料多时可以用 `spawn_agent` 派助手分头读（几个任务一起放进 `tasks`，同时做），让它带回要点和出处。
 3. **算数字。** 同比、环比、占比、合计等用 `run_python` 计算，不要心算。保留计算用的代码思路，汇报里的每个数字都要能追溯到文件。
 4. **先列提纲再写。** 用 `todo_write` 记下提纲各部分。
 5. **生成文档。** `write_docx`，`path` 建议 `汇报/<主题>_<日期>.docx`。markdown 支持 `#` 标题、段落、`-` 列表、`1.` 编号、`|` 表格、`**加粗**`。

@@ -150,7 +150,7 @@ class Suggestion(Case):
         return [x["payload"] for x in e.events(sid, ("suggestion",))]
 
     def test_once(self):
-        e = self.env(reads(3) + [{"content": "做完了"}] + reads(3) + [{"content": "又做完了"}], skills={"suggest_after": 3},
+        e = self.env(reads(3) + [{"content": "做完了"}] + reads(3) + [{"content": "又做完了"}], skills={"suggest_after": 3, "auto_learn": "ask"},
                      tools={"loop_guard": 0})     # 脚本故意重复同一个调用：不拦
         sid = e.start("整理一下")
         self.assertTrue(e.wait_status(sid, "done"))
@@ -163,7 +163,7 @@ class Suggestion(Case):
         self.assertFalse(any("存成技能，下次" in str(m.get("content")) for m in e.mock.calls[-1]))
 
     def test_counts_since_last_user_message(self):
-        e = self.env(reads(2) + [{"content": "好"}] + reads(2) + [{"content": "好"}], skills={"suggest_after": 3})
+        e = self.env(reads(2) + [{"content": "好"}] + reads(2) + [{"content": "好"}], skills={"suggest_after": 3, "auto_learn": "ask"})
         sid = e.start("一")
         self.assertTrue(e.wait_status(sid, "done"))
         e.rt.send_message(sid, "二")
@@ -172,18 +172,18 @@ class Suggestion(Case):
         self.assertEqual(self.suggestions(e, sid), [])
 
     def test_off_and_failures(self):
-        e = self.env(reads(3) + [{"content": "好"}], skills={"suggest_after": 0})
+        e = self.env(reads(3) + [{"content": "好"}], skills={"suggest_after": 0, "auto_learn": "ask"})
         sid = e.start("x")
         self.assertTrue(e.wait_status(sid, "done"))
         self.assertEqual(self.suggestions(e, sid), [])
         bad = [tc(("read_file", {"path": "没有.txt"})) for _ in range(3)]
-        e = self.env(bad + [{"content": "好"}], skills={"suggest_after": 3})
+        e = self.env(bad + [{"content": "好"}], skills={"suggest_after": 3, "auto_learn": "ask"})
         sid = e.start("x")
         self.assertTrue(e.wait_status(sid, "done"))
         self.assertEqual(self.suggestions(e, sid), [])                             # 失败的调用不算
 
     def test_not_after_skill_save(self):
-        e = self.env(reads(2) + [save(), {"content": "存好了"}], skills={"suggest_after": 3})
+        e = self.env(reads(2) + [save(), {"content": "存好了"}], skills={"suggest_after": 3, "auto_learn": "ask"})
         e.rt.store.set_tool_setting("skill_save", "allow")
         sid = e.start("x")
         self.assertTrue(e.wait_status(sid, "done"))
@@ -203,7 +203,11 @@ class SkillApi(ApiCase):
         src = {x["name"]: x["source"] for x in items}
         self.assertEqual((src["my-weekly"], src["slides"]), ("user", "builtin"))
         st, d = self.req("GET", "/api/skills/my-weekly")
-        self.assertEqual(d, {"name": "my-weekly", "description": "写周报", "source": "user", "body": "步骤一"})
+        base = {k: d[k] for k in ("name", "description", "source", "body", "origin", "installed", "files")}
+        self.assertEqual(base, {"name": "my-weekly", "description": "写周报", "source": "user", "body": "步骤一",
+                                "origin": "", "installed": None, "files": []})   # 后三项是"从外面装的技能"用的（tests/test_skillhub.py）
+        # 版本 27 多出来的：是不是自己学的、能不能改、用量、有没有上一份、合不合 agentskills.io 的规范
+        self.assertEqual((d["learned"], d["editable"], d["has_backup"], d["spec"]["ok"]), (False, True, False, True))
         st, d = self.req("GET", "/api/skills/slides")
         self.assertEqual((st, d["source"]), (200, "builtin"))
         self.assertTrue(d["body"])

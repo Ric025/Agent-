@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "本机办公助手",
+  "version": "1.1.0",
+  "description": "让这台电脑上的办公助手在你的 Chrome 里操作「助手」那一组标签页。只连本机，不连外网。",
+  "permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "本机办公助手", "default_popup": "popup.html" },
+  "minimum_chrome_version": "125"
+}

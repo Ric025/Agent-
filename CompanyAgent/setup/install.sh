@@ -305,7 +305,8 @@ pip_install -r "$HERE/requirements-core.txt" \
 say "  可选的（逐个装，装不上只少对应的功能）："
 EXTRA_FAILED=""
 while IFS= read -r line || [ -n "$line" ]; do
-  spec="${line%%#*}"; spec="${spec%%;*}"          # 去掉注释和 ; 后面的条件（.venv 一定是 3.11 以上，用不上）
+  case "$line" in *'sys_platform == "win32"'*) continue ;; esac
+  spec="${line%%#*}"; spec="${spec%%;*}"          # 当前 .venv 一定是 3.11 以上
   spec="$(echo "$spec" | sed 's/[[:space:]]*$//')"
   case "$spec" in ''|'#'*) continue ;; esac
   name="$(echo "$spec" | sed 's/[<>=!;~ ].*//')"

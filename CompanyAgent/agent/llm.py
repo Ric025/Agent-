@@ -1,7 +1,8 @@
 """模型接入：OpenAI 兼容的 Chat Completions。端点池、失败换台、流式、工具调用。
 服务端不支持原生工具调用时，自动退到"JSON 模式"：让模型每次输出一个 JSON 对象。"""
 from __future__ import annotations
-import json, time, urllib.request, urllib.error, socket, threading
+import http.client, json, time, urllib.request, urllib.error, socket, threading
+from . import toolstream
 
 
 class LLMError(Exception):
@@ -18,7 +19,30 @@ class _ToolsUnsupported(Exception):
     pass
 
 
-VISION_HINTS = ("image", "vision", "multimodal", "multi-modal", "图片", "图像")
+SHORTER_REPLY = ("上一条输出达到长度上限，整条已丢弃，其中的动作均未执行。"
+                 "请精简说明，一次只做一个完整步骤。不能省略用户要求的明细，也不要重做已经执行的步骤。")
+ARGUMENT_ERROR = "模型返回的工具参数不完整或有歧义，本批动作均未执行。"
+RETRY_HINTS = {"output_limit": SHORTER_REPLY,
+               "tool_arguments": ARGUMENT_ERROR + "请只发一个完整调用，参数必须是一个 JSON 对象，每个字段只填写一次。"}
+
+
+def check_finish(reason, *, usage=None):
+    """回复可能恰好在完整 JSON 后断开。只在协议确认正常结束后才解析、执行或提交。"""
+    if reason in ("stop", "tool_calls", "function_call", "eos", "eos_token", "end_turn", "stop_sequence"):
+        return
+    if reason in ("length", "max_tokens"):
+        error = LLMError("模型输出达到长度上限，已丢弃截断的回复。可缩小单步任务后继续。", "output_limit")
+        error.usage = usage
+        raise error
+    if reason == "content_filter":
+        raise LLMError("模型服务过滤了本次回复，未执行其中的动作。", "http")
+    if reason in ("aborted", "insufficient_system_resource", "error", "cancelled"):
+        raise LLMError("模型服务中断了生成，已丢弃未完成的回复。", "unreachable")
+    raise LLMError("没有收到模型正常结束的标记，已丢弃未完成的回复。", "unreachable")
+
+
+VISION_HINTS = ("image", "vision", "multimodal", "multi-modal", "图片", "图像")      # 留着给老代码引用；判断改用 capability.image_error
+NO_MODEL = "还没有添加模型，现在不能对话。到「设置 → 模型」里点“添加模型”。"
 
 
 class ChatResult:
@@ -111,6 +135,7 @@ class OpenAIClient:
         self.rt = rt
         self.idx = 0
         self.json_mode = cfg.get("model", "tool_mode") == "json"
+        self._json_endpoints = set()
         self.begin_run()
 
     def begin_run(self):
@@ -145,29 +170,37 @@ class OpenAIClient:
             return eps[self.idx] if 0 <= self.idx < len(eps) else (eps[0] if eps else None)
         order, why = self._order(caps, messages, tools)
         if not order:
-            raise LLMError(why, "no_vision")
+            raise self._unavailable(why)
         return eps[order[0]]
+
+    def _unavailable(self, why):
+        from . import egress
+        eps = self.cfg.get("endpoints") or []
+        if not any(egress.current_endpoint(ep, self.cfg) for ep in eps):
+            return LLMError(why or "没有授权的可用模型，任务已暂停。", "blocked")
+        return LLMError(why, "no_vision")
 
     def _order(self, caps, messages, tools):
         from . import capability, context
         size = context.estimate(messages) + context.estimate_tools(tools)
         return caps.candidates(need_tools=bool(tools), need_vision=capability.has_images(messages), size=size,
-                               sticky=self.sticky, max_output=int(self.cfg.get("model", "max_output", default=4096) or 4096))
+                               sticky=self.sticky, images=capability.count_images(messages))
 
     def _endpoints(self):
         eps = self.cfg.get("endpoints") or []
         if not eps:
-            raise LLMError("没有配置模型端点", "unreachable")
+            raise LLMError(NO_MODEL, "unreachable")
         return eps[self.idx:] + eps[:self.idx]
 
-    def chat(self, messages, tools=None, on_delta=None, cancel=None, max_tokens=None, temperature=None):
+    def chat(self, messages, tools=None, on_delta=None, cancel=None, max_tokens=None, temperature=None, *,
+             vision_ctx=None, page_batch=False):
         caps = self._caps()
         if caps is None:
             return self._chat_pool(self._endpoints(), messages, tools, on_delta, cancel, max_tokens, temperature)
         from . import capability
         all_eps = [e for e in (self.cfg.get("endpoints") or []) if isinstance(e, dict)]
         if not all_eps:
-            raise LLMError("没有配置模型端点", "unreachable")
+            raise LLMError(NO_MODEL, "unreachable")
         tried = set()
         last = None
         while True:
@@ -175,23 +208,64 @@ class OpenAIClient:
             order = [i for i in order if i not in tried]
             if not order:
                 if why:
-                    raise LLMError(why, "no_vision")
+                    raise self._unavailable(why)
                 raise last or LLMError("所有模型端点都不可用", "unreachable")
             base = (caps.candidates()[0] or [0])[0]
             for i in order:
                 ep = all_eps[i]
                 tried.add(i)
+                if tools and not caps.qualifies(ep, i, tools=True):
+                    if self.cfg.get("model", "tool_mode") == "native":
+                        last = LLMError("这一步需要工具，当前模型不支持原生工具调用。", "http")
+                        continue
+                    self._json_endpoints.add(capability.ep_key(ep))
                 try:
-                    res = self._chat_pool([ep], messages, tools, on_delta, cancel, max_tokens, temperature)
+                    from . import visionbatch
+                    limit = caps.request_image_limit(ep)
+                    for again in range(6):
+                        total = capability.count_images(messages)
+                        if page_batch and 0 < limit < total:
+                            from .scanread import Rebatch
+                            raise Rebatch(limit)
+                        had = min(limit, total)
+                        try:
+                            staged = visionbatch.prepare(messages, limit, ep, self.cfg, caps, vision_ctx, cancel)
+                            sent = capability.fit_images(staged, limit)
+                            had = capability.count_images(sent)
+                            # 摘要/回顾可能改用输出额度较小的后备服务，不能带着首台的额度重发。
+                            limit_out = caps.output_of(ep)
+                            res = self._chat_pool([ep], sent, tools, on_delta, cancel,
+                                                  min(max_tokens, limit_out) if max_tokens else limit_out, temperature)
+                            res.sent_images = had
+                            break
+                        except LLMError as e:
+                            had = getattr(e, "sent", had)
+                            if e.kind != "images" or again == 5 or had <= 1:
+                                raise
+                            # 模型服务说图片太多（版本 34）：记下它收几张，少带几张再发一次。这不是"看不了图"
+                            n = caps.learn_image_limit(ep, getattr(e, "limit", None), had)
+                            limit = min(n, had - 1)
                 except LLMError as e:
                     last = e
+                    if e.kind == "images":
+                        e.kind = "http"            # 少带到只剩一张还说太多：当普通错误报出来，不换台、不记"掉线"
+                        raise
+                    if e.kind == "output_limit":
+                        from . import context
+                        e.window_exhausted = context.output_cut_at_window(
+                            self.cfg, ep, caps.context_plan(ep), getattr(e, "usage", None))
+                        raise
+                    if e.kind == "context":
+                        e.window = caps.learn_overflow(ep, getattr(e, "limit", None))
+                        raise
                     if e.kind == "vision":
                         caps.correct(ep, "vision", False)
                         self.corrected.append(capability.ep_name(ep, i))
                         break               # 重新选：也许还有别的能看图的端点
-                    if e.kind == "http":
+                    if e.kind in ("http", "tool_arguments", "blocked"):
                         raise
-                    caps.mark_alive(ep, False)
+                    if getattr(e, "status_code", None) != 429:
+                        caps.mark_alive(ep, False)
                     continue
                 caps.mark_alive(ep, True)
                 if i != base and not self.noted:
@@ -213,25 +287,34 @@ class OpenAIClient:
             return "这一步需要看图，已改用 %s。" % name
         if tools and b is not None and not caps.qualifies(b, base, tools=True):
             return "这一步需要调用工具，已改用 %s。" % name
-        size = context.estimate(messages) + context.estimate_tools(tools)
-        if b is not None and caps.context_of(b) - int(self.cfg.get("model", "max_output", default=4096) or 4096) - 1024 < size:
+        size = context.estimate(messages, b) + context.estimate_tools(tools)
+        if b is not None and caps.context_of(b) - caps.output_of(b) - 1024 < size:
             return "这次的内容较多，已改用上下文更大的 %s。" % name
         return "已改用 %s。" % name
 
     def _chat_pool(self, eps, messages, tools, on_delta, cancel, max_tokens, temperature):
-        """在给定的端点里依次试（每个试两次）。"""
+        """依次尝试端点。未设置时仍每台补试一次，显式 0 不重试。长任务的额外重连由外层负责。"""
         mode = self.cfg.get("model", "tool_mode", default="auto")
+        retries = self.cfg.get("model", "retries", default=1)
+        if type(retries) is not int or retries < 0:
+            retries = 1
         last = None
-        for n, ep in enumerate(eps):
-            for attempt in range(2):
+        from .modelprotocol import deferred
+        for ep in eps:
+            if busy := deferred(self.cfg, ep):
+                last = busy
+                continue
+            for attempt in range(retries + 1):
                 try:
-                    use_json = bool(tools) and (self.json_mode or mode == "json")
+                    from .capability import ep_key
+                    use_json = bool(tools) and (mode == "json" or mode == "auto" and ep_key(ep) in self._json_endpoints)
                     try:
                         res = self._call(ep, messages, tools, on_delta, cancel, max_tokens, temperature, use_json)
                     except _ToolsUnsupported:
                         if mode == "native":
                             raise LLMError("模型服务不支持工具调用", "http")
                         self.json_mode = True
+                        self._json_endpoints.add(ep_key(ep))
                         res = self._call(ep, messages, tools, on_delta, cancel, max_tokens, temperature, True)
                     eps_all = self.cfg.get("endpoints")
                     self.idx = eps_all.index(ep) if ep in eps_all else 0
@@ -240,16 +323,41 @@ class OpenAIClient:
                     raise
                 except LLMError as e:
                     last = e
-                    if e.kind in ("http", "vision"):
+                    if e.kind in ("http", "vision", "images", "context", "output_limit", "tool_arguments", "blocked"):
                         raise
-                    time.sleep(0.3 * (attempt + 1))
+                    if attempt < retries:
+                        from . import persistent
+                        floor = persistent.server_wait(e)
+                        if floor and floor > persistent.SHORT_WAIT:
+                            break
+                        delay = persistent.backoff(min(5.0, 0.3 * (attempt + 1)), floor)
+                        if cancel is None:
+                            time.sleep(delay)
+                        elif cancel.wait(delay):
+                            raise Cancelled() from None
         raise last or LLMError("所有模型端点都不可用", "unreachable")
 
+    def _max_output(self, ep):
+        from . import context
+        return context.max_output(self.cfg, context.window_of(self.cfg, ep), None, ep)
+
     def _call(self, ep, messages, tools, on_delta, cancel, max_tokens, temperature, use_json):
+        try:
+            result = self._exchange(ep, messages, tools, on_delta, cancel, max_tokens, temperature, use_json)
+        except Exception:
+            # shutdown 会表现成 EOF、HTTP 错误或半条 JSON。主动停止不触发重试、切换端点或降级。
+            if cancel is not None and cancel.is_set():
+                raise Cancelled() from None
+            raise
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        return result
+
+    def _exchange(self, ep, messages, tools, on_delta, cancel, max_tokens, temperature, use_json):
         mc = self.cfg.get("model") or {}
         body = {"model": ep["model"], "stream": True, "stream_options": {"include_usage": True},
                 "temperature": mc.get("temperature", 0.3) if temperature is None else temperature,
-                "max_tokens": max_tokens or mc.get("max_output", 4096)}
+                "max_tokens": max_tokens or self._max_output(ep)}
         if ep.get("kind", "vllm") == "vllm" and mc.get("thinking") is not None:
             body["chat_template_kwargs"] = {"enable_thinking": bool(mc.get("thinking"))}
         if tools and use_json:
@@ -262,117 +370,169 @@ class OpenAIClient:
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if ep.get("api_key"):
             headers["Authorization"] = "Bearer " + ep["api_key"]
-        req = urllib.request.Request(ep["base_url"].rstrip("/") + "/chat/completions",
-                                     data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers)
-        # 内网端点不走系统代理
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if ep.get("internal", True) \
-            else urllib.request.build_opener()
+        from . import egress, modelprotocol
+        if not egress.endpoint_allowed(ep, self.cfg):        # 「资料不外传」：外面的模型，任何路走到这里都不发
+            raise LLMError(egress.OUTSIDE_MODEL % (egress.host_of(ep.get("base_url")) or "地址没填"), "blocked")
+        opener = modelprotocol.opener(ep, cancel)
+        def check():
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if not egress.current_endpoint(ep, self.cfg):
+                raise LLMError("模型服务配置或资料发送权限已变化，已停止发送。请核对设置后继续。", "blocked")
         try:
-            resp = opener.open(req, timeout=mc.get("timeout", 180))
+            resp = modelprotocol.open_chat(self.cfg, ep, body, headers, opener, mc.get("timeout", 180), check)
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:600]
-            low = detail.lower()
-            if 400 <= e.code < 500 and _has_images(messages) and any(h in low for h in VISION_HINTS):
-                raise LLMError("模型服务不支持图片（HTTP %d）：%s" % (e.code, detail[:200]), "vision")
-            if e.code == 400 and tools and not use_json and ("tool" in low):
+            with e:
+                detail = e.read(4096).decode("utf-8", "replace")
+            if e.code in (400, 422) and _has_images(messages):
+                from . import capability
+                kind = capability.image_error(detail)         # 版本 34：只认明说"不支持图片"的；"图片太多"另算
+                if kind and kind[0] == "unsupported":
+                    raise LLMError("模型服务不支持图片（HTTP %d）：%s" % (e.code, detail[:200]), "vision")
+                if kind and kind[0] == "too_many":
+                    err = LLMError("模型服务说图片太多（HTTP %d）：%s" % (e.code, detail[:200]), "images")
+                    err.limit = kind[1]
+                    raise err
+            if tools and not use_json and modelprotocol.tools_unsupported(e.code, detail):
                 raise _ToolsUnsupported()
-            if e.code in (429, 500, 502, 503, 504):
-                raise LLMError("模型服务暂时不可用（HTTP %d）" % e.code, "unreachable")
-            raise LLMError("模型服务返回错误（HTTP %d）：%s" % (e.code, detail), "http")
-        except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
+            if e.code in (408, 425, 429, 500, 502, 503, 504):
+                from . import persistent
+                err = LLMError("模型服务暂时不可用（HTTP %d）" % e.code, "unreachable")
+                err.status_code = e.code
+                err.retry_after = persistent.retry_after(e.headers)
+                raise err from None
+            from . import capability
+            over = capability.parse_overflow(e.code, detail)
+            if over is not None:
+                # 装不下（版本 22）：带上服务端报的上限，上层记下来、压缩后再试一次
+                err = LLMError(capability.overflow_text(over["limit"]), "context")
+                err.limit, err.detail = over["limit"], detail[:300]
+                raise err
+            raise LLMError("模型服务返回错误（HTTP %d）：%s" % (e.code, detail[:600]), "http")
+        except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
             raise LLMError("连不上模型服务 %s：%s" % (ep.get("name") or ep["base_url"], e), "unreachable")
-        content, reasoning, calls, usage, finish = [], [], {}, {}, "stop"
+        content, reasoning, calls, usage, finish = [], [], toolstream.ToolDeltas(), {}, None
         try:
             ctype = resp.headers.get("Content-Type", "")
             if "event-stream" not in ctype:
-                j = json.loads(resp.read().decode("utf-8", "replace"))
-                msg = j["choices"][0]["message"]
-                content.append(msg.get("content") or "")
-                reasoning.append(msg.get("reasoning_content") or msg.get("reasoning") or "")
-                for i, c in enumerate(msg.get("tool_calls") or []):
-                    calls[i] = {"id": c.get("id") or "", "name": c["function"]["name"], "raw": c["function"].get("arguments") or ""}
-                usage, finish = j.get("usage") or {}, j["choices"][0].get("finish_reason") or "stop"
+                # 部分兼容端点忽略 stream=True。完整 JSON 本身不能代替服务的结束标记。
+                try:
+                    j = toolstream.loads(resp.read().decode("utf-8"))
+                    choice = j["choices"][0]
+                    usage, finish = j.get("usage") or {}, choice.get("finish_reason")
+                    check_finish(finish, usage=usage)
+                    msg = choice["message"]
+                    value = msg.get("content") or ""
+                    thought = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                    if j.get("error") or not isinstance(value, str) or not isinstance(thought, str):
+                        raise LLMError("模型服务未返回完整文本，未提交回复。", "unreachable")
+                    content.append(value)
+                    reasoning.append(thought)
+                    for i, c in enumerate(msg.get("tool_calls") or []):
+                        fn = c["function"]
+                        raw = fn.get("arguments")
+                        calls.add(i, c.get("id"), fn.get("name"), json.dumps(raw) if isinstance(raw, dict) else raw)
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                    raise LLMError("模型回复不完整或格式无效，已丢弃。", "unreachable") from exc
             else:
                 for line in resp:
                     if cancel is not None and cancel.is_set():
                         raise Cancelled()
-                    line = line.decode("utf-8", "replace").strip()
+                    line = line.decode("utf-8").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        # 传输结束不表示生成正常完成。仅有用量、半截正文也可能跟着 [DONE]。
                         break
                     try:
-                        j = json.loads(data)
-                    except Exception:
-                        continue
+                        j = toolstream.loads(data)
+                    except ValueError as exc:
+                        raise LLMError("模型流式回复不完整，已丢弃。", "unreachable") from exc
+                    if j.get("error"):
+                        raise LLMError("模型服务在生成途中返回错误，未提交回复。", "unreachable")
                     if j.get("usage"):
                         usage = j["usage"]
                     ch = (j.get("choices") or [None])[0]
                     if not ch:
                         continue
-                    if ch.get("finish_reason"):
-                        finish = ch["finish_reason"]
                     d = ch.get("delta") or {}
+                    reason = ch.get("finish_reason")
+                    if finish and (d.get("tool_calls") or d.get("content") or (reason and reason != finish)):
+                        raise LLMError("已结束的模型回复又收到动作或内容，已丢弃。", "unreachable")
+                    if reason:
+                        finish = reason
                     r = d.get("reasoning_content") or d.get("reasoning")
+                    if (r and not isinstance(r, str)) or (d.get("content") and not isinstance(d["content"], str)):
+                        raise LLMError("模型返回的文本片段格式不正确。", "unreachable")
                     if r:
                         reasoning.append(r)
                     if d.get("content"):
                         content.append(d["content"])
                         if on_delta and not use_json:
                             on_delta(d["content"])
-                    for c in d.get("tool_calls") or []:
-                        o = calls.setdefault(c.get("index", 0), {"id": "", "name": "", "raw": ""})
-                        if c.get("id"):
-                            o["id"] = c["id"]
+                    for i, c in enumerate(d.get("tool_calls") or []):
                         fn = c.get("function") or {}
-                        if fn.get("name"):
-                            o["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            o["raw"] += fn["arguments"]
+                        calls.add(c.get("index", i), c.get("id"), fn.get("name"), fn.get("arguments"))
         except Cancelled:
             raise
-        except (socket.timeout, ConnectionError, OSError) as e:
+        except toolstream.Invalid:
+            raise LLMError(ARGUMENT_ERROR, "tool_arguments") from None
+        except (TypeError, AttributeError, IndexError, UnicodeError) as e:
+            raise LLMError("模型流的格式无效，未提交回复。", "unreachable") from e
+        except (socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
             raise LLMError("模型回复中途断开：%s" % e, "unreachable")
         finally:
             try:
                 resp.close()
             except Exception:
                 pass
+        check_finish(finish, usage=usage)
         text = "".join(content)
         tool_calls = []
         if tools and use_json:
-            obj, _ = parse_args(text)
-            if obj and isinstance(obj.get("tool"), str):
+            # 兼容模式只执行整条结构化回复，不能从一段说明、示例或未授权的工具名中截取动作。
+            try:
+                obj = toolstream.loads(text)
+            except ValueError:
+                obj = None
+            names = {t["function"]["name"] for t in tools}
+            if (isinstance(obj, dict) and set(obj) == {"tool", "args"}
+                    and isinstance(obj["tool"], str) and obj["tool"] in names and isinstance(obj["args"], dict)):
                 args = obj.get("args")
                 tool_calls.append({"id": "j%d" % int(time.time() * 1000), "name": obj["tool"],
-                                   "arguments": args if isinstance(args, dict) else None, "raw": json.dumps(args, ensure_ascii=False),
-                                   "error": None if isinstance(args, dict) else "args 必须是对象"})
+                                   "arguments": args, "raw": json.dumps(args, ensure_ascii=False), "error": None})
                 text = ""
-            elif obj and "final" in obj:
+            elif isinstance(obj, dict) and set(obj) == {"final"} and isinstance(obj["final"], str):
                 text = str(obj["final"])
                 if on_delta:
                     on_delta(text)
         else:
-            for i in sorted(calls):
-                c = calls[i]
-                args, err = parse_args(c["raw"])
-                tool_calls.append({"id": c["id"] or "c%d_%d" % (int(time.time() * 1000), i), "name": c["name"],
-                                   "arguments": args, "raw": c["raw"], "error": err})
+            try:
+                tool_calls = calls.complete()
+            except toolstream.Invalid:
+                raise LLMError(ARGUMENT_ERROR, "tool_arguments") from None
+            for i, call in enumerate(tool_calls):
+                if not call["id"]:
+                    call["id"] = "c%d_%d" % (int(time.time() * 1000), i)
         res = ChatResult(text, tool_calls, finish, usage, "".join(reasoning), ep.get("name") or ep["base_url"])
         res.model = ep.get("model") or ""
+        if getattr(self.rt, "route_info", None):
+            res.route = self.rt.route_info(ep)
         return res
 
     def ping(self):
         """逐个测试端点，返回 [{name, ok, detail}]。"""
+        from . import egress, modelprotocol
         out = []
         for ep in self.cfg.get("endpoints") or []:
             try:
+                if not egress.current_endpoint(ep, self.cfg):
+                    raise LLMError("模型设置或授权不允许向此端点发包。", "blocked")
                 req = urllib.request.Request(ep["base_url"].rstrip("/") + "/models",
                                              headers={"Authorization": "Bearer " + ep["api_key"]} if ep.get("api_key") else {})
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if ep.get("internal", True) \
-                    else urllib.request.build_opener()
-                j = json.loads(opener.open(req, timeout=6).read().decode("utf-8", "replace"))
+                with modelprotocol.opener(ep).open(req, timeout=6) as resp:
+                    j = json.loads(resp.read().decode("utf-8", "replace"))
                 ids = [d.get("id") for d in j.get("data", [])]
                 out.append({"name": ep.get("name"), "ok": True, "detail": "可用模型：" + "、".join(ids[:5]),
                             "model_found": ep["model"] in ids})

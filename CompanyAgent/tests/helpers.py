@@ -7,6 +7,9 @@ APP = os.path.dirname(HERE)
 if APP not in sys.path:
     sys.path.insert(0, APP)
 os.environ.setdefault("COMPANYAGENT_SITE", "")      # 测试不读项目目录里的 site.json（那是这台电脑自己的模型地址）
+# 临时目录用规整后的写法。程序里工作区存的是规整过的路径（store.add_workspace），测试拿临时目录去比：
+# Windows 构建机的临时目录是 8.3 短路径（RUNNER~1），macOS 的 /var 是个链接，不规整就对不上。
+tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
 
 from agent.config import Config            # noqa: E402
 from agent.runtime import Runtime          # noqa: E402
@@ -14,7 +17,14 @@ from agent.llm import MockLLM              # noqa: E402
 from agent.context import validate_messages  # noqa: E402
 
 
+# 慢机器（GitHub 的 Windows 构建机：几个测试同时跑、磁盘慢）上把"等它发生"的时限放宽几倍：CA_TEST_SLOW=3。
+# 等到了就马上返回，所以只影响本来就要失败的情况。5 秒以下的等待多半是"确认它没发生"，不放宽。
+SLOW = max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
+
+
 def wait_until(pred, timeout=5.0, step=0.02):
+    if timeout >= 5:
+        timeout *= SLOW
     end = time.time() + timeout
     while time.time() < end:
         v = pred()
@@ -22,6 +32,9 @@ def wait_until(pred, timeout=5.0, step=0.02):
             return v
         time.sleep(step)
     return pred()
+
+
+TEST_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": "", "api_key": "", "internal": True}
 
 
 class Env:
@@ -36,6 +49,9 @@ class Env:
         self.cfg = Config(self.home)
         # 旧内核的测试固定用旧内核；新内核的测试（test_lg_*.py）传 kernel="langgraph"
         patch = {"approval_mode": mode, "kernel": "builtin"}
+        if "endpoints" not in cfg_patch:
+            # 程序默认一条模型都不预填（版本 34）。测试要有一条，放一条和以前的默认值一样的
+            patch["endpoints"] = [dict(TEST_ENDPOINT)]
         if budgets:
             patch["budgets"] = budgets
         patch.update(cfg_patch)
@@ -46,6 +62,9 @@ class Env:
         self.rt = Runtime(self.cfg, lambda: self.mock, app_dir=APP, review_llm_factory=self._review_factory())
         self.ws = self.rt.store.workspaces()[0] if self.rt.store.workspaces() else self.rt.store.add_workspace("测试", self.root)
         self._closed = False
+        if SLOW > 1:                        # 同上：等任务做完的时限放宽
+            wait_idle = self.rt.wait_idle
+            self.rt.wait_idle = lambda sid, timeout=10, *a, **kw: wait_idle(sid, timeout * SLOW if timeout >= 5 else timeout, *a, **kw)
 
     # ---- 便捷 ----
     def new_session(self):
@@ -59,7 +78,8 @@ class Env:
     def status(self, sid):
         return self.rt.store.session(sid)["status"]
 
-    def wait_status(self, sid, *statuses, timeout=5.0):
+    def wait_status(self, sid, *statuses, timeout=20.0):
+        # 到了就马上返回；20 秒是给慢机器留的（Windows 构建机上磁盘慢，5 秒有时不够）
         ok = wait_until(lambda: self.status(sid) in statuses, timeout)
         return ok
 
@@ -72,12 +92,24 @@ class Env:
     def results(self, sid):
         return [e["payload"] for e in self.rt.store.events(sid, types=("tool_result",))]
 
-    def write(self, rel, text):
+    def write(self, rel, text, own=False):
+        """在工作区里放一个文件。own=True：算助手自己做出来的（成品登记里有它）；不写的是用户原有的文件——
+        直接改它任何批准方式下都先问（版本 33）。"""
         p = os.path.join(self.root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
+        with open(p, "w", encoding="utf-8", newline="") as f:      # newline=""：Windows 上也原样写，不把 \n 换成 \r\n
             f.write(text)
+        if own:
+            self.own(rel)
         return p
+
+    def own(self, rel):
+        import hashlib, time, uuid
+        with open(os.path.join(self.root, rel), "rb") as f:
+            data = f.read()
+        self.rt.store.x("INSERT INTO artifacts(id,session_id,workspace_id,path,version,hash,size,note,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                        ("f_" + uuid.uuid4().hex[:12], "", self.ws["id"], rel.replace(os.sep, "/"), 1,
+                         hashlib.sha256(data).hexdigest()[:16], len(data), "测试", time.time()))
 
     def read(self, rel):
         with open(os.path.join(self.root, rel), encoding="utf-8") as f:
@@ -116,10 +148,30 @@ HAS_LG = _has_lg()
 LG_SKIP = "没有安装 LangChain / LangGraph（运行 tests/run_lg_tests.sh 会建虚拟环境装好再测）"
 
 
+def no_dns():
+    """测试里不去查域名（agent/egress.py 的 resolves_inside）：要测它的地方自己换一个假的。"""
+    from agent import egress
+    egress.RESOLVE = None
+    egress.forget_dns()
+
+
+no_dns()
+
+
+def no_ocr():
+    """测试里默认当成没有本机文字识别（版本 33）：不管这台电脑上装没装，结果都一样。要用的测试自己换上假的引擎（ocr.reset）。"""
+    from agent import ocr
+    ocr.disable("没有装文字识别组件（测试）")
+
+
+no_ocr()
+
+
 class Case(unittest.TestCase):
     """每个测试结束时关掉运行时、删临时目录，并检查假模型收到的每次请求消息顺序都合法。"""
 
     def setUp(self):
+        no_ocr()
         self.envs = []
 
     def env(self, *a, **kw):

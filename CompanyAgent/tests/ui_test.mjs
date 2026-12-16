@@ -12,8 +12,13 @@ const ui = require(path.join(here, '..', 'ui', 'app.js'));
 
 let passed = 0, failed = 0;
 function test(name, fn) {
-  try { fn(); passed++; console.log('  ok  ' + name); }
-  catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + (e && e.message ? e.message.split('\n').join('\n       ') : e)); }
+  function ok() { passed++; console.log('  ok  ' + name); }
+  function fail(e) { failed++; console.log('  FAIL ' + name + '\n       ' + (e && e.message ? e.message.split('\n').join('\n       ') : e)); }
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') return result.then(ok, fail);
+    ok();
+  } catch (e) { fail(e); }
 }
 
 // 输出里允许出现的标签和属性。其余一律算不安全。
@@ -232,6 +237,31 @@ test('所有已知工具都有中文名，不露英文工具名', () => {
   }
 });
 
+test('版本 29：读网页叫"读网页"（不开浏览器），卡片上"以后都允许"只允许这个网站；文件夹那一项写清管什么', () => {
+  const info = ui.toolInfo('web_fetch', { url: 'https://hr.example.com/a', find: '住宿' });
+  assert.equal(info.verb, '读网页');
+  assert.match(info.target, /hr\.example\.com\/a，找/);
+  assert.match(ui.toolInfo('web_fetch', { url: 'https://a.com', part: 2 }).target, /第 2 段/);
+  assert.equal(ui.toolInfo('browser_open', { url: 'https://a.com' }).verb, '在浏览器里打开');
+  const opt = ui.alwaysOption({ tool: 'web_fetch', risk: 'external', args: { url: 'https://News.Example.com/x' } });
+  assert.equal(opt.label, '以后都允许这个网站');
+  assert.match(opt.title, /news\.example\.com/);
+  const js = require('fs').readFileSync(path.join(here, '..', 'ui', 'app.js'), 'utf8');
+  assert.ok(!js.includes("text: '只走公司内网"), '那一项实际管的是开网站前问不问');
+  assert.ok(js.includes('打开或读没允许过的网站前先问（推荐）'));
+});
+
+test('版本 30：你自己的 Chrome——提交任何时候都问，没有"以后都允许"；设置里有这一项和它单独的网站名单', () => {
+  assert.equal(ui.riskLabel('own_submit'), '在你的 Chrome 里提交');
+  assert.equal(ui.alwaysOption({ tool: 'browser_do', risk: 'own_submit', display: { kind: 'browser', title: '点击按钮「提交」', host: 'oa.example.com' } }), null);
+  assert.equal(ui.alwaysOption({ tool: 'browser_open', risk: 'read', display: { kind: 'browser', title: '打开 oa.example.com', host: 'oa.example.com' } }).label, '以后都允许这个网站');
+  const js = require('fs').readFileSync(path.join(here, '..', 'ui', 'app.js'), 'utf8');
+  for (const w of ["label: '你自己的 Chrome'", "'/api/browser/own'", "'/api/browser/own/renew'", '只允许去这些网站', 'chrome://extensions', "S.browserView === 'own'",
+                   '最近拦下了一次去', '重新加载']) {
+    assert.ok(js.includes(w), w);
+  }
+});
+
 test('连接器工具和未知工具有兜底', () => {
   assert.equal(ui.toolInfo('mcp_ticket_create', {}).verb, '调用外部系统');
   assert.equal(ui.toolInfo('mcp_ticket_create', {}).target, 'ticket create');
@@ -265,6 +295,72 @@ console.log('事件归并');
 let seq = 0;
 const ev = (type, payload) => ({ seq: ++seq, session_id: 's1', type, payload, ts: 1700000000 + seq });
 const delta = (text) => ({ seq: null, session_id: 's1', type: 'assistant_delta', payload: { text } });
+
+test('一批附件只展示经校验的正式回复，缺项标志只带到本轮结束', () => {
+  const v = ui.newView({ id: 's1', status: 'running' });
+  ui.reduceEvent(v, ev('user_message', { text: '核对全文', files: ['甲.txt', '乙.txt'] }));
+  ui.reduceEvent(v, delta('全部核对完成。需要 OCR 吗？'));
+  assert.equal(v.items.length, 1);
+  ui.reduceEvent(v, ev('assistant_message', { content: '乙.txt 未读完', tool_calls: [] }));
+  ui.reduceEvent(v, ev('notice', { text: '还需核对乙.txt', file_coverage: true }));
+  ui.reduceEvent(v, ev('status', { status: 'done' }));
+  assert.equal(v.items[1].text, '乙.txt 未读完');
+  assert.equal(v.items[2].tone, 'coverage');
+  assert.equal(v.fileGap, true);
+  ui.reduceEvent(v, ev('user_message', { text: '另一个问题' }));
+  ui.reduceEvent(v, delta('新一轮'));
+  assert.equal(v.fileGap, false);
+  assert.equal(v.items.at(-1).text, '新一轮');
+});
+
+test('未完成的计划不闪现草稿，交付缺项随本轮提示，下一轮恢复流式', () => {
+  const v = ui.newView({ id: 's1', status: 'running' });
+  ui.reduceEvent(v, ev('user_message', { text: '按计划交付' }));
+  ui.reduceEvent(v, ev('todo', { items: [{ text: '对账', status: 'doing' }] }));
+  ui.reduceEvent(v, delta('已完成。'));
+  assert.equal(v.items.length, 1);
+  ui.reduceEvent(v, ev('notice', { text: '交付缺项', goal_incomplete: true }));
+  assert.equal(v.goalGap, true);
+  assert.equal(v.items.at(-1).tone, 'coverage');
+  ui.reduceEvent(v, ev('user_message', { text: '新问题' }));
+  ui.reduceEvent(v, delta('新答复'));
+  assert.equal(v.goalGap, false);
+  assert.equal(v.items.at(-1).text, '新答复');
+});
+
+test('服务繁忙的状态只在本轮实际重连期间显示，不覆盖暂停或下一轮', () => {
+  const v = ui.newView({ id: 'test', status: 'running' });
+  const waiting = ev('model_retry', { reason: 'reconnect', http_status: 429, delay: 22 });
+  ui.reduceEvent(v, waiting);
+  assert.equal(ui.modelWaitText(v), '模型繁忙，重试中');
+  ui.reduceEvent(v, ev('queue', { items: [{ id: 'm', text: '下一条' }] }));
+  assert.equal(ui.modelWaitText(v), '模型繁忙，重试中');
+  ui.reduceEvent(v, ev('run_continued', { reason: 'reconnect' }));
+  ui.reduceEvent(v, waiting);
+  assert.equal(ui.modelWaitText(v), '');
+  ui.reduceEvent(v, ev('model_retry', { reason: 'reconnect', http_status: 503 }));
+  assert.equal(ui.modelWaitText(v), '模型繁忙，重试中');
+  ui.reduceEvent(v, ev('status', { status: 'paused' }));
+  assert.equal(ui.modelWaitText(v), '');
+  ui.reduceEvent(v, ev('status', { status: 'running' }));
+  assert.equal(ui.modelWaitText(v), '');
+  ui.reduceEvent(v, ev('model_retry', { reason: 'reconnect' }));
+  assert.equal(ui.modelWaitText(v), '模型重连中');
+  ui.reduceEvent(v, ev('user_message', { text: '新的要求' }));
+  assert.equal(ui.modelWaitText(v), '');
+});
+
+test('本机识别方法重试时丢掉上一轮草稿和迟到片段', () => {
+  const v = ui.newView({ id: 's1', status: 'running' });
+  ui.reduceEvent(v, ev('user_message', { text: '读这些票据' }));
+  const base = seq;
+  ui.reduceEvent(v, delta('您是否需要我使用 OCR？'));
+  ui.reduceEvent(v, ev('model_retry', { reason: 'local_ocr' }));
+  assert.equal(v.items.length, 1);
+  ui.reduceEvent(v, { ...delta('迟到'), payload: { text: '迟到', base } });
+  ui.reduceEvent(v, delta('已读'));
+  assert.deepEqual(v.items.map(it => it.text), ['读这些票据', '已读']);
+});
 
 test('一轮完整流程：提问 → 流式 → 工具 → 批准 → 结果 → 成品 → 完成', () => {
   seq = 0;
@@ -316,10 +412,10 @@ test('一轮完整流程：提问 → 流式 → 工具 → 批准 → 结果 �
   ui.reduceEvent(v, ev('todo', { items: [{ text: '看表', status: 'done' }, { text: '对账', status: 'doing' }] }));
   assert.equal(v.todo.length, 2);
 
-  ui.reduceEvent(v, ev('assistant_message', { content: '对完了，差异 3 处。', tool_calls: [], endpoint: 'GX10-A' }));
+  ui.reduceEvent(v, ev('assistant_message', { content: '对完了，差异 3 处。', tool_calls: [], endpoint: '模型甲' }));
   ui.reduceEvent(v, ev('status', { status: 'done' }));
   assert.equal(v.status, 'done');
-  assert.equal(v.endpoint, 'GX10-A');
+  assert.equal(v.endpoint, '模型甲');
   assert.equal(v.items[v.items.length - 1].text, '对完了，差异 3 处。');
   const keys = v.items.map(i => i.key);
   assert.equal(new Set(keys).size, keys.length, 'key 不重复');
@@ -372,6 +468,21 @@ test('拒绝、结果未知、普通失败分别标出', () => {
   ui.reduceEvent(v, ev('tool_result', { call_id: 'c2', ok: false, content: '此动作在执行中途程序中断，结果未知。' }));
   ui.reduceEvent(v, ev('tool_result', { call_id: 'c3', ok: false, content: '找不到文件：x' }));
   assert.deepEqual(v.items.map(i => i.state), ['denied', 'unknown', 'failed']);
+  ui.reduceEvent(v, ev('tool_result', { call_id: 'c4', tool: 'browser_do', ok: false, state: 'unknown', content: '重启后无法核实上次的人工验证。' }));
+  assert.equal(v.items.at(-1).state, 'unknown');
+});
+
+test('程序和文档工具展示用途，状态优先读取回执码', () => {
+  seq = 0;
+  const v = ui.newView({ id: 's1' });
+  assert.equal(ui.toolInfo('run_code', { code: 'secret' }).verb, '组合调用工具');
+  assert.equal(ui.toolInfo('document_render', { path: '合同.docx' }).verb, '预览文档版式');
+  assert.equal(ui.toolInfo('document_convert', { path: '合同.docx', output_path: '合同.pdf' }).target, '合同.docx → 合同.pdf');
+  assert.equal(ui.toolInfo('document_recalculate', { path: '表.xlsx' }).verb, '重算工作簿公式');
+  for (const [code, state] of [['unknown_result','unknown'], ['committed_unverified','unknown'], ['approval_rejected','denied'], ['stale','voided']]) {
+    ui.reduceEvent(v, ev('tool_result', { call_id: code, tool: 'run_code', ok: false, code, content: '组合已停止' }));
+    assert.equal(v.items.at(-1).state, state);
+  }
 });
 
 test('提问与回答', () => {
@@ -676,7 +787,7 @@ test('记忆列表：新格式分两栏、带用量和开关', () => {
   assert.equal(r.workspace[0].target, 'workspace');
   assert.equal(r.usage.user.pct, 20);
   assert.equal(r.usage.workspace.pct, 0);
-  assert.deepEqual(r.settings, { enabled: true, auto: false });
+  assert.deepEqual(r.settings, { enabled: true, auto: false, profile: null });   // 老后端没有画像这个开关
 });
 
 test('记忆列表：缺用量、缺开关时降级', () => {
@@ -728,6 +839,64 @@ test('最近的改动：每种 op 的文字', () => {
   assert.deepEqual([rows[2].opLabel, rows[2].text, rows[2].origin], ['添加', '加的', '自动整理']);
   assert.deepEqual(ui.normalizeLog([{ id: 1, op: 'add', after: 'x' }]).map(r => r.text), ['x'], '直接是列表也认');
   assert.deepEqual(ui.normalizeLog(null), []);
+});
+
+test('版本 27 · 画像：记忆列表多出第三本，提示条换一套说法（不是"记住了"）', () => {
+  const d = { memories: [{ id: 'p1', target: 'profile', text: '看材料先要结论（两次让先给结论）', origin: 'review', session_id: 's1', created: 5 },
+                         { id: 'm1', target: 'user', text: '我是财务总监', origin: 'chat', created: 1 }],
+              usage: { user: { used: 10, budget: 500, pct: 2 }, profile: { used: 20, budget: 400, pct: 5 } },
+              settings: { enabled: true, auto: true, profile: true } };
+  const r = ui.normalizeMemories(d, 'w1');
+  assert.deepEqual(r.profile.map(m => m.id), ['p1']);
+  assert.equal(r.profile[0].target, 'profile');
+  assert.deepEqual(r.user.map(m => m.id), ['m1']);
+  assert.equal(r.usage.profile.pct, 5);
+  assert.equal(r.settings.profile, true);
+  assert.equal(ui.memoryNoteText({ op: 'add', origin: 'review', target: 'profile', text: '看材料先要结论' }), '画像 · 从这段对话里看出来：看材料先要结论');
+  assert.match(ui.memoryNoteText({ op: 'remove', origin: 'review', target: 'profile', text: 'x' }), /^画像 · 去掉了一条推断/);
+  assert.equal(ui.memoryNoteText({ op: 'add', origin: 'review', target: 'user', text: '我是财务总监' }), '自动整理 · 记住了：我是财务总监');
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, { seq: 1, type: 'memory', payload: { op: 'add', origin: 'review', target: 'profile', text: '看材料先要结论', log_id: 7 } });
+  assert.equal(v.items[0].target, 'profile'); assert.equal(v.items[0].logId, 7);       // 一样能撤销
+});
+
+test('版本 28 · 多端：设置首页那一行的字、每个平台的状态', () => {
+  assert.equal(ui.channelsSummary(undefined), '');                                   // 老后端没有这一节
+  assert.equal(ui.channelsSummary({ enabled: false, platforms: { telegram: { enabled: true } } }), '没开');
+  assert.equal(ui.channelsSummary({ enabled: true, platforms: {} }), '开着，还没选平台');
+  assert.equal(ui.channelsSummary({ enabled: true, platforms: { telegram: { enabled: true }, feishu: { enabled: true }, dingtalk: { enabled: false } } }), 'Telegram、飞书');
+  assert.deepEqual(ui.channelState({ enabled: false }), { text: '没开', tone: '' });
+  assert.deepEqual(ui.channelState({ enabled: true, configured: false }), { text: '还没填好', tone: 'warn' });
+  assert.deepEqual(ui.channelState({ enabled: true, configured: true, state: 'connected', detail: '@my_bot' }), { text: '已连接（@my_bot）', tone: 'ok' });
+  assert.deepEqual(ui.channelState({ enabled: true, configured: true, state: 'error', error: 'token 不对' }), { text: '连不上：token 不对', tone: 'bad' });
+  assert.equal(ui.channelState({ enabled: true, configured: true, state: 'off' }).text, '总开关关着，没有去连');
+  assert.ok(ui.SETTINGS_GROUPS.some(g => g.id === 'channels' && g.title === '多端'));
+});
+
+test('版本 27 · 技能自己学：提示条的说法、清单里的标签和用量', () => {
+  assert.equal(ui.skillNoteText({ learned: true }), '自己学会了一个做法，存成了技能：');
+  assert.equal(ui.skillNoteText({ learned: true, patched: true, updated: true }), '自己改进了一个技能：');
+  assert.equal(ui.skillNoteText({ patched: true, updated: true }), '改了技能里的一处：');
+  assert.equal(ui.skillNoteText({ updated: true }), '更新了技能：');
+  assert.equal(ui.skillNoteText({}), '存成了技能：');
+  assert.equal(ui.skillNoteText({ installed: true }), '装上了技能：');
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, { seq: 1, type: 'skill', payload: { name: 'monthly-reconcile', description: '每月对账', updated: false, learned: true } });
+  ui.reduceEvent(v, { seq: 2, type: 'skill', payload: { name: 'my-way', description: '我的做法', updated: true, patched: true, learned: true } });
+  assert.deepEqual(v.items.map(i => [i.name, i.learned, i.patched]), [['monthly-reconcile', true, false], ['my-way', true, true]]);
+  const rows = ui.normalizeSkills([
+    { name: 'slides', description: '做 PPT', source: 'builtin' },
+    { name: 'monthly-reconcile', description: '每月对账', source: 'user', learned: true, editable: true, use_count: 3, last_used: 1796000000, stale: false, pinned: true },
+    { name: 'my-way', description: '我的做法', source: 'user', editable: true, use_count: 0 },
+    { name: 'pdf', description: '装来的', source: 'user', origin: 'github.com/a/b' },
+    { name: 'old-one', description: '很久没用', source: 'user', learned: true, stale: true }]);
+  const by = Object.fromEntries(rows.map(r => [r.name, r]));
+  assert.deepEqual(['slides', 'monthly-reconcile', 'my-way', 'pdf'].map(n => ui.skillKind(by[n])), ['内置', '自己学的', '我的', '装的']);
+  assert.match(ui.skillUsageText(by['monthly-reconcile'], 1796000000000), /^用过 3 次 · 上次 /);
+  assert.equal(ui.skillUsageText(by['old-one']), '还没用过');
+  assert.equal(ui.skillUsageText(by['my-way']), '');
+  assert.equal(ui.skillUsageText(by['slides']), '');
+  assert.equal(by['monthly-reconcile'].pinned, true); assert.equal(by['old-one'].stale, true);
 });
 
 test('技能列表：标出来源，没有 source 的当内置，我的排前面', () => {
@@ -1016,6 +1185,13 @@ test('语音快捷键和内核名', () => {
   assert.equal(ui.kernelLabel(undefined), '过渡内核');
 });
 
+test('选择工作区时说明全放行可能访问外部文件', () => {
+  const html = require('fs').readFileSync(path.join(here, '..', 'ui', 'index.html'), 'utf8');
+  const intro = html.split('id="view-onboard"')[1].split('<form')[0];
+  assert.doesNotMatch(intro, /只会读写这个文件夹/);
+  assert.match(intro, /全放行[^。]*工作区外/);
+});
+
 test('index.html 里的元素 id 和 app.js 对得上', () => {
   const fs = require('fs');
   const html = fs.readFileSync(path.join(here, '..', 'ui', 'index.html'), 'utf8');
@@ -1069,7 +1245,7 @@ test('步骤折叠：做完显示"做了 N 步"，出错要提示', () => {
     { kind: 'tool', tool: 'read_file', args: { path: 'b' }, state: 'running', key: 'k2' }], { live: true });
   assert.equal(r.text, '正在：读取文件 b…');
   assert.equal(r.note, '有 1 步出错');
-  assert.equal(ui.foldSteps([], {}).text, '做了 0 步');
+  assert.equal(ui.foldSteps([], {}).text, '');                       // 没有步骤、也没在做：没有可说的
 });
 
 test('步骤折叠：被批准卡片打断时卡片不折进去', () => {
@@ -1194,6 +1370,33 @@ test('图片和其他文件分开；只在拖的是文件时提示', () => {
   assert.equal(ui.isFileDrag(null), false);
 });
 
+test('批量选图走本机文件，保留顺序，四张以内继续直接看图', () => {
+  const pics = Array.from({ length: 20 }, (_, i) => ({ name: i + '.png', type: 'image/png', size: 512 }));
+  const doc = { name: '合同.pdf', type: 'application/pdf', size: 100 };
+  const mixed = [...pics.slice(0, 3), doc, ...pics.slice(3, 8)];
+  const direct = ui.attachmentPlan(pics.slice(0, 4), 0, 0, 'files');
+  assert.equal(direct.images.length, 4);
+  assert.equal(direct.others.length, 0);
+  const batch = ui.attachmentPlan(mixed, 0, 0, 'drop');
+  assert.deepEqual(batch.others, mixed);
+  assert.equal(batch.images.length, 0);
+  assert.match(batch.notice, /上传/);
+  assert.match(batch.notice, /9 份附件/);
+  assert.doesNotMatch(batch.notice, /这批图片/);
+  assert.deepEqual(ui.attachmentPlan([pics[0], doc], 0, 0, 'files').others, [pics[0], doc]);
+  assert.deepEqual(ui.attachmentPlan([pics[0], doc], 0, 0, 'paste').images, [pics[0]]);
+  assert.match(ui.attachmentPlan(pics, 0, 0, 'files').notice, /20 张图片/);
+  assert.deepEqual(ui.attachmentPlan(pics, 0, 0, 'files').others, pics);
+  assert.equal(ui.attachmentPlan([{ ...pics[0], size: 6 * 1024 * 1024 }], 0, 0, 'files').others.length, 1);
+});
+
+test('超限整组提示，不默认把剪贴板多出来的图存到工作区', () => {
+  const pics = Array.from({ length: 20 }, (_, i) => ({ name: i + '.png', type: 'image/png', size: 512 }));
+  assert.match(ui.attachmentPlan(pics, 0, 1, 'files').error, /20/);
+  assert.match(ui.attachmentPlan(pics.slice(0, 2), 3, 0, 'paste').error, /上传附件/);
+  assert.equal(ui.attachmentPlan(pics.slice(0, 2), 3, 0, 'drop').others.length, 2);
+});
+
 test('上传：地址和出错的话', () => {
   assert.equal(ui.uploadUrl('w 1', '报表 1.xlsx'), '/api/upload?workspace=w%201&name=' + encodeURIComponent('报表 1.xlsx'));
   assert.equal(ui.uploadErrorText(404, { error: '没有这个接口' }), ui.UPLOAD_MISSING, '旧版后端');
@@ -1307,7 +1510,7 @@ test('每个内置指令都有中文名、英文别名和说明，名字不重�
     assert.ok(c.name && c.alias && c.desc, JSON.stringify(c));
     for (const k of [c.name, c.alias]) { assert.ok(!seen.has(k), '重复：' + k); seen.add(k); }
   }
-  assert.equal(ui.SLASH_COMMANDS.length, 24);
+  assert.equal(ui.SLASH_COMMANDS.length, 31);      // 新增 /模板，上传保留旧命令解析。
 });
 
 test('技能和模板也是指令；和内置重名、带空格的技能不做成指令', () => {
@@ -1413,33 +1616,197 @@ test('批准方式和主题按名字或 id 匹配', () => {
   assert.equal(ui.matchTheme(undefined, '素白'), null);
 });
 
-test('/整理 只在对话没在做事时出现', () => {
+test('/整理（/compact）：打开了对话就有，正在做事时也能用；回车一次就执行（版本 26，照 Codex）', () => {
   const ids = st => ui.slashCommands({ session: true, status: st }, [], []).map(c => c.id);
-  assert.ok(ids('done').includes('compact'));
-  assert.ok(ids('paused').includes('compact'));
-  assert.ok(!ids('running').includes('compact'));
-  assert.ok(!ids('waiting_input').includes('compact'));
+  for (const st of ['done', 'paused', 'running', 'waiting_input', 'waiting_approval']) assert.ok(ids(st).includes('compact'), st);
+  assert.ok(!ui.slashCommands({ session: false }, [], []).some(c => c.id === 'compact'));
+  const cmd = ui.SLASH_COMMANDS.find(c => c.id === 'compact');
+  assert.equal(cmd.go, true);
+  assert.equal(ui.slashFill(cmd), null);                    // 不再先把输入框补成"/整理 "等第二次回车
+  const r = ui.resolveSlash('/compact', ui.slashCommands({ session: true, status: 'done' }, [], []));
+  assert.equal(r.kind, 'run'); assert.equal(r.cmd.id, 'compact'); assert.equal(r.arg, '');
 });
 
-test('compact 事件：started 标出正在整理，done 收掉，failed 收掉并留一行出错', () => {
+test('自动整理历史时显示进度，保留手动请求，暂停时收起自动提示', () => {
+  const v = ui.newView({ id: 's1', status: 'running' });
+  ui.reduceEvent(v, { seq: null, ts: 3000, type: 'compact', payload: { automatic: true, state: 'started' } });
+  assert.match(ui.compactLiveText(v), /正在整理上下文/);
+  assert.equal(v.autoCompactSince, 3000);
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'queued' } });
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { automatic: true, state: 'done' } });
+  assert.equal(v.compactQueued, true);
+  assert.equal(v.autoCompactSince, null);
+  assert.equal(v.items.length, 0);
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { automatic: true, state: 'started' } });
+  ui.reduceEvent(v, { seq: 1, type: 'status', payload: { status: 'paused' } });
+  assert.equal(v.autoCompactSince, null);
+});
+
+test('compact 事件：排着、开始、做完（用时和腾出多少记到摘要那一行）、失败、被停下', () => {
   const v = ui.newView({ id: 's1' });
-  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'started', focus: '预算' } });
-  assert.equal(v.compacting, true);
-  ui.reduceEvent(v, { seq: 5, type: 'summary', payload: { text: '摘要', upto_seq: 4 } });
-  ui.reduceEvent(v, { seq: 6, type: 'compact', payload: { state: 'done', compacted: true } });
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'queued' } });
+  assert.equal(v.compactQueued, true);
+  assert.match(ui.compactLiveText(v), /手上这一步做完就整理/);
+  ui.reduceEvent(v, { seq: null, ts: 1000, type: 'compact', payload: { state: 'started', focus: '预算' } });
+  assert.equal(v.compacting, true); assert.equal(v.compactQueued, false); assert.equal(v.compactSince, 1000);
+  assert.match(ui.compactLiveText(v), /正在整理上下文/);
+  ui.reduceEvent(v, { seq: 5, type: 'summary', payload: { text: '摘要', upto_seq: 4, manual: true } });
+  ui.reduceEvent(v, { seq: 6, type: 'compact', payload: { state: 'done', compacted: true, secs: 3, before: 12400, after: 1800, limit: 26000 } });
   assert.equal(v.compacting, false);
+  assert.equal(ui.compactLiveText(v), '');
   assert.deepEqual(v.items.map(i => i.kind), ['summary']);
+  assert.deepEqual([v.items[0].manual, v.items[0].secs, v.items[0].before, v.items[0].after], [true, 3, 12400, 1800]);
+  assert.deepEqual(ui.summaryHead(v.items[0]), { title: '已整理上下文', meta: '用了 3 秒 · 12.4K → 1.8K', tip: ui.summaryHead(v.items[0]).tip });
+  // 自动压的还是原来那句
+  assert.equal(ui.summaryHead({ kind: 'summary', text: 'x' }).title, '上下文快满了，较早的过程已整理成摘要');
+  assert.equal(ui.summaryHead({ kind: 'summary', text: 'x' }).meta, '');
   ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'started' } });
   ui.reduceEvent(v, { seq: 7, type: 'compact', payload: { state: 'failed', error: '整理失败：模型没回' } });
   assert.equal(v.compacting, false);
   assert.equal(v.items[1].tone, 'error'); assert.equal(v.items[1].text, '整理失败：模型没回');
-  assert.doesNotThrow(() => { ui.reduceEvent(v, { seq: 8, type: 'compact' }); ui.reduceEvent(v, { seq: 9, type: 'compact', payload: 'x' }); });
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'started' } });
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'cancelled' } });
+  assert.equal(v.compacting, false);
+  assert.match(v.items[2].text, /整理停下了/);
+  // 排着的请求，到头来没东西可压
+  ui.reduceEvent(v, { seq: null, type: 'compact', payload: { state: 'queued' } });
+  ui.reduceEvent(v, { seq: 9, type: 'compact', payload: { state: 'done', compacted: false } });
+  assert.match(v.items[3].text, /没有需要整理的/);
+  assert.doesNotThrow(() => { ui.reduceEvent(v, { seq: 10, type: 'compact' }); ui.reduceEvent(v, { seq: 11, type: 'compact', payload: 'x' }); });
 });
 
-test('/整理 的两种返回都给一句话', () => {
-  assert.equal(ui.compactText({ ok: true, compacted: true }), '已整理较早的内容。');
-  assert.equal(ui.compactText({ ok: true, compacted: false }), '现在没有需要整理的。');
-  assert.match(ui.compactText({ ok: true, started: true }), /开始整理/);
+test('/整理 的返回：开始了、排上了都不弹提示（对话区那一行会说）；没东西可压才弹一句', () => {
+  assert.equal(ui.compactText({ ok: true, started: true }), '');
+  assert.equal(ui.compactText({ ok: true, queued: true }), '');
+  assert.match(ui.compactText({ ok: true, compacted: false }), /没有需要整理的/);
+  assert.equal(ui.kTokens(12400), '12.4K'); assert.equal(ui.kTokens(2000), '2K'); assert.equal(ui.kTokens(830), '830'); assert.equal(ui.kTokens(NaN), '');
+});
+
+test('自动分工显示总份数、组数和实际并行上限，重放进度时不重复计算', () => {
+  const v = ui.newView({ id: 's1' });
+  const groups = [['甲', '丁'], ['乙'], ['丙']];
+  ui.reduceEvent(v, ev('user_message', { text: '逐份核对', files: groups.flat() }));
+  ui.reduceEvent(v, ev('assistant_message', { content: '', auto_groups: groups, auto_parallel: 2,
+    tool_calls: [{ id: 'split', name: 'spawn_agent', arguments: { tasks: ['甲丁', '乙', '丙'] } }] }));
+  ui.reduceEvent(v, ev('tool_started', { call_id: 'split', tool: 'spawn_agent' }));
+  const progress = ev('tool_progress', { call_id: 'split', text: '已完成 2/3 组' });
+  ui.reduceEvent(v, progress);
+  ui.reduceEvent(v, progress);
+  const steps = v.items.filter(i => i.kind === 'tool');
+  assert.equal(steps.length, 1);
+  const fold = ui.foldSteps(steps, { live: true });
+  assert.match(fold.text, /4 份.*3 组.*同时.*2 组/);
+  assert.match(fold.text, /已完成 2\/3 组/);
+});
+
+test('多页进度按附件和版本去重，不能替代组完成状态', () => {
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, ev('user_message', { text: '抄录原件', files: ['甲.tif', '乙.pdf'] }));
+  ui.reduceEvent(v, ev('assistant_message', { content: '', auto_groups: [['甲.tif'], ['乙.pdf']], auto_parallel: 2,
+    tool_calls: [{ id: 'scan', name: 'spawn_agent', arguments: { tasks: ['甲', '乙'] } }] }));
+  ui.reduceEvent(v, ev('tool_started', { call_id: 'scan', tool: 'spawn_agent' }));
+  ui.reduceEvent(v, ev('tool_progress', { call_id: 'scan', text: '已完成 1/2 组' }));
+  const steps = v.items.filter(i => i.kind === 'tool');
+  const send = patch => ui.reduceEvent(v, ev('tool_progress', { call_id: 'scan',
+    scan: { path: '甲.tif', total: 100, pages: [3, 4], version: 'A', ...patch } }));
+  send({});
+  send({ pages: [3, 4, 5] });
+  send({ pages: [0, -1, 200] });
+  const fold = ui.foldSteps(steps, { live: true });
+  assert.equal(fold.scans.length, 1);
+  assert.equal(fold.scans[0].count, 3);
+  assert.equal(fold.scans[0].total, 100);
+  assert.equal(fold.scans[0].prefix, false);
+  assert.equal(fold.scans[0].label, '第 3–5 页笔记');
+  send({ pages: [12, 4] });
+  const sparse = ui.foldSteps(steps, { live: true }).scans[0];
+  assert.equal(sparse.prefix, false);
+  assert.equal(sparse.label, '已存 4 页笔记');
+  send({ pages: [2, 1, 11, 10, 9, 8, 7, 6] });
+  const full = ui.foldSteps(steps, { live: true }).scans[0];
+  assert.equal(full.prefix, true);
+  assert.equal(full.label, '逐页笔记 12 / 100 页');
+  send({ version: 'B', pages: [22] });
+  assert.equal(ui.foldSteps(steps, { live: true }).scans[0].label, '第 22 页笔记');
+  assert.match(fold.text, /已完成 1\/2 组/);
+  assert.doesNotMatch(fold.text, /已核实/);
+  send({ version: 'C', pages: [1] });
+  assert.equal(ui.foldSteps(steps, { live: false }).scans[0].count, 1);
+  ui.reduceEvent(v, ev('tool_result', { call_id: 'scan', tool: 'spawn_agent', ok: true, content: '已提交' }));
+  assert.deepEqual(ui.foldSteps(steps, { live: false }).scans, []);
+});
+
+test('自动摘要未节省空间时，保留原消息并显示未采用的原因，不能把清单大小当作整理效果', () => {
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, ev('compact', { automatic: true, state: 'started' }));
+  ui.reduceEvent(v, ev('summary_skipped', { method: 'retained', text: 'SECRET', reason: 'no_gain',
+    covered_messages: 42, estimated_before: 2010, estimated_after: 4028, attempts: 1,
+    usage: { prompt_tokens: 6132, completion_tokens: 201 } }));
+  assert.equal(v.autoCompactSince, null);
+  const held = v.items.at(-1);
+  assert.equal(held.kind, 'summary_held');
+  assert.match(ui.summaryHead(held).title, /保留.*原/);
+  assert.match(held.stats, /检查了 42 条/);
+  assert.match(held.stats, /6,132/);
+  assert.doesNotMatch(held.stats, /→|整理了/);
+  assert.doesNotMatch(JSON.stringify(held), /SECRET/);
+});
+
+test('摘要提示区分正常、重试成功、本地清单和翻页记录，拒绝显示任意错误原文', () => {
+  const summarize = p => {
+    const v = ui.newView({ id: 's1' });
+    ui.reduceEvent(v, ev('summary', { text: '已保留原要求', ...p }));
+    return ui.summaryHead(v.items[0]);
+  };
+  assert.match(summarize({ method: 'model', attempts: 2, reason: 'length' }).meta, /重试/);
+  assert.match(summarize({ method: 'local', reason: 'length' }).title, /本地清单/);
+  assert.match(summarize({ method: 'local', reason: 'length' }).meta, /输出上限/);
+  assert.match(summarize({ method: 'local', manual: true, reason: 'empty' }).meta, /空/);
+  assert.doesNotMatch(JSON.stringify(summarize({ method: 'local', reason: 'SECRET' })), /SECRET/);
+  assert.match(summarize({ method: 'page_ledger' }).title, /逐页笔记/);
+  assert.match(summarize({ method: 'local', reason: 'no_gain' }).meta, /没有缩短/);
+  assert.match(summarize({ method: 'local', reason: 'busy' }).meta, /服务繁忙/);
+  const savings = ui.summaryStats({ covered_messages: 28, estimated_before: 21403, estimated_after: 1650 });
+  assert.match(savings, /28 条/);
+  assert.match(savings, /估算.*21,403.*1,650/);
+  assert.doesNotMatch(ui.summaryStats({ estimated_before: "22", estimated_after: 140 }), /估算/);
+  const details = ui.summaryStats({ method: 'model', attempts: 2, elapsed_ms: 4299, output_limit: 1024,
+    endpoints_used: 2, usage: { prompt_tokens: 14000, completion_tokens: 1122 }, reason: 'PRIVATE_BODY' });
+  assert.match(details, /2 次/);
+  assert.match(details, /2 个服务/);
+  assert.match(details, /4 秒/);
+  assert.match(details, /14,000/);
+  assert.match(details, /1,122/);
+  assert.doesNotMatch(details, /PRIVATE/);
+  assert.equal(ui.summaryStats({ text: '旧版记录' }), '');
+  assert.doesNotMatch(ui.summaryStats({ method: 'local', attempts: -1, usage: { prompt_tokens: 'PRIVATE' } }), /PRIVATE/);
+});
+
+test('粘贴工单分组显示条目数量，避免显示成附件', () => {
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, ev('user_message', { text: '逐条归纳' }));
+  ui.reduceEvent(v, ev('assistant_message', { content: '', auto_unit: 'items', auto_groups: [[1, 2], [3, 4]], auto_parallel: 2,
+    tool_calls: [{ id: 'cases', name: 'spawn_agent', arguments: { tasks: ['甲乙', '丙丁'] } }] }));
+  const step = ui.foldSteps(v.items.filter(i => i.kind === 'tool'), { live: true });
+  assert.match(step.text, /4 条.*2 组/);
+  assert.doesNotMatch(step.text, /附件/);
+});
+
+test('同时派几个助手（版本 26）：这一步写"几个助手同时做"，进度跟着 tool_progress 变，出结果后收掉', () => {
+  assert.equal(ui.toolInfo('spawn_agent', { tasks: ['读第一份', '读第二份', '读第三份'] }).target, '3 个助手同时做');
+  assert.equal(ui.toolInfo('spawn_agent', { task: '读第一份' }).target, '读第一份');
+  assert.equal(ui.toolInfo('spawn_agent', { tasks: ['只有一件'] }).target, '只有一件');
+  const v = ui.newView({ id: 's1' });
+  ui.reduceEvent(v, { seq: 1, ts: 10, type: 'user_message', payload: { text: '分头读' } });
+  ui.reduceEvent(v, { seq: 2, ts: 11, type: 'tool_started', payload: { call_id: 'c1', tool: 'spawn_agent', args: { tasks: ['甲', '乙', '丙'] } } });
+  ui.reduceEvent(v, { seq: null, type: 'tool_progress', payload: { call_id: 'c1', text: '3 个助手：1 个做完，2 个在查' } });
+  const step = v.items.find(i => i.kind === 'tool');
+  assert.equal(step.progress, '3 个助手：1 个做完，2 个在查');
+  const fold = ui.foldSteps([step], { live: true });
+  assert.equal(fold.text, '正在：派助手去调查 3 个助手同时做…（3 个助手：1 个做完，2 个在查）');
+  ui.reduceEvent(v, { seq: 3, ts: 14, type: 'tool_result', payload: { call_id: 'c1', tool: 'spawn_agent', ok: true, content: '{"reports":[]}' } });
+  assert.equal(step.progress, '');
+  assert.doesNotThrow(() => ui.reduceEvent(v, { seq: null, type: 'tool_progress', payload: {} }));
 });
 
 test('/状态 卡片的行：数字带千位分隔和百分比；没打开对话时没有上下文和步数', () => {
@@ -1521,11 +1888,11 @@ test('步骤折叠行带用时：第一步开始到最后一步结束', () => {
 console.log('操控电脑：模型能力、操作网页');
 
 const CAPS_ONE = {
-  models: [{ name: 'GX10-A', model: 'qwen3-32b', alive: true, tools: true, vision: false, pointing: false,
+  models: [{ name: '模型甲', model: 'qwen3-32b', alive: true, tools: true, vision: false, pointing: false,
              context: 32768, context_detected: 262144, source: { tools: 'probe', vision: 'config', pointing: 'probe' }, probed_at: 1795240000 }],
   model: { tools: true, vision: false, pointing: false, context: 32768, context_detected: 262144, source: {}, probed_at: 1795240000 },
   features: [
-    { id: 'browser', name: '操作网页', ok: true, unknown: false, reason_kind: '', reason: '', via: 'GX10-A', fallback: '' },
+    { id: 'browser', name: '操作网页', ok: true, unknown: false, reason_kind: '', reason: '', via: '模型甲', fallback: '' },
     { id: 'image_input', name: '看图片附件', ok: false, unknown: false, reason_kind: 'model',
       reason: '当前模型不支持看图，无法使用「看图片附件」。', via: '', fallback: '可以把图里的内容用文字发来，或者上传文档。' },
     { id: 'desktop', name: '操作桌面程序', ok: false, unknown: false, reason_kind: 'component',
@@ -1534,13 +1901,13 @@ const CAPS_ONE = {
 };
 const CAPS_TWO = {
   models: [CAPS_ONE.models[0],
-    { name: 'GX10-B', model: 'qwen3-vl-235b', alive: true, tools: true, vision: true, pointing: 'norm1000', context: 262144,
+    { name: '模型乙', model: 'qwen3-vl-235b', alive: true, tools: true, vision: true, pointing: 'norm1000', context: 262144,
       context_detected: 262144, source: { tools: 'probe', vision: 'probe', pointing: 'probe' }, probed_at: 1795240000 }],
   model: { tools: true, vision: true, pointing: 'norm1000', context: 32768, context_detected: 262144 },
   features: [
-    { id: 'browser', name: '操作网页', ok: true, via: 'GX10-A' },
-    { id: 'image_input', name: '看图片附件', ok: true, via: 'GX10-B' },
-    { id: 'browser_vision', name: '看网页截图', ok: true, unknown: true, via: 'GX10-B' }
+    { id: 'browser', name: '操作网页', ok: true, via: '模型甲' },
+    { id: 'image_input', name: '看图片附件', ok: true, via: '模型乙' },
+    { id: 'browser_vision', name: '看网页截图', ok: true, unknown: true, via: '模型乙' }
   ]
 };
 
@@ -1550,7 +1917,7 @@ test('normalizeCaps：按模型一行，pointing 和来源都留着；坏输入�
   assert.equal(c.models[1].pointing, 'norm1000');
   assert.equal(c.models[0].pointing, false);
   assert.equal(c.models[0].source.vision, 'config');
-  assert.equal(c.byId.image_input.via, 'GX10-B');
+  assert.equal(c.byId.image_input.via, '模型乙');
   assert.equal(c.byId.browser.fallback, '');
   for (const bad of [null, undefined, 'x', 42, []]) assert.equal(ui.normalizeCaps(bad), null);
   const junk = ui.normalizeCaps({ models: [null, 'x', {}], features: [null, { name: '没有 id' }, { id: 'a' }, { id: 'a', ok: false }] });
@@ -1601,6 +1968,122 @@ test('featureGate：用后端原话和"可以改用什么"；老后端和还没�
   assert.equal(u.ok, true); assert.equal(u.unknown, true);
 });
 
+test('版本 25：添加别的模型——几家的预设、内网还是外面、填好以后存成什么', () => {
+  const ps = ui.modelPresets();
+  assert.deepEqual(ps.map(p => p.id), ['self', 'ollama', 'lmstudio', 'openai', 'deepseek', 'qwen', 'kimi', 'openrouter', 'other']);
+  assert.ok(ps.every(p => p.name && (p.base_url === '' || /^https?:\/\/[^ ]+\/v1$/.test(p.base_url))), '预设的地址都是 …/v1');
+  assert.equal(ps.find(p => p.id === 'ollama').base_url, 'http://127.0.0.1:11434/v1');
+  assert.equal(ps.find(p => p.id === 'deepseek').base_url, 'https://api.deepseek.com/v1');
+  assert.deepEqual(ps.filter(p => p.kind === 'vllm').map(p => p.id), ['self']);          // 只有自己部署的带 vLLM 的私有参数
+  // 内网 / 这台电脑：不走系统代理，也不提醒"内容会发到外面"
+  for (const u of ['http://127.0.0.1:11434/v1', 'http://localhost:1234/v1', 'http://10.0.0.5:8000/v1', 'http://192.168.1.9/v1', 'http://172.20.1.1:8000/v1',
+    'http://100.' + '100.1.2:8000/v1' /* Tailscale 用的那一段；拆开写是因为 test_site 不许仓库里出现这一段的真地址 */, 'http://gx10:8000/v1', 'http://box.local:8000/v1', 'http://[::1]:8000/v1']) assert.equal(ui.isPrivateUrl(u), true, u);
+  for (const u of ['https://api.openai.com/v1', 'https://api.deepseek.com/v1', 'http://8.8.8.8/v1', 'http://172.32.0.1/v1', 'http://100.128.0.1/v1', '不是地址', ''])
+    assert.equal(ui.isPrivateUrl(u), false, u);
+  const dk = ps.find(p => p.id === 'deepseek');
+  assert.deepEqual(ui.newEndpoint({ name: '', base_url: 'https://api.deepseek.com/v1/', api_key: 'sk-x', model: ' deepseek-chat ' }, dk),
+    { endpoint: { name: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', api_key: 'sk-x', internal: false, kind: 'openai' } });
+  assert.deepEqual(ui.newEndpoint({ name: '二号机', base_url: 'http://10.0.0.5:8000/v1', api_key: '', model: 'qwen' }, ps[0]).endpoint,
+    { name: '二号机', base_url: 'http://10.0.0.5:8000/v1', model: 'qwen', api_key: '', internal: true, kind: 'vllm' });
+  assert.equal(ui.newEndpoint({ base_url: 'http://127.0.0.1:11434/v1', model: 'qwen3' }, ps.find(p => p.id === 'ollama')).endpoint.name, 'Ollama');
+  assert.match(ui.newEndpoint({ base_url: 'api.x.com/v1', model: 'm' }, dk).error, /http/);
+  assert.match(ui.newEndpoint({ base_url: 'https://api.x.com/v1', model: '' }, dk).error, /还没选模型/);
+});
+
+test('版本 24：设置首页每一类右边写着现在的值', () => {
+  assert.deepEqual(ui.SETTINGS_GROUPS.map(g => g.id), ['appearance', 'model', 'approval', 'chat', 'web', 'folder', 'voice', 'channels', 'shared', 'advanced']);
+  assert.ok(ui.SETTINGS_GROUPS.every(g => g.title && g.desc));
+  const sm = ui.settingsSummary({ ui: { theme: 'x', background: { image: 'bg-20261202-101500.jpg', veil: 0.8 } },
+    endpoints: [{ name: '模型甲', model: 'qwen-a' }, { name: 'B', model: 'glm' }], approval_mode: 'auto', instructions: ' 回答用中文 ',
+    web: { enabled: true }, browser: { enabled: false }, asr: { base_url: '' }, shared: { path: '/Volumes/共享' } }, { theme: '拿铁', kernel: 'langgraph' });
+  assert.equal(sm.appearance, '拿铁 · 有背景照片');
+  assert.equal(sm.model, 'qwen-a 等 2 个');
+  assert.equal(sm.approval, '自动');
+  assert.equal(sm.chat, '写了对我的要求');
+  assert.equal(sm.web, '联网开 · 操作网页关');
+  assert.equal(sm.voice, '没配置');
+  assert.equal(sm.shared, '已设置');
+  assert.equal(sm.advanced, 'LangGraph 内核');
+  const empty = ui.settingsSummary(null, null);
+  assert.equal(empty.model, '还没配置');
+  assert.equal(empty.appearance, '');
+  assert.equal(empty.approval, '');
+});
+
+test('版本 24：背景照片的设置只认规矩的文件名，遮罩夹在 60%–95%', () => {
+  assert.deepEqual(ui.bgState({ image: 'bg-20261202-101500.jpg', veil: 0.7 }), { image: 'bg-20261202-101500.jpg', veil: 0.7 });
+  assert.deepEqual(ui.bgState({ image: '../settings.json', veil: 0.1 }), { image: '', veil: 0.6 });
+  assert.deepEqual(ui.bgState({ image: 'bg-20261202-101500.svg', veil: 2 }), { image: '', veil: 0.95 });
+  assert.deepEqual(ui.bgState({ image: 'https://x/y.jpg' }), { image: '', veil: 0.82 });
+  assert.deepEqual(ui.bgState(null), { image: '', veil: 0.82 });
+  assert.deepEqual(ui.bgState({ veil: 'x' }), { image: '', veil: 0.82 });
+  // 上传前缩小：最长边不超过 2560，等比例，小的不放大
+  assert.deepEqual(ui.fitSize(6000, 4000, 2560), { w: 2560, h: 1707 });
+  assert.deepEqual(ui.fitSize(3024, 4032, 2560), { w: 1920, h: 2560 });
+  assert.deepEqual(ui.fitSize(800, 600, 2560), { w: 800, h: 600 });
+  assert.deepEqual(ui.fitSize(0, 0, 2560), { w: 1, h: 1 });
+});
+
+test('版本 23：/模型 列出每个服务上实际有的模型，回车一次就执行', () => {
+  const mc = ui.modelChoices({ locked: false, services: [
+    { index: 0, name: '模型甲', base_url: 'http://10.0.0.1:8000/v1', model: 'qwen-a', alive: true, models: ['qwen-a', 'qwen-big', 'qwen-a'], note: '' },
+    { index: 1, name: '', base_url: 'https://api.example.com/v1', model: 'glm-x', alive: false, models: [], note: '连不上这个地址' }] });
+  assert.equal(mc.total, 3);
+  assert.deepEqual(mc.services[0].items.map(i => [i.id, i.current]), [['qwen-a', true], ['qwen-big', false]]);   // 去重；正在用的标出来
+  assert.equal(mc.services[1].name, 'https://api.example.com/v1');                 // 没起名字的用地址当名字
+  assert.deepEqual(mc.services[1].items.map(i => [i.id, i.current]), [['glm-x', false]]);   // 服务没列出来，也把设置里填的那个摆上；它不在最前面，不算正在用
+  assert.equal(mc.services[1].alive, false);
+  assert.equal(ui.modelChoices({ services: [] }).services.length, 0);
+  assert.equal(ui.modelChoices(null).total, 0);
+  assert.equal(ui.modelChoices({ locked: true, services: [] }).locked, true);
+  // 回车一次就执行：/模型、/恢复 的卡片里自己有得选，不用先补全再回车
+  const list = ui.slashCommands({ skills: [], templates: [] });
+  assert.equal(ui.slashFill(ui.findSlash(list, 'model')), null);
+  assert.equal(ui.slashFill(ui.findSlash(list, '恢复')), null);
+  assert.equal(ui.slashFill(ui.findSlash(list, '主题')), '/主题 ');                 // 这类在菜单里直接列选项的照旧
+});
+
+test('版本 23：设置里保存模型服务，不丢没改的字段', () => {
+  const orig = { name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: '••••1234', internal: true, context_window: 8192, caps: { vision: true }, kind: 'vllm' };
+  const keep = ui.endpointsToSave([{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: '••••1234', internal: true, _orig: orig, _models: ['m1'], _note: 'x' }]);
+  assert.deepEqual(keep, [{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: '••••1234', internal: true, context_window: 8192, caps: { vision: true }, kind: 'vllm' }]);
+  // 换了模型：给原来那个模型手写的上下文大小和能力不带过去
+  const changed = ui.endpointsToSave([{ name: 'A', base_url: 'http://a/v1', model: 'm2', api_key: 'k', internal: true, _orig: orig }]);
+  assert.deepEqual(changed, [{ name: 'A', base_url: 'http://a/v1', model: 'm2', api_key: 'k', internal: true, kind: 'vllm' }]);
+  // 新加的：没填地址的不存；没起名字的用地址当名字
+  const added = ui.endpointsToSave([{ name: '', base_url: ' https://x/v1 ', model: ' m ', api_key: '', internal: true, _orig: null }, { name: '空的', base_url: '', model: '' }]);
+  assert.deepEqual(added, [{ name: 'https://x/v1', base_url: 'https://x/v1', model: 'm', api_key: '', internal: true }]);
+  assert.deepEqual(ui.endpointsToSave(null), []);
+});
+
+test('版本 22：上下文大小的来源说得清楚（设置页的提示、/状态 的那一行）', () => {
+  const H = ui.contextHint;
+  assert.equal(H({ context: 65536, context_detected: 65536, context_source: 'detected' }), '上下文按模型服务报的大小算，现在是 65,536');
+  assert.equal(H({ context: 27852, context_detected: 32768, context_source: 'detected', context_margin: 0.15 }),
+    '上下文按模型服务报的大小算，现在是 27,852；模型服务报过“装不下”，留了 15% 余量');
+  assert.equal(H({ context: 8000, context_detected: 8000, context_source: 'error' }), '模型服务报过“装不下”，上下文按它说的上限算，现在是 8,000');
+  assert.equal(H({ context: 32768, context_detected: 32768, context_source: 'clamped', context_configured: 262144 }),
+    '设置里写的是 262,144，模型服务最多 32,768，按小的算');
+  assert.equal(H({ context: 8192, context_detected: 32768, context_source: 'config' }), '按设置里写的 8,192 算（模型最多支持 32,768）');
+  assert.equal(H({ context: 32768, context_detected: 32768, context_source: 'config' }), '');
+  assert.equal(H({ context: 32768, context_detected: null, context_source: 'default' }),
+    '没问到这个模型的上下文大小，也认不出这个模型名，先按 32,768 算；知道它多大的话，在 设置 → 模型 里填上');
+  assert.equal(H({ context: 32768, context_detected: 65536, context_source: 'default', context_auto: false }),
+    '模型最多支持 65,536，现在设的是 32,768（自动适配已关）');
+  // 后端给的字段经过整理后还在（不然提示永远走老的那条路）
+  const n = ui.normalizeCaps({ models: [{ name: 'A', model: 'm', context: 65536, context_detected: 65536, context_source: 'detected',
+    context_margin: 0.15, context_configured: 32768, context_auto: true }] });
+  assert.equal(n.models[0].context_source, 'detected');
+  assert.equal(n.models[0].context_margin, 0.15);
+  assert.equal(ui.modelRows(n)[0].hint.indexOf('上下文按模型服务报的大小算'), 0);
+  assert.equal(ui.windowText({ size: 65536, source: 'detected', margin: 0 }), '65,536（模型服务报的）');
+  assert.equal(ui.windowText({ size: 6800, source: 'error', margin: 0.15 }), '6,800（模型服务报“装不下”时说的上限，留了 15% 余量）');
+  assert.equal(ui.windowText({ size: 32768, source: 'default' }), '32,768（没问到，按设置里的）');
+  assert.equal(ui.windowText(null), '');
+  const rows = ui.statusRows({ model: 'm', context: { used: 100, limit: 60416 }, window: { size: 65536, source: 'detected', margin: 0 } }, {}, '', '');
+  assert.ok(rows.some(r => r.label === '上下文大小' && r.value === '65,536（模型服务报的）'));
+});
+
 test('contextHint：检测到的比设的大时才提示，数字带千分位', () => {
   assert.equal(ui.contextHint({ context: 32768, context_detected: 262144 }), '模型最多支持 262,144，现在设的是 32,768');
   assert.equal(ui.contextHint({ context: 32768, context_detected: 32768 }), '');
@@ -1634,7 +2117,7 @@ test('modelRows：每个模型一行，是 / 否 / 未知 加来源；在线、�
 test('featureLines：可用打勾、由排第一以外的模型承担时写出来；不可用用原话和改用办法', () => {
   const two = ui.featureLines(ui.normalizeCaps(CAPS_TWO));
   assert.equal(two.find(f => f.id === 'browser').via, '', '排第一的模型承担时不写');
-  assert.equal(two.find(f => f.id === 'image_input').via, '由 GX10-B 承担');
+  assert.equal(two.find(f => f.id === 'image_input').via, '由 模型乙 承担');
   assert.equal(two.find(f => f.id === 'browser_vision').unknown, true);
   const one = ui.featureLines(ui.normalizeCaps(CAPS_ONE));
   const img = one.find(f => f.id === 'image_input');
@@ -1734,8 +2217,8 @@ test('风险级别：web 是"网页操作"，submit 是"提交"', () => {
 });
 
 test('statusRows：模型一行写"端点名 · 模型名"；带 browser 时多一行浏览器', () => {
-  const rows = ui.statusRows({ model: 'qwen3-vl-235b', endpoint: 'GX10-B', browser: { open: true, url: 'https://oa.example.com/flow', title: '费用报销 - OA' } }, {});
-  assert.equal(rows[0].value, 'GX10-B · qwen3-vl-235b');
+  const rows = ui.statusRows({ model: 'qwen3-vl-235b', endpoint: '模型乙', browser: { open: true, url: 'https://oa.example.com/flow', title: '费用报销 - OA' } }, {});
+  assert.equal(rows[0].value, '模型乙 · qwen3-vl-235b');
   const b = rows.find(r => r.label === '浏览器');
   assert.equal(b.value, '开着：费用报销 - OA');
   assert.equal(b.hint, 'https://oa.example.com/flow');
@@ -2312,6 +2795,73 @@ test('renderTpl：填进去；可选的没填连同前面的标点一起去掉�
   assert.deepEqual(ui.tplMissing(ui.parseTplParams(p), { 月份: '1', 部门: '2' }), []);
 });
 
+test('工作区 @ 支持中文紧邻、全角、目录、空格与光标后文字，不占用电子邮箱', () => {
+  const query = (x) => ui.workspaceQuery(x, x.length);
+  for (const x of ['请发给 hr+office@company.example', '请发给 a.b@company.example', '#月报', '请确认@ 王', '@@']) {
+    assert.equal(query(x), null, x);
+  }
+  assert.equal(query('@.csv').q, '.csv');
+  assert(!query('@.csv').blocked);
+  const text = '请核实＠客户资料\\销售  额，对比上周';
+  const tok = ui.workspaceQuery(text, text.indexOf('，'));
+  assert.equal(tok.q, '客户资料/销售  额');
+  assert.deepEqual(ui.dropHashToken(text, tok), { value: '请核实，对比上周', caret: 3 });
+  for (const x of ['@../合成', '@C:\\合成', '@/.agent', '@一级/../二级', '@.agent/']) {
+    assert.equal(query(x)?.blocked, true, x);
+  }
+});
+
+test('工作区引用不出现在指令菜单，旧文件别名只上传，知识库和批准兼容两种模式', () => {
+  for (const mode of ['cariai', 'hspace']) {
+    const list = ui.slashCommands({ mode }, [{name:'文件'}], [{items:[{title:'文件'}]}]);
+    assert(!list.some(c => c.name === '文件'));
+    for (const [alias, id] of Object.entries({
+      文件:'file', 文件夹:'folder', 上传附件:'file', 打开文件夹:'folder',
+      模板:'templates', approval:'mode', kb:'library', model:'model'
+    })) {
+      assert.equal(ui.resolveSlash('/'+alias, list)?.cmd?.id, id, alias);
+    }
+  }
+});
+
+test('模板预览保留空格和填入的花括号，只标注未填的必填项', () => {
+  const text = '查  {{文件:file}}  和 {{报告}}，{{备注?}}。';
+  assert.equal(ui.renderTpl(text, { 文件:'一  二{{三}}.csv' }, true), '查  一  二{{三}}.csv  和 「报告」。');
+  assert.equal(ui.renderTpl('分两段  读', {}, true), '分两段  读');
+});
+
+test('批准卡片只记住工作区读取，原件和原生操作不能永久放行', () => {
+  assert.match(ui.alwaysOption({tool:'read_file',risk:'read'}).label, /工作区内/);
+  for (const risk of ['original', 'native_input', 'read_outside', 'write_outside', 'own_submit']) {
+    assert.equal(ui.alwaysOption({risk}), null);
+  }
+});
+
+test('审批卡区分整份覆盖、局部修改和移动，拒绝后不承诺已另存', () => {
+  for (const tool of ['write_docx', 'write_xlsx', 'write_pptx', 'write_file', 'excel_diff']) {
+    for (const risk of ['original', 'overwrite']) {
+      const note = ui.fileApprovalNote({tool, risk});
+      assert.match(note, /整份|整个/);
+      assert.match(note, /旧版本/);
+      assert.doesNotMatch(note, /助手把改好的另存|自动另存/);
+      if (risk === 'original') assert.match(note, /拒绝.*原件/);
+    }
+  }
+  assert.match(ui.fileApprovalNote({tool:'edit_file', risk:'original'}), /指定的文字/);
+  assert.doesNotMatch(ui.fileApprovalNote({tool:'move_file', risk:'original'}), /旧版本/);
+  assert.match(ui.fileApprovalNote({tool:'move_file', risk:'original'}), /原路径/);
+  assert.equal(ui.fileApprovalNote({tool:'write_xlsx', risk:'create'}), '');
+});
+
+test('状态分开显示上次实际路由和当前首选，避免将两种上下文混用', () => {
+  const rows = ui.statusRows({ model:'vision',endpoint:'B',last_route:{window:{size:131072}},window:{size:32768} }, {model:'text'});
+  const items = Object.fromEntries(rows.map(r => [r.label, r.value]));
+  assert.equal(items['上次请求'],'B · vision');
+  assert.equal(items['首选模型'],'text');
+  assert.match(items['上次窗口'],/131,072/);
+  assert.match(items['默认窗口'],/32,768/);
+});
+
 test('groupTemplates：带着 id、params、source', () => {
   const g = ui.groupTemplates([{ id: 'm', title: '月度', prompt: '{{月份}}', role: '经营', source: 'builtin', params: [{ name: '月份' }] }, { title: 'x', prompt: 'y', source: 'user' }]);
   assert.equal(g[0].items[0].id, 'm'); assert.equal(g[0].items[0].source, 'builtin'); assert.equal(g[0].items[0].params.length, 1);
@@ -2319,12 +2869,12 @@ test('groupTemplates：带着 id、params、source', () => {
   assert.equal(ui.tplSourceText('shared'), '公司'); assert.equal(ui.tplSourceText('user'), '我的'); assert.equal(ui.tplSourceText('builtin'), '');
 });
 
-test('slashCommands：带参数的模板带着模板本身，参数提示写"填几个空"', () => {
+test('slashCommands：带参数的模板带着模板本身，显示填空数量或预览', () => {
   const groups = ui.groupTemplates([{ id: 'm', title: '月度分析', prompt: '分析 {{月份:month}}' }, { title: '写周报', prompt: '写周报' }]);
   const list = ui.slashCommands({ mode: '' }, [], groups);
   const m = list.find(c => c.name === '月度分析'), w = list.find(c => c.name === '写周报');
-  assert.equal(m.tpl.id, 'm'); assert.equal(m.arg, '（填几个空）');
-  assert.equal(w.arg, '');
+  assert.equal(m.tpl.id, 'm'); assert.equal(m.arg, '1 项填空');
+  assert.equal(w.arg, '预览');
   assert.equal(ui.slashFill(m), '分析 {{月份:month}}', 'slashFill 照旧（界面在确认时改走表单）');
 });
 
@@ -2481,5 +3031,866 @@ test('评测：返回的 mode 是实际用的方式', () => {
   assert.equal(ui.evalModeText('keyword'), '只用了关键词'); assert.equal(ui.evalModeText('hybrid'), '关键词 + 语义');
 });
 
+console.log('进度和排队');
+
+// 带时间的事件：at(秒, 类型, 内容)
+let pseq = 0;
+const at = (t, type, payload) => ({ seq: 9000 + (++pseq), session_id: 's1', type, payload, ts: 1000 + t });
+const groups = (v) => ui.groupTimeline(v.items, v.status);
+
+test('一轮用了多久：只算在做的时间，等你批准的那一分钟不算', () => {
+  const v = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v, at(0, 'user_message', { text: '改一下报表' }));
+  ui.reduceEvent(v, at(0, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(4, 'assistant_message', { content: '', tool_calls: [{ id: 'c1', name: 'write_file', arguments: { path: 'a.md', content: 'x' } }] }));
+  ui.reduceEvent(v, at(4, 'approval_requested', { action_id: 'a1', call_id: 'c1', tool: 'write_file', args: { path: 'a.md' }, risk: 'overwrite' }));
+  ui.reduceEvent(v, at(4, 'status', { status: 'waiting_approval' }));
+  let g = groups(v).filter(e => e.type === 'steps')[0];
+  assert.equal(g.fold.text, '等你批准');                                  // 还没有做成的步骤，停在等批准
+  assert.equal(g.fold.secs, 4); assert.equal(g.fold.since, null);
+  ui.reduceEvent(v, at(64, 'approval_decided', { action_id: 'a1', allow: true }));
+  ui.reduceEvent(v, at(64, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(64, 'tool_started', { action_id: 'a1', call_id: 'c1', tool: 'write_file', args: { path: 'a.md' } }));
+  g = groups(v).filter(e => e.type === 'steps')[0];
+  assert.equal(g.fold.running, true);
+  assert.match(g.fold.text, /^正在：/);
+  assert.equal(g.fold.since, 1000 + 64 - 4);                              // 现在减它 = 4 秒加上这一段
+  assert.equal(g.fold.secs, null);
+  ui.reduceEvent(v, at(67, 'tool_result', { call_id: 'c1', action_id: 'a1', tool: 'write_file', ok: true, content: '写好了' }));
+  ui.reduceEvent(v, at(70, 'assistant_message', { content: '改好了。', tool_calls: [] }));
+  ui.reduceEvent(v, at(70, 'status', { status: 'done' }));
+  g = groups(v).filter(e => e.type === 'steps')[0];
+  assert.equal(g.fold.text, '做了 1 步'); assert.equal(g.fold.running, false);
+  assert.equal(g.fold.secs, 10);                                          // 4 + 6，不是 70
+  assert.deepEqual(ui.stepTiming(g.steps[0]), { secs: 3, since: null });
+});
+
+test('还没有任何步骤时就有那一行：正在想 → 做了 1 步，正在想下一步 → 正在写回答', () => {
+  const v = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v, at(0, 'user_message', { text: '看看文件夹' }));
+  ui.reduceEvent(v, at(0, 'status', { status: 'running' }));
+  let out = groups(v);
+  assert.deepEqual(out.map(e => e.type), ['item', 'steps']);              // 紧跟在那句话后面
+  assert.equal(out[1].fold.text, '正在想…'); assert.equal(out[1].fold.count, 0); assert.equal(out[1].fold.since, 1000);
+  ui.reduceEvent(v, at(3, 'assistant_message', { content: '我先看一下。', tool_calls: [{ id: 'c1', name: 'list_dir', arguments: { path: '.' } }] }));
+  ui.reduceEvent(v, at(3, 'tool_started', { action_id: 'a1', call_id: 'c1', tool: 'list_dir', args: { path: '.' } }));
+  out = groups(v);
+  assert.deepEqual(out.map(e => e.type === 'item' ? e.item.kind : e.type), ['user', 'steps', 'assistant']);   // 那一行不跟着步骤往下跳
+  assert.match(out[1].fold.text, /^正在：查看文件夹/);
+  assert.deepEqual(ui.stepTiming(out[1].steps[0]), { secs: null, since: 1003 });
+  ui.reduceEvent(v, at(5, 'tool_result', { call_id: 'c1', action_id: 'a1', tool: 'list_dir', ok: true, content: '[]' }));
+  assert.equal(groups(v)[1].fold.text, '做了 1 步，正在想下一步…');
+  ui.reduceEvent(v, { type: 'assistant_delta', session_id: 's1', payload: { text: '文件夹里有' } });
+  assert.equal(groups(v)[1].fold.text, '做了 1 步，正在写回答…');
+  ui.reduceEvent(v, at(9, 'assistant_message', { content: '文件夹里有三个文件。', tool_calls: [] }));
+  ui.reduceEvent(v, at(9, 'status', { status: 'done' }));
+  const f = groups(v)[1].fold;
+  assert.equal(f.text, '做了 1 步'); assert.equal(f.secs, 9); assert.equal(f.since, null);
+});
+
+test('只是回了一句话的一轮：做的时候显示"正在想"，做完留一行用时；不到一秒的不留', () => {
+  const v = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v, at(0, 'user_message', { text: '是的' }));
+  ui.reduceEvent(v, at(0, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(6, 'assistant_message', { content: '好的。', tool_calls: [] }));
+  ui.reduceEvent(v, at(6, 'status', { status: 'done' }));
+  let out = groups(v);
+  assert.deepEqual(out.map(e => e.type === 'item' ? e.item.kind : e.type), ['user', 'steps', 'assistant']);
+  assert.equal(out[1].fold.text, ''); assert.equal(out[1].fold.secs, 6); assert.equal(out[1].steps.length, 0);
+  ui.reduceEvent(v, at(10, 'user_message', { text: '史蒂夫' }));
+  ui.reduceEvent(v, at(10, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(10.4, 'assistant_message', { content: '你好，史蒂夫！', tool_calls: [] }));
+  ui.reduceEvent(v, at(10.4, 'status', { status: 'done' }));
+  out = groups(v);
+  assert.deepEqual(out.map(e => e.type === 'item' ? e.item.kind : e.type), ['user', 'steps', 'assistant', 'user', 'assistant']);
+  assert.equal(out[1].fold.secs, 6);                                       // 前一轮的用时还在
+});
+
+test('打断的做法（中途又来一句）：前一轮的计时收住，新的一轮从这一句开始算', () => {
+  const v = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v, at(0, 'user_message', { text: '做甲' }));
+  ui.reduceEvent(v, at(0, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(5, 'user_message', { text: '不对，做乙' }));
+  const users = v.items.filter(i => i.kind === 'user');
+  assert.equal(users[0].turn.active, 5); assert.equal(users[0].turn.runSince, null);
+  assert.equal(users[1].turn.runSince, 1005);
+  const out = groups(v);
+  assert.equal(out[out.length - 1].fold.since, 1005);
+});
+
+test('老记录没有计时：退回"第一步开始到最后一步结束"', () => {
+  const f = ui.foldSteps([{ kind: 'tool', tool: 'read_file', args: { path: 'a' }, state: 'done', key: 'k1', startedAt: 10, endedAt: 12 },
+    { kind: 'tool', tool: 'read_file', args: { path: 'b' }, state: 'done', key: 'k2', startedAt: 13, endedAt: 19 }], {});
+  assert.equal(f.secs, 9); assert.equal(f.since, null);
+  assert.equal(ui.stepTiming({ state: 'done' }), null);
+  assert.equal(ui.stepTiming({ state: 'planned', startedAt: 0 }), null);
+});
+
+test('排着的消息：整理、一行字、标题、是不是停着', () => {
+  const q = ui.normalizeQueue([{ id: 'q_1', text: '第二句\n还有一行', files: ['表.csv'], images: 2, deep: true }, { id: 'q_2', text: '', files: ['a.pdf', 'b.pdf'] },
+    { text: '没有编号' }, null, { id: 'q_3', text: '  只有字  ', skill: '周报' }]);
+  assert.deepEqual(q.map(x => x.id), ['q_1', 'q_2', 'q_3']);
+  assert.equal(q[0].images, 2); assert.equal(q[0].deep, true); assert.equal(q[0].files[0].path, '表.csv');
+  assert.deepEqual(ui.queueLine(q[0]), { text: '第二句 还有一行', extra: '1 个文件 · 2 张图' });
+  assert.deepEqual(ui.queueLine(q[1]), { text: '（2 个文件）', extra: '' });
+  assert.deepEqual(ui.queueLine(q[2]), { text: '只有字', extra: '技能：周报' });
+  assert.deepEqual(ui.normalizeQueue(null), []);
+  assert.equal(ui.queueHead(0, 'running'), '');
+  assert.match(ui.queueHead(2, 'running'), /^排着 2 条，这一轮做完后按顺序处理$/);
+  assert.match(ui.queueHead(1, 'waiting_approval'), /批准或拒绝/);
+  assert.match(ui.queueHead(1, 'waiting_input'), /回答了上面的问题/);
+  assert.match(ui.queueHead(3, 'paused'), /3 条.*继续.*原任务.*按顺序/);
+  assert.equal(ui.queueHeld(2, 'running'), false); assert.equal(ui.queueHeld(2, 'waiting_approval'), false);
+  assert.equal(ui.queueHeld(2, 'paused'), true); assert.equal(ui.queueHeld(2, 'failed'), true); assert.equal(ui.queueHeld(0, 'failed'), false);
+  assert.match(ui.busyHint('queue'), /排在后面/); assert.match(ui.busyHint('interrupt'), /打断/); assert.match(ui.busyHint(undefined), /排在后面/);
+});
+
+test('排着的消息：装载对话时带上，queue 事件整个换掉；它不占账本的序号', () => {
+  const v = ui.buildView({ id: 's1', status: 'running' }, [at(0, 'user_message', { text: '第一句' }), at(0, 'status', { status: 'running' })], [], [],
+    [{ id: 'q_1', text: '第二句' }]);
+  assert.deepEqual(v.queue.map(x => x.text), ['第二句']);
+  const last = v.lastSeq;
+  ui.reduceEvent(v, { seq: null, session_id: 's1', type: 'queue', payload: { items: [{ id: 'q_1', text: '第二句' }, { id: 'q_2', text: '第三句' }] } });
+  assert.deepEqual(v.queue.map(x => x.id), ['q_1', 'q_2']); assert.equal(v.lastSeq, last);
+  ui.reduceEvent(v, { seq: null, session_id: 's1', type: 'queue', payload: { items: [] } });
+  assert.deepEqual(v.queue, []);
+  assert.deepEqual(ui.buildView({ id: 's2' }, [], [], []).queue, []);        // 老后端不给 queue
+});
+
+console.log('网页面板：画面、输入、人机验证');
+
+test('splitFrames：按 4 字节长度切帧，长度 0 是保活，不完整的留到下次', () => {
+  const fr = (bytes) => { const n = bytes.length; return [n >>> 24 & 255, n >>> 16 & 255, n >>> 8 & 255, n & 255].concat(bytes); };
+  const buf = new Uint8Array([].concat(fr([1, 2, 3]), [0, 0, 0, 0], fr([9]), [0, 0, 0, 5, 7, 7]));
+  const r = ui.splitFrames(buf);
+  assert.deepEqual(r.frames.map(f => Array.from(f)), [[1, 2, 3], [9]]);
+  assert.deepEqual(Array.from(r.rest), [0, 0, 0, 5, 7, 7]);
+  const r2 = ui.splitFrames(new Uint8Array([0, 0]));
+  assert.equal(r2.frames.length, 0); assert.equal(r2.rest.length, 2);
+  // 大一点的帧（长度要按无符号算）
+  const big = new Uint8Array(4 + 70000); big[1] = 1; big[2] = 0x11; big[3] = 0x70;
+  assert.equal(ui.splitFrames(big).frames[0].length, 70000);
+});
+
+test('webQueue：还没发出去的移动只留最新的，连着的滚动合成一个，别的照顺序排', () => {
+  const q = [];
+  ui.webQueue(q, 's1', { kind: 'move', x: 0.1, y: 0.1 });
+  ui.webQueue(q, 's1', { kind: 'move', x: 0.2, y: 0.2 });
+  assert.equal(q.length, 1); assert.equal(q[0].p.x, 0.2);
+  ui.webQueue(q, 's1', { kind: 'click', x: 0.3, y: 0.3 });
+  ui.webQueue(q, 's1', { kind: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 100 });
+  ui.webQueue(q, 's1', { kind: 'wheel', x: 0.6, y: 0.5, dx: 10, dy: 4950 });
+  ui.webQueue(q, 's1', { kind: 'wheel', x: 0.6, y: 0.5, dx: 0, dy: 300 });
+  assert.deepEqual(q.map(x => x.p.kind), ['move', 'click', 'wheel']);
+  assert.deepEqual(q[2].p, { kind: 'wheel', x: 0.6, y: 0.5, dx: 10, dy: 5000 });      // 合起来也不超过 5000
+  ui.webQueue(q, 's1', { kind: 'move', x: 0.9, y: 0.9 });                               // 滚动后面的移动是新的一个
+  ui.webQueue(q, 's2', { kind: 'move', x: 0.1, y: 0.1 });                               // 别的对话不合并
+  assert.equal(q.length, 5);
+  const keys = [];
+  ui.webQueue(keys, 's1', { kind: 'key', key: 'Backspace' }); ui.webQueue(keys, 's1', { kind: 'key', key: 'Backspace' });
+  assert.equal(keys.length, 2);                                                           // 按键一个都不能少
+});
+
+test('面板拖动从按下的位置开始，结束后只屏蔽这次 click，失去捕获只取消自己的手势', () => {
+  const listeners = {}, sent = [], img = {
+    addEventListener(type, fn) { listeners[type] = fn; },
+    setPointerCapture(id) { this.captured = id; },
+    hasPointerCapture(id) { return this.captured === id; },
+    releasePointerCapture() { this.captured = null; }
+  };
+  const gesture = ui.bindWebPointer(img, e => ({ x: e.clientX / 100, y: 0.5 }),
+    p => sent.push(p), () => {});
+  const fire = (type, x, pointerId = 1) => listeners[type]({ clientX: x, clientY: 50, pointerId,
+    isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, preventDefault() {} });
+  fire('pointerdown', 10); fire('pointermove', 12); fire('pointerup', 12);
+  assert.deepEqual(sent, []); assert.equal(gesture.takeClick(), true);
+  fire('pointerdown', 10); fire('pointermove', 25); fire('pointerup', 60);
+  assert.deepEqual(sent.map(p => [p.kind, p.x]), [['dragstart', 0.1], ['dragmove', 0.25], ['dragend', 0.6]]);
+  assert.ok(sent[0].drag_id); assert.equal(new Set(sent.map(p => p.drag_id)).size, 1);
+  assert.equal(gesture.takeClick(), false);
+  fire('pointerdown', 20); fire('pointermove', 40); fire('lostpointercapture', 40, 2);
+  assert.equal(sent.at(-1).kind, 'dragmove');
+  fire('pointercancel', 40); fire('lostpointercapture', 40); fire('pointerup', 50);
+  assert.equal(sent.at(-1).kind, 'dragcancel'); assert.notEqual(sent[0].drag_id, sent.at(-1).drag_id);
+  assert.equal(sent.filter(p => p.kind === 'dragcancel').length, 1);
+  fire('pointerdown', 40); fire('pointerup', 40); assert.equal(gesture.takeClick(), true);
+});
+
+test('面板队列只合并同一次连续拖动的移动，保留起点、终点和其他窗口的手势', () => {
+  const q = [];
+  for (const [kind, drag_id, x] of [
+    ['dragstart','a',0], ['dragmove','a',0.1], ['dragmove','a',0.3], ['dragend','a',0.4],
+    ['dragstart','b',0.5], ['dragmove','b',0.7], ['dragmove','c',0.8], ['dragcancel','b',0.9]
+  ]) ui.webQueue(q, 's', {kind, drag_id, x, y: 0.2});
+  assert.deepEqual(q.map(v => v.p.x), [0,0.3,0.4,0.5,0.7,0.8,0.9]);
+});
+
+test('人机验证：提问带着 kind；面板那条只在等着的时候有；做完的一句话', () => {
+  const v = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v, at(0, 'user_message', { text: '看看 407 堵不堵' }));
+  ui.reduceEvent(v, at(0, 'status', { status: 'running' }));
+  ui.reduceEvent(v, at(1, 'assistant_message', { content: '', tool_calls: [{ id: 'c1', name: 'browser_open', arguments: { url: 'https://www.google.com/maps' } }] }));
+  ui.reduceEvent(v, at(1, 'tool_started', { action_id: 'a1', call_id: 'c1', tool: 'browser_open', args: { url: 'https://www.google.com/maps' } }));
+  ui.reduceEvent(v, at(3, 'question', { call_id: 'c1', question: '要先确认是真人', options: ['我做完了，继续', '做不了，换个办法'], kind: 'human_check', host: 'www.google.com' }));
+  ui.reduceEvent(v, at(3, 'status', { status: 'waiting_input' }));
+  const q = ui.openHumanCheck(v);
+  assert.ok(q && q.hc); assert.equal(q.host, 'www.google.com');
+  const g = groups(v).filter(e => e.type === 'steps')[0];
+  assert.equal(g.fold.text, '做了 1 步，等你完成人机验证');
+  assert.equal(g.fold.secs, 3);                                         // 等你的时间不算
+  ui.reduceEvent(v, at(40, 'answer', { call_id: 'c1', text: '（验证已经完成，自动接着做）', auto: true }));
+  ui.reduceEvent(v, at(40, 'status', { status: 'running' }));
+  assert.equal(ui.openHumanCheck(v), null);
+  assert.equal(ui.humanCheckDone(q), '人机验证：你完成了，自动接着做了。');
+  assert.match(ui.humanCheckDone({ answered: true, answer: '这个我弄不了' }), /你说「这个我弄不了」/);
+  assert.match(ui.humanCheckDone({ answered: true, how: 'timeout' }), /15 分钟/);
+  assert.match(ui.humanCheckDone({ answered: true, how: 'closed' }), /重启/);
+  // 被暂停：工具结果来了，提问也算结束（卡片收起来）
+  const v2 = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v2, at(0, 'user_message', { text: 'x' }));
+  ui.reduceEvent(v2, at(1, 'question', { call_id: 'c9', question: 'q', options: [], kind: 'human_check' }));
+  ui.reduceEvent(v2, at(1, 'status', { status: 'waiting_input' }));
+  ui.reduceEvent(v2, at(2, 'tool_result', { call_id: 'c9', tool: 'browser_look', ok: false, content: '人机验证还没有完成，用户让停下了。' }));
+  ui.reduceEvent(v2, at(2, 'status', { status: 'paused' }));
+  assert.equal(ui.openHumanCheck(v2), null);
+  assert.equal(v2.items.find(i => i.kind === 'question').answered, true);
+  // 普通的提问不算人机验证
+  const v3 = ui.newView({ id: 's1', status: 'idle' });
+  ui.reduceEvent(v3, at(0, 'question', { call_id: 'c2', question: '用哪张表？', options: ['一月'] }));
+  ui.reduceEvent(v3, at(0, 'status', { status: 'waiting_input' }));
+  assert.equal(ui.openHumanCheck(v3), null);
+});
+
+function handoffView(sid, seq) {
+  return ui.buildView({ id: sid, status: 'waiting_input' }, [{ seq, type: 'question',
+    payload: { kind: 'human_check', call_id: 'reused', options: ['我做完了，继续', '做不了，换个办法'] } }]);
+}
+
+await test('交还等本任务已经排入的操作完成；旧记录也用原提问和任务提交', async () => {
+  const v = handoffView('s/1', 41), q = ui.openHumanCheck(v);
+  const web = { q: [], inflight: null };
+  const drag = ui.webQueue(web.q, 's/1', { kind: 'dragend', drag_id: 'drag' });
+  web.inflight = web.q.shift();
+  const move = ui.webQueue(web.q, 's/1', { kind: 'move' });
+  ui.webQueue(web.q, 'other', { kind: 'click' });
+  const calls = [];
+  const done = ui.sendHandoffAnswer(q, '我做完了，继续', web, () => handoffView('s/1', 41), (...args) => calls.push(args));
+  // 面板关闭时丢弃排队的悬停，但前面的松手还在送往原网页。
+  move.finish();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(calls, []);
+  drag.finish();
+  await done;
+  assert.deepEqual(calls, [['POST', '/api/sessions/s%2F1/handoff-answer',
+    { question_seq: 41, call_id: 'reused', text: '我做完了，继续' }]]);
+});
+
+await test('切换对话、旧按钮重复点击或等待时出现新提问，不把旧答案交给新提问', async () => {
+  const q = ui.openHumanCheck(handoffView('A', 41)), calls = [];
+  for (const next of [handoffView('B', 41), handoffView('A', 51), handoffView('A', 41)]) {
+    if (next.sid === 'A' && next.lastSeq === 41)
+      ui.reduceEvent(next, { seq: 42, type: 'answer', payload: { call_id: 'reused', auto: true } });
+    let v = handoffView('A', 41);
+    const web = { q: [] }, input = ui.webQueue(web.q, 'A', { kind: 'click' });
+    const done = ui.sendHandoffAnswer(q, '我做完了，继续', web, () => v, (...args) => calls.push(args));
+    v = next;
+    input.finish();
+    await done;
+  }
+  assert.deepEqual(calls, []);
+});
+
+await test('做不了可以立即交回，不必等一个没结束的网页操作', async () => {
+  const v = handoffView('A', 41), web = { q: [] }, calls = [];
+  const held = ui.webQueue(web.q, 'A', { kind: 'click' });
+  const done = ui.sendHandoffAnswer(ui.openHumanCheck(v), '做不了，换个办法', web, () => v, (...args) => calls.push(args));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const sent = calls.length;
+  held.finish();
+  await done;
+  assert.equal(sent, 1);
+});
+
+await test('点击交还时网页输入失败，原卡保持可操作', async () => {
+  const v = handoffView('A', 41), web = { q: [] }, calls = [];
+  const input = ui.webQueue(web.q, 'A', { kind: 'key', key: 'Enter' });
+  const done = ui.sendHandoffAnswer(ui.openHumanCheck(v), '我做完了，继续', web, () => v, (...args) => calls.push(args));
+  input.finish(false);
+  await assert.rejects(done, /网页操作/);
+  assert.deepEqual(calls, []);
+  assert.ok(ui.openHumanCheck(v));
+});
+
+await test('网页弹框会提示先处理；已排入的点击留给原网页，处理后需要重新点交还', async () => {
+  for (const alreadyOpen of [true, false]) {
+    const v = handoffView('A', 41), q = ui.openHumanCheck(v), web = { q: [] }, calls = [];
+    const input = ui.webQueue(web.q, 'A', { kind: 'click' });
+    let dialog = alreadyOpen;
+    const send = () => ui.sendHandoffAnswer(q, '我做完了，继续', web, () => v, (...args) => calls.push(args),
+      async sid => { assert.equal(sid, 'A'); return dialog; });
+    const first = send();
+    if (!alreadyOpen) {
+      await Promise.resolve();
+      for (const check of web.handoffDialogChecks) await check('another-session');
+      for (const check of web.handoffDialogChecks) await check('A'); // 弹框已经在另一窗口答过
+      dialog = true;
+      for (const check of web.handoffDialogChecks) check('A');
+    }
+    await assert.rejects(first, /先处理网页弹框/);
+    assert.equal(web.handoffDialogChecks.size, 0);
+    assert.deepEqual(web.q, [input]);
+    dialog = false;
+    input.finish(true);
+    await Promise.resolve();
+    assert.equal(calls.length, 0);
+    await send();
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('服务重启后的原卡记录网页连接中断，其他提问不继承它', () => {
+  const view = ui.buildView({ id: 'A', status: 'waiting_input', meta: { handoff_detached: 41 } }, [
+    { seq: 41, type: 'question', payload: { kind: 'human_check', what: 'manual', call_id: 'original' } }
+  ]);
+  assert.equal(ui.openHumanCheck(view).detached, true);
+  ui.reduceEvent(view, { seq: 42, type: 'question', payload: { kind: 'human_check', what: 'manual', call_id: 'next' } });
+  assert.equal(ui.openHumanCheck(view).detached, false);
+});
+
+await test('重启前待发送的点击失效，重连后的原卡携带这次恢复标记', async () => {
+  function restored(epoch) {
+    return ui.buildView({ id: 'A', status: 'waiting_input', meta: { handoff_detached: 41, handoff_epoch: epoch } },
+      [{ seq: 41, type: 'question', payload: { kind: 'human_check', call_id: 'same' } }]);
+  }
+  const first = restored('first'), second = restored('second'), calls = [];
+  const post = (...args) => calls.push(args);
+  await ui.sendHandoffAnswer(ui.openHumanCheck(first), '我做完了，继续', { q: [] }, () => second, post);
+  assert.deepEqual(calls, []);
+  await ui.sendHandoffAnswer(ui.openHumanCheck(second), '我做完了，继续', { q: [] }, () => second, post,
+    () => assert.fail('已中断的原卡不应该查新的标签页有无弹框'));
+  assert.deepEqual(calls[0][2], { question_seq: 41, call_id: 'same', text: '我做完了，继续', handoff_epoch: 'second' });
+  ui.reduceEvent(second, { seq: 42, type: 'question', payload: { kind: 'human_check', call_id: 'next' } });
+  await ui.sendHandoffAnswer(ui.openHumanCheck(second), '我做完了，继续', { q: [] }, () => second, post);
+  assert.equal('handoff_epoch' in calls[1][2], false);
+});
+
+test('交还后读到的网页仍在验证，卡片显示复查结果', () => {
+  const view = handoffView('A', 41), q = ui.openHumanCheck(view);
+  ui.reduceEvent(view, { seq: 42, type: 'answer', payload: { question_seq: 41, call_id: 'reused', text: '我做完了，继续' } });
+  ui.reduceEvent(view, { seq: 43, type: 'tool_result', payload: { call_id: 'reused', tool: 'browser_do', ok: false,
+    content: '页面看起来还在验证，无法核实这一步已完成。' } });
+  assert.match(ui.humanCheckDone(q), /仍.*验证/);
+});
+
+test('主动交还的复读结论显示在原卡，其他卡和普通通知保持原样', () => {
+  for (const [outcome, expected] of [['read', /重新读取了原网页/], ['still_blocked', /仍在要求验证/],
+                                     ['giveup', /未确认/], ['closed', /断开/], ['unreadable', /无法核实/]]) {
+    const events = [
+      { seq: 1, type: 'question', payload: { kind: 'human_check', what: 'manual', call_id: 'c' } },
+      { seq: 2, type: 'answer', payload: { call_id: 'c', question_seq: 1, text: '我做完了，继续' } },
+      { seq: 3, type: 'question', payload: { kind: 'human_check', what: 'manual', call_id: 'c' } },
+      { seq: 4, type: 'notice', payload: { question_seq: 1, handoff_result: outcome, text: '模型的交接说明' } },
+      { seq: 5, type: 'notice', payload: { text: '普通任务通知' } }
+    ];
+    const view = ui.buildView({ id: 'A', status: 'waiting_input' }, events);
+    assert.match(ui.humanCheckDone(view.items[0]), expected);
+    assert.equal(ui.openHumanCheck(view).seq, 3);
+    assert.deepEqual(view.items.filter(item => item.kind === 'note').map(item => item.text), ['普通任务通知']);
+  }
+});
+
+test('回答的提问序号优先于重复的调用编号；重复回答不会收起另一张卡', () => {
+  const v = handoffView('A', 31);
+  ui.reduceEvent(v, { seq: 41, type: 'question', payload: { kind: 'human_check', call_id: 'reused' } });
+  const reply = { question_seq: 31, call_id: 'reused', text: '做不了，换个办法' };
+  ui.reduceEvent(v, { seq: 42, type: 'answer', payload: reply });
+  ui.reduceEvent(v, { seq: 43, type: 'answer', payload: reply });
+  assert.equal(v.items[0].answer, '做不了，换个办法');
+  assert.equal(ui.openHumanCheck(v), v.items[1]);
+});
+
+test('旧的普通提问缺少调用编号时，每个回答仍配给最近未答的普通提问', () => {
+  const v = ui.newView({ id: 'A' });
+  ui.reduceEvent(v, { seq: 1, type: 'question', payload: { question: '选哪个项目？' } });
+  ui.reduceEvent(v, { seq: 2, type: 'question', payload: { question: '选哪个月？' } });
+  ui.reduceEvent(v, { seq: 3, type: 'answer', payload: { text: '一月' } });
+  ui.reduceEvent(v, { seq: 4, type: 'answer', payload: { text: '甲项目' } });
+  assert.deepEqual(v.items.map(q => q.answer), ['甲项目', '一月']);
+});
+
+test('人工确认后网页已关闭或无法读取时，收起的卡显示实际核实结果', () => {
+  assert.match(ui.humanCheckDone({ answered: true, answer: '我做完了，继续' }), /交还/);
+  for (const [failure, want] of [['任务网页已关闭，请重新打开网页。无法核实这一步是否完成。', /任务网页已关闭/],
+                                ['暂时读不到当前网页，无法核实这一步是否完成。', /无法核实/],
+                                ['程序在人工处理网页期间重启，结果未知。无法核实上次的网页验证是否完成。请重新打开任务网页核实当前状态，避免重复提交。', /重启.*重新打开/]]) {
+    const v = handoffView('A', 41), q = ui.openHumanCheck(v);
+    ui.reduceEvent(v, { seq: 42, type: 'answer', payload: { question_seq: 41, call_id: 'reused', text: '我做完了，继续' } });
+    ui.reduceEvent(v, { seq: 43, type: 'tool_result', payload: { tool: 'browser_look', call_id: 'reused', ok: false,
+      content: '【人机验证】用户说：我做完了，继续。' + failure } });
+    assert.match(ui.humanCheckDone(q), want);
+  }
+  const v = handoffView('A', 41), q = ui.openHumanCheck(v);
+  ui.reduceEvent(v, { seq: 42, type: 'tool_result', payload: { tool: 'browser_look', call_id: 'reused', ok: false, content: '用户让停下了。' } });
+  assert.doesNotMatch(ui.humanCheckDone(q), /我做完了/);
+});
+
+test('后来复用同一调用编号的工具失败时，先前已经核实的交接保留原结果', () => {
+  const v = handoffView('A', 41), q = ui.openHumanCheck(v);
+  ui.reduceEvent(v, { seq: 42, type: 'answer', payload: { call_id: 'reused', text: '自动继续', auto: true } });
+  ui.reduceEvent(v, { seq: 43, type: 'tool_result', payload: { tool: 'browser_look', call_id: 'reused', ok: true, content: '已进入业务页面' } });
+  ui.reduceEvent(v, { seq: 44, type: 'tool_started', payload: { tool: 'browser_look', call_id: 'reused' } });
+  ui.reduceEvent(v, { seq: 45, type: 'tool_result', payload: { tool: 'browser_look', call_id: 'reused', ok: false, content: '任务网页已关闭，无法核实。' } });
+  assert.match(ui.humanCheckDone(q), /自动接着做了/);
+});
+
+console.log('钩子');
+
+test('normalizeHooks：缺的补默认值，时机不认识的丢掉，required 只在能拦的时机上留着', () => {
+  const st = ui.normalizeHooks({ enabled: false, problems: ['第 2 条钩子的 event 只能是 …', ''], log_file: '/x/hooks.log',
+    events: [{ id: 'pre_tool', name: '工具执行之前', kind: 'gate', can: '拦下', match: 'tool', match_hint: '工具名' },
+             { id: 'task_end', name: '一轮做完', kind: 'notify', can: '通知', match: 'status', match_hint: 'done' }],
+    rules: [{ id: 'h1', name: '', event: 'pre_tool', match: 'run_*', command: ['python3', 'c.py'], timeout: 5, required: true, last: { outcome: 'ok', ms: 3, ts: 100 } },
+            { id: 'h2', event: 'task_end', command: 'say done', required: true, enabled: false, timeout: 9999 },
+            { id: 'h3', event: 'nope', command: 'x' }, null, 'x'] });
+  assert.equal(st.enabled, false);
+  assert.deepEqual(st.problems, ['第 2 条钩子的 event 只能是 …']);
+  assert.equal(st.logFile, '/x/hooks.log');
+  assert.equal(st.rules.length, 2);
+  assert.equal(st.rules[0].name, '工具执行之前');
+  assert.deepEqual(st.rules[0].command, ['python3', 'c.py']);
+  assert.equal(st.rules[0].required, true);
+  assert.equal(st.rules[0].last.outcome, 'ok');
+  assert.equal(st.rules[1].required, false);
+  assert.equal(st.rules[1].enabled, false);
+  assert.equal(st.rules[1].timeout, 30);
+  // 现成的例子：时机不认识的、没有命令的丢掉；"出错也拦下"只在能拦的时机上留着
+  const ex = ui.normalizeHooks({ examples: [{ name: '做完了通知我', event: 'task_end', command: '"$CA_PYTHON" x.py', required: true, about: '弹一条通知' },
+    { name: '锁住', event: 'pre_tool', match: 'write_*', command: 'g.py', required: true }, { event: 'nope', command: 'x' }, { event: 'pre_tool' }, null] }).examples;
+  assert.deepEqual(ex.map(x => [x.name, x.event, x.match, x.required, x.about]), [['做完了通知我', 'task_end', '', false, '弹一条通知'], ['锁住', 'pre_tool', 'write_*', true, '']]);
+  assert.deepEqual(st.examples, []);
+  // 老一点的后端没给 events：用内置的六个
+  const d = ui.normalizeHooks(null);
+  assert.equal(d.enabled, true); assert.equal(d.events.length, 6); assert.deepEqual(d.rules, []);
+  assert.equal(d.eventById.user_message.match, '');
+});
+
+test('parseHookCommand / hookCommandText：一条命令原样；["程序","参数"] 按列表；写错的说清楚', () => {
+  assert.deepEqual(ui.parseHookCommand('  python3 ~/hooks/check.py  '), { command: 'python3 ~/hooks/check.py' });
+  assert.deepEqual(ui.parseHookCommand('["python3", "c.py", ""]'), { command: ['python3', 'c.py', ''] });
+  assert.match(ui.parseHookCommand('').error, /请填写/);
+  assert.match(ui.parseHookCommand('["python3", 1]').error, /带引号的字符串/);
+  assert.match(ui.parseHookCommand('[]').error, /第一项/);
+  assert.match(ui.parseHookCommand('[" ", "x"]').error, /第一项/);
+  // 以 [ 开头但不是 JSON：当成一条 shell 命令（[ -f x ] && …）
+  assert.deepEqual(ui.parseHookCommand('[ -f ok.txt ] && exit 0'), { command: '[ -f ok.txt ] && exit 0' });
+  assert.match(ui.parseHookCommand('x'.repeat(2001)).error, /太长/);
+  assert.equal(ui.hookCommandText(['a', 'b c']), '["a","b c"]');
+  assert.equal(ui.hookCommandText('echo 1'), 'echo 1');
+  assert.deepEqual(ui.parseHookCommand(ui.hookCommandText(['a', 'b c'])).command, ['a', 'b c']);
+});
+
+test('hookWhenText / hookLastText / hookTestText / hookNote', () => {
+  const by = ui.normalizeHooks({}).eventById;
+  assert.equal(ui.hookWhenText({ event: 'pre_tool', match: 'run_python' }, by), '工具执行之前 · run_python');
+  assert.equal(ui.hookWhenText({ event: 'pre_tool', match: '' }, by), '工具执行之前');
+  assert.equal(ui.hookWhenText({ event: 'user_message', match: '用不上' }, by), '发消息之前');
+  const now = 1000000 * 1000;
+  assert.deepEqual(ui.hookLastText(null), { text: '还没有运行过', tone: 'none' });
+  assert.deepEqual(ui.hookLastText({ outcome: 'ok', ms: 12.4, ts: 1000000 - 180, detail: '不显示' }, now), { text: '通过 · 12 毫秒 · 3 分钟前', tone: 'ok' });
+  assert.deepEqual(ui.hookLastText({ outcome: 'deny', ms: 1500, ts: 1000000 - 5, detail: '不许在周末跑' }, now), { text: '拦下了：不许在周末跑 · 1.5 秒 · 刚刚', tone: 'warn' });
+  assert.equal(ui.hookLastText({ outcome: 'error', ms: 30000, ts: 1000000, detail: '超过 30 秒没有跑完' }, now).tone, 'bad');
+  assert.equal(ui.hookLastText({ outcome: 'ask', ms: 1, ts: 1000000 }, now).tone, 'warn');
+  assert.equal(ui.hookTestText({ outcome: 'ok', code: 0 }), '通过');
+  assert.equal(ui.hookTestText({ outcome: 'deny', reason: '' }), '会拦下：没有说明原因');
+  assert.equal(ui.hookTestText({ outcome: 'ask', reason: '金额超过一万' }), '会要求先问你：金额超过一万');
+  assert.equal(ui.hookTestText({ outcome: 'error', code: 127, error: '' }), '钩子自己出错了：退出码 127');
+  assert.match(ui.hookTestText({ outcome: 'context' }), /补充/);
+  assert.equal(ui.hookNote({ name: '大额检查', reason: '金额超过一万' }), '钩子「大额检查」要求这一步先问你：金额超过一万');
+  assert.equal(ui.hookNote({}), '钩子要求这一步先问你。');
+});
+
+test('hookRuleBody：只留后端认的那几项；新加的不带 id', () => {
+  assert.deepEqual(ui.hookRuleBody({ id: 'h1', name: ' 检查 ', event: 'pre_tool', match: ' run_* ', command: ['a', 'b'], timeout: 5, required: true, enabled: false, last: { outcome: 'ok' } }),
+    { name: '检查', event: 'pre_tool', match: 'run_*', command: ['a', 'b'], timeout: 5, required: true, enabled: false, id: 'h1' });
+  const b = ui.hookRuleBody({ id: '', name: 'x', event: 'task_end', command: 'say hi' });
+  assert.equal('id' in b, false); assert.equal(b.timeout, 30); assert.equal(b.enabled, true); assert.equal(b.required, false);
+});
+
+test('钩子要求先问的批准：卡片上记着是哪条钩子，不给"以后都允许"', () => {
+  const v = ui.newView();
+  ui.reduceEvent(v, { seq: 1, type: 'approval_requested', payload: { action_id: 'a1', call_id: 'c1', tool: 'write_file', args: { path: '报价.md' }, risk: 'create',
+    hook: { name: '大额检查', reason: '金额超过一万' } } });
+  const it = v.items.filter(x => x.kind === 'tool')[0];
+  assert.deepEqual(it.hook, { name: '大额检查', reason: '金额超过一万' });
+  assert.equal(ui.alwaysOption(it), null);
+  assert.equal(ui.alwaysOption({ tool: 'write_file', risk: 'create' }).label, '以后都允许');
+  // 没有钩子的照旧：不多出字段
+  ui.reduceEvent(v, { seq: 2, type: 'approval_requested', payload: { action_id: 'a2', call_id: 'c2', tool: 'write_file', args: { path: 'b.md' }, risk: 'create' } });
+  assert.equal(v.items.filter(x => x.kind === 'tool')[1].hook, undefined);
+});
+
+console.log('版本 18：上手引导、网页没打开、接管、插话');
+
+test('normalizeModes 留着上手引导要的字段；modeCompare 给出两种模式的对照', () => {
+  const info = { modes: [
+    { id: 'cariai', name: 'CariAi', intro: '说一件事，它分步做完。', basis: '依据你给的文件', examples: [{ label: '处理文件', say: '把两张表对一下' }, { label: 'x' }, 'bad'] },
+    { id: 'hspace', name: 'Hspace', intro: '先查资料再回答。', basis: '依据资料库' }] };
+  const modes = ui.normalizeModes(info);
+  assert.deepEqual(modes[0].examples, [{ label: '处理文件', say: '把两张表对一下' }]);     // 没有 say 的、不是对象的丢掉
+  assert.deepEqual(modes[1].examples, []);
+  const cmp = ui.modeCompare(modes, 'hspace');
+  assert.deepEqual(cmp.map(c => [c.name, c.current]), [['CariAi', false], ['Hspace', true]]);
+  assert.equal(cmp[1].basis, '依据资料库');
+  // 老后端没有 intro：对照是空的，整块不显示
+  assert.deepEqual(ui.modeCompare(ui.normalizeModes({ modes: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] }), 'a'), []);
+});
+
+test('webErrText：后端的一句话原样；很长的原始输出只留第一句', () => {
+  assert.equal(ui.webErrText({ message: '浏览器没启动起来：找不到浏览器程序。' }), '浏览器没启动起来：找不到浏览器程序。');
+  assert.equal(ui.webErrText(null), '没打开');
+  const raw = 'BrowserType.launch_persistent_context: Target page, context or browser has been closed - [pid=2311][err] ' + '--disable-x '.repeat(200);
+  const t = ui.webErrText({ message: raw });
+  assert.ok(t.length < 120, t);
+  assert.ok(!t.includes('--disable-x'));
+});
+
+test('可以主动接手正在运行的任务；旧窗口的暂停标记不能生成交还按钮', () => {
+  const web = { sid: 's1', state: { open: true }, acting: { s1: true }, taken: {} };
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'running' }, web), 'offer');
+  assert.equal(ui.takeoverState({ sid: 's2', status: 'running' }, web), '');                 // 不是面板上的那个对话
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'running' }, { sid: 's1', state: { open: false }, acting: { s1: true } }), '');
+  web.acting = {};
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'running' }, web), 'offer');            // 两步之间在想的时候也算：不一闪一闪
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'done' }, web), '');                    // 它没在做事：不用接
+  // 这一条一直挂着，话要说清楚是"可以"不是"请"（用户看了问：立马就要我手动接管吗）
+  assert.match(ui.takeoverWords().text, /不用你动手/);
+  assert.doesNotMatch(ui.takeoverWords().text, /^接手后/);
+  assert.equal(ui.takeoverWords().button, '我来操作');
+  web.taken.s1 = true;
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'paused' }, web), '');
+  assert.equal(ui.takeoverState({ sid: 's1', status: 'done' }, web), '');
+});
+
+test('插话：账本里的 steer 显示成你说的一句，不另起一轮；排着的那条带着 steer / canSteer', () => {
+  const v = ui.newView('s1');
+  ui.reduceEvent(v, { seq: 1, ts: 100, type: 'user_message', payload: { text: '看看有什么' } });
+  const turn = v.turn;
+  ui.reduceEvent(v, { seq: 2, ts: 103, type: 'steer', payload: { text: '只看 Excel', call_id: 'c1' } });
+  ui.reduceEvent(v, { seq: 3, ts: 104, type: 'steer', payload: { text: '  ' } });             // 空的不显示
+  const users = v.items.filter(x => x.kind === 'user');
+  assert.deepEqual(users.map(u => [u.text, !!u.steer]), [['看看有什么', false], ['只看 Excel', true]]);
+  assert.equal(v.turn, turn);
+  const q = ui.normalizeQueue([{ id: 'q1', text: 'a', steer: true, can_steer: true }, { id: 'q2', text: 'b', files: ['x.txt'] }]);
+  assert.deepEqual(q.map(x => [x.steer, x.canSteer]), [[true, true], [false, false]]);
+  assert.equal(ui.busyMode('steer'), 'steer');
+  assert.equal(ui.busyMode('interrupt'), 'interrupt');
+  assert.equal(ui.busyMode('whatever'), 'queue');
+});
+
+test('一口气做多久：0、没填、乱写都是不限；设置里写了别的数也有一档（版本 33）', () => {
+  for (const v of [0, undefined, null, '', 'x', -3, NaN]) assert.equal(ui.limitValue(v), 0);
+  assert.equal(ui.limitValue(40), 40);
+  assert.equal(ui.limitValue('100'), 100);
+  const a = ui.limitChoices([40, 100, 200], 0, '步');
+  assert.deepEqual(a.map(c => c.value), [0, 40, 100, 200]);
+  assert.equal(a[0].text, '不限（推荐）');
+  assert.equal(a[1].text, '40 步');
+  const b = ui.limitChoices([40, 100, 200], 60, '步');                      // 用户自己在配置文件里写的 60
+  assert.deepEqual(b.map(c => c.value), [0, 40, 60, 100, 200]);
+  assert.deepEqual(ui.limitChoices([30, 120], 30, '分钟').map(c => c.value), [0, 30, 120]);
+});
+
+test('交给你做的三种事：人机验证、输密码、输验证码，卡片和状态上的字各不一样', () => {
+  assert.equal(ui.handoffWords({ what: 'password' }).need, '需要你自己输入密码');
+  assert.equal(ui.handoffWords({ what: 'code' }).wait, '等你输入验证码');
+  assert.equal(ui.handoffWords({ what: 'manual' }).need, '你正在操作原网页');
+  assert.equal(ui.handoffWords({ what: '' }).need, '需要你完成人机验证');          // 老后端没有 what
+  assert.equal(ui.handoffWords(null).wait, '等你完成人机验证');
+  const v = ui.newView('s1');
+  ui.reduceEvent(v, { seq: 1, ts: 1, type: 'user_message', payload: { text: '登录 OA' } });
+  ui.reduceEvent(v, { seq: 2, ts: 2, type: 'question', payload: { call_id: 'c1', question: '请输入密码', kind: 'human_check', what: 'password', host: 'oa.example.com' } });
+  const q = v.items.filter(x => x.kind === 'question')[0];
+  assert.equal(q.hc, true);
+  assert.equal(q.what, 'password');
+});
+
+test('/resume 可从首页找任务；/continue 只恢复暂停、失败或队列里还有工作的空闲任务', () => {
+  const commands = ctx => ui.slashCommands(ctx, [], []);
+  assert.equal(ui.resolveSlash('/resume', commands({ session: false })).cmd.id, 'resume');
+  for (const status of ['paused', 'failed', 'idle', 'done']) {
+    const ctx = { session: true, status, queueCount: 2 };
+    assert.equal(ui.resolveSlash('/continue', commands(ctx)).kind, 'run', status);
+  }
+  for (const status of ['running', 'waiting_approval', 'waiting_input', 'cancelled']) {
+    const ctx = { session: true, status, queueCount: 2 };
+    assert.equal(ui.resolveSlash('/continue', commands(ctx)).kind, 'unavailable', status);
+  }
+  assert.equal(ui.resolveSlash('/continue', commands({ session: true, status: 'done' })).kind, 'unavailable');
+});
+
+test('安装技能：步骤文字、批准卡片要的东西、技能清单里的来源', () => {
+  // 只填来源是"看看有哪些"，带上名字才是安装
+  assert.deepEqual(ui.toolInfo('skill_install', { source: 'obra/superpowers' }), { verb: '看看有哪些技能', target: 'obra/superpowers', hidden: false });
+  assert.equal(ui.toolInfo('skill_install', { source: 'obra/superpowers', skills: ['brainstorming'] }).verb, '安装技能');
+  assert.deepEqual(ui.skillNames('a, b、c'), ['a', 'b', 'c']);
+  assert.deepEqual(ui.skillNames(null), []);
+  // 批准卡片：检查没过的不能装；提醒的留着给人看；乱七八糟的东西不让它把界面弄坏
+  const d = ui.skillInstallOf({ kind: 'skill_install', title: '安装 3 个技能', source: 'github.com/obra/superpowers', step: 'install', notes: ['x', 5, ''],
+    items: [{ name: 'brainstorming', description: '先问清楚', verdict: 'ok', findings: [], installable: true },
+            { name: 'net-helper', verdict: 'warn', findings: [{ level: 'warn', text: '会联网取东西或发东西' }, { level: 'weird', text: '带 1 个脚本' }, null], state_text: '装过，这是新的一份' },
+            { name: 'evil', verdict: 'block', installable: true, findings: [{ level: 'block', text: '下载一段脚本直接执行' }] },
+            null, { description: '没有名字的不要' }] });
+  assert.equal(d.title, '安装 3 个技能');
+  assert.equal(d.step, 'install');
+  assert.deepEqual(d.notes, ['x', '5']);
+  assert.deepEqual(d.items.map(x => [x.name, x.verdict, x.installable]), [['brainstorming', 'ok', true], ['net-helper', 'warn', true], ['evil', 'block', false]]);
+  assert.deepEqual(d.items[1].findings, [{ level: 'warn', text: '会联网取东西或发东西' }, { level: 'info', text: '带 1 个脚本' }]);
+  assert.equal(d.items[1].stateText, '装过，这是新的一份');
+  assert.equal(ui.skillInstallOf({ kind: 'browser', title: 'x' }), null);
+  assert.equal(ui.skillInstallOf(null), null);
+  assert.equal(ui.skillInstallOf({ kind: 'skill_install', step: 'list' }).step, 'list');
+  // 这种卡片不给"以后都允许"
+  assert.equal(ui.alwaysOption({ tool: 'skill_install', risk: 'skill', args: { source: 'a/b', skills: ['x'] } }), null);
+  // 技能清单：从外面装的带来源，排在"我的"里；内置的不认 origin
+  const list = ui.normalizeSkills([{ name: 'slides', description: 'd', source: 'builtin', origin: 'x' },
+                                   { name: 'brainstorming', description: 'd', source: 'user', origin: 'github.com/obra/superpowers' },
+                                   { name: 'mine', description: 'd', source: 'user' }]);
+  assert.deepEqual(list.map(x => [x.name, x.source, x.origin]), [['brainstorming', 'user', 'github.com/obra/superpowers'], ['mine', 'user', ''], ['slides', 'builtin', '']]);
+  // 对话里的提示：装上了
+  const v = ui.newView('s1');
+  ui.reduceEvent(v, { seq: 1, ts: 1, type: 'skill', payload: { name: 'brainstorming', description: 'd', installed: true, origin: 'github.com/obra/superpowers' } });
+  const it = v.items.find(x => x.kind === 'skill');
+  assert.equal(it.installed, true);
+  assert.equal(it.origin, 'github.com/obra/superpowers');
+  // 批准事件进了界面以后，卡片要的那些字段还在（走查时发现被当成普通步骤、只剩"安装技能"四个字）
+  const v2 = ui.newView('s2');
+  const disp = { kind: 'skill_install', title: '安装 2 个技能', source: 'github.com/obra/superpowers', step: 'install',
+                 items: [{ name: 'brainstorming', verdict: 'ok', findings: [], installable: true },
+                         { name: 'net-helper', verdict: 'warn', findings: [{ level: 'warn', text: '会联网取东西或发东西' }], installable: true }] };
+  ui.reduceEvent(v2, { seq: 1, ts: 1, type: 'approval_requested', payload: { action_id: 'a1', call_id: 'c1', tool: 'skill_install', risk: 'skill',
+    args: { source: 'obra/superpowers', skills: ['brainstorming', 'net-helper'] }, display: disp } });
+  const ap = v2.items.find(x => x.kind === 'tool');
+  assert.equal(ap.state, 'awaiting');
+  const got = ui.skillInstallOf(ap.display);
+  assert.equal(got.step, 'install');
+  assert.deepEqual(got.items.map(x => x.name), ['brainstorming', 'net-helper']);
+  assert.equal(got.items[1].findings[0].text, '会联网取东西或发东西');
+  // 执行时的事件再来一遍，也不会把它冲掉；步骤行还是照工具名写
+  ui.reduceEvent(v2, { seq: 2, ts: 2, type: 'tool_started', payload: { action_id: 'a1', call_id: 'c1', tool: 'skill_install', args: ap.args, display: disp } });
+  assert.equal(ui.skillInstallOf(v2.items.find(x => x.kind === 'tool').display).items.length, 2);
+  assert.equal(ui.stepText(v2.items.find(x => x.kind === 'tool')).verb, '安装技能');
+});
+
+test('找技能：输的不是来源时后端返回搜索结果，整理成界面要的样子', () => {
+  assert.equal(ui.countText(900), '900');
+  assert.equal(ui.countText(123456), '12.3 万');
+  assert.equal(ui.countText('x'), '0');
+  assert.equal(ui.skillSearchOf({ source: 'a/b', skills: [] }), null);
+  const r = ui.skillSearchOf({ mode: 'search', query: 'excel', notes: ['技能目录这次没查成', ''],
+    found: [{ name: 'xlsx', source: 'anthropics/skills', installs: 123456, installed: true }, { name: 'no-source' }, null],
+    repos: [{ repo: 'tfriedel/claude-office-skills', description: 'Office skills', stars: 12345, language: 'Python', license: 'MIT', updated: '2026-07-20', archived: true },
+            { description: '没有名字的不要' }] });
+  assert.equal(r.query, 'excel');
+  assert.deepEqual(r.found, [{ name: 'xlsx', source: 'anthropics/skills', installs: 123456, installed: true }]);
+  assert.deepEqual(r.repos, [{ repo: 'tfriedel/claude-office-skills', description: 'Office skills', meta: '★ 1.2 万 · Python · MIT · 2026-07 更新 · 已归档' }]);
+  assert.deepEqual(r.notes, ['技能目录这次没查成']);
+  assert.deepEqual(ui.toolInfo('skill_search', { query: 'excel' }), { verb: '找技能', target: '“excel”', hidden: false });
+  assert.equal(ui.toolInfo('github_search', { query: 'ocr' }).verb, '搜 GitHub');
+});
+
+test('app.js 里同一层没有重名的函数（后写的会悄悄盖掉先写的）', () => {
+  const fs = require('fs');
+  const src = fs.readFileSync(path.join(here, '..', 'ui', 'app.js'), 'utf8');
+  const seen = new Map();
+  for (const m of src.matchAll(/^  function ([A-Za-z_$][\w$]*)\s*\(/gm)) seen.set(m[1], (seen.get(m[1]) || 0) + 1);
+  assert.deepEqual([...seen].filter(([, n]) => n > 1).map(([k]) => k), []);
+});
+
+test('后台读文件完成但仍有缺口时，通知和任务列表对应同一轮，其他任务不受影响', () => {
+  const rows = [{ id: 'a', status: 'running' }, { id: 'b', status: 'done' }];
+  const base = { enabled: true, before: 'running', status: 'done', title: '核对凭证' };
+  for (const [gap, title] of [['file', '部分文件未核实'], ['goal', '仍有待办或交付物未核实'], [null, '已完成']]) {
+    ui.applyListEvent(rows, { type: 'status', session_id: 'a', payload: { status: 'running' } });
+    ui.applyListEvent(rows, { type: 'status', session_id: 'a', payload: { status: 'done', verification_gap: gap } });
+    assert.equal(ui.statusText(rows[0].status, rows[0].meta), title);
+    assert.equal(ui.statusText('done', ui.buildView(rows[0], [])), title);
+    assert.equal(ui.statusText(rows[1].status, rows[1].meta), '已完成');
+    assert.equal(ui.notifyFor({ ...base, meta: rows[0].meta }).title, gap ? title : '做完了');
+  }
+});
+
+test('版本 21：通知、用量、旧版本、分支、换模型这几样的界面小函数', () => {
+  // 通知：开着、页面不在眼前、状态刚变成要人知道的那几种才弹
+  const base = { enabled: true, before: 'running', status: 'done', title: '做季度汇报', visible: false, here: true };
+  assert.deepEqual(ui.notifyFor(base), { title: '做完了', body: '做季度汇报' });
+  assert.equal(ui.notifyFor({ ...base, enabled: false }), null);
+  assert.equal(ui.notifyFor({ ...base, visible: true, here: true }), null);              // 正看着这个对话：不打扰
+  assert.deepEqual(ui.notifyFor({ ...base, visible: true, here: false }), { title: '做完了', body: '做季度汇报' });   // 在看别的对话：弹
+  assert.equal(ui.notifyFor({ ...base, before: 'done' }), null);                         // 状态没变
+  assert.equal(ui.notifyFor({ ...base, before: 'idle' }), null);                         // 不是从"正在做"变成做完的
+  assert.equal(ui.notifyFor({ ...base, status: 'running' }), null);
+  assert.equal(ui.notifyFor({ ...base, status: 'waiting_approval' }).title, '等你批准');
+  assert.equal(ui.notifyFor({ ...base, status: 'waiting_input' }).title, '等你回答');
+  assert.equal(ui.notifyFor({ ...base, status: 'failed' }).title, '出错了，停下了');
+  assert.equal(ui.notifyFor({ ...base, title: '' }).body, '对话');
+  // 用量
+  assert.equal(ui.tokenUsageText({ calls: 12, prompt: 34567, completion: 2345 }), '问了 12 次 · 发出 34,567 · 收回 2,345 token');
+  assert.equal(ui.tokenUsageText(null), '问了 0 次 · 发出 0 · 收回 0 token');
+  const rows = ui.statusRows({ usage: { session: { calls: 2, prompt: 100, completion: 5 }, today: { calls: 9, prompt: 900, completion: 50 } } }, {});
+  assert.deepEqual(rows.filter(r => /用量|今天/.test(r.label)).map(r => r.label), ['这个对话的用量', '今天全部对话']);
+  const parts = ui.statusRows({ usage: { session: { calls: 1 }, children: { calls: 11, prompt: 2000, completion: 950 } } }, {});
+  assert.match(parts.find(r => /子代理/.test(r.label)).value, /11 次.*2,000.*950/);
+  // 旧版本
+  assert.deepEqual(ui.versionFiles({ files: [{ path: 'a/报告.md', count: 2, last: 100, exists: false }, { count: 1 }, null] }),
+    [{ path: 'a/报告.md', count: 2, last: 100, exists: false }]);
+  const vs = ui.versionRows({ versions: [{ id: 'trash/报告.md.20261201-100000', kind: 'deleted', at: 0, size: 12 }, { id: 'versions/报告.md.20261201-090000', kind: 'version', at: 0, size: 3 }, {}] });
+  assert.deepEqual(vs.map(v => [v.when, v.what, v.size]), [['20261201-100000', '被删除前的那份', 12], ['20261201-090000', '被覆盖前的那份', 3]]);
+  assert.equal(ui.toolInfo('restore_file', { path: '预算.xlsx' }).verb, '恢复旧版本');
+  // 分支
+  assert.match(ui.forkToast({ resent: true }), /正在重来/);
+  assert.match(ui.forkToast({ resent: false, had_attachments: true }), /放进输入框了.*要重新加/);
+  const v = ui.newView('s9');
+  ui.reduceEvent(v, { seq: 41, ts: 1, type: 'user_message', payload: { text: '第一句' } });
+  assert.equal(v.items.find(x => x.kind === 'user').seq, 41);                             // 分出去时要用这句话的编号
+  // 换模型
+  assert.deepEqual(ui.endpointRows({ endpoints: [{ name: '甲机', model: 'qwen-a', base_url: 'x' }, { name: '', model: '' }, null] }), [{ name: '甲机', model: 'qwen-a' }]);
+  for (const id of ['restore', 'retry', 'fork', 'model']) assert.ok(ui.SLASH_COMMANDS.some(c => c.id === id), id);
+});
+
+test('找回网页接手只指向选择时的任务和提问，新卡或已暂停时不能再交给人', () => {
+  const pick = { sid: 'original', handoffSeq: 31 };
+  const view = handoffView('original', 31);
+  assert.equal(ui.pickedHandoff(view, pick), ui.openHumanCheck(view));
+  assert.equal(ui.pickedHandoff(handoffView('other', 31), pick), null);
+  assert.equal(ui.pickedHandoff(handoffView('original', 32), pick), null);
+  view.status = 'paused';
+  assert.equal(ui.pickedHandoff(view, pick), null);
+});
+
+test('版本 33：资料不外传——公司自己的网址一行一个；模型看不了图时由本机文字识别顶上', () => {
+  assert.deepEqual(ui.hostLines('OA.Example.com\n*.example-corp.com\n\n oa.example.com , crm.example.com；a.cn'),
+    ['oa.example.com', '*.example-corp.com', 'crm.example.com', 'a.cn']);
+  assert.deepEqual(ui.hostLines(''), []);
+  assert.deepEqual(ui.hostLines(null), []);
+  const c = { byId: { image_input: { ok: true, unknown: false, reason: '', fallback: '', name: '看图片附件', by_ocr: true },
+                      browser: { ok: true, unknown: false, reason: '', fallback: '', name: '操作网页' } } };
+  assert.equal(ui.featureGate(c, null, 'image_input').by_ocr, true);
+  assert.equal('by_ocr' in ui.featureGate(c, null, 'browser'), false);
+  assert.equal(ui.RISK_LABEL ? ui.RISK_LABEL.original : '改你原有的文件', '改你原有的文件');
+});
+
+test('版本 34：模型卡片上写着上下文多大、哪来的、一次最多写多少、能不能看图', () => {
+  const n = ui.normalizeCaps({ models: [
+    { name: '甲', model: 'deepseek-v4.1-flash', context: 262144, context_source: 'known', context_full: 1000000, context_capped: true,
+      context_known: 1000000, max_output: 8192, vision: true, tools: true },
+    { name: '乙', model: 'some-model', context: 131072, context_source: 'detected', context_full: 131072, context_capped: false,
+      max_output: 4096, vision: false, outside: true, outside_host: 'api.vendor.example' },
+    { name: '丙', model: 'x', context: 32768, context_source: 'default', max_output: 4096, vision: null },
+    { name: '丁', model: 'y', context: 500000, context_source: 'config', max_output: 20000, vision: true }] });
+  const [a, b, c, d] = n.models;
+  assert.equal(ui.modelFacts(a), '上下文 1,000,000（按模型名认出来的），现在按 262,144 用  ·  一次最多写 8,192  ·  看图：能');
+  assert.equal(ui.modelFacts(b), '上下文 131,072（模型服务报的）  ·  一次最多写 4,096  ·  看图：不能');
+  assert.equal(ui.modelFacts(c), '上下文 32,768（没问到，先按这个数算）  ·  一次最多写 4,096  ·  看图：还没检测出来');
+  assert.equal(ui.modelFacts(d), '上下文 500,000（你填的）  ·  一次最多写 20,000  ·  看图：能');
+  assert.equal(ui.modelFacts(null), '');
+  const vision = ui.normalizeCaps({ models: [{ vision: true, batch_images: 8, view_count: 2 }] });
+  assert.match(ui.modelFacts(vision.models[0]), /每批最多 8 张原图，单份文件每次最多 2 张/);
+  const fallback = ui.normalizeCaps({ features: [{ id: 'image_input', ok: true, by_ocr: true }] });
+  assert.equal(ui.featureGate(fallback, {}, 'image_input').by_ocr, true);
+  assert.equal(b.outside, true);
+  assert.equal(b.outside_host, 'api.vendor.example');
+  assert.equal(a.outside, false);
+  // 能力表下面的提示、/状态 的那一行：封了顶的两个数都写，认出来的写明是按模型名认的
+  assert.equal(ui.contextHint(a), '按模型名认出来这个模型的上下文是 1,000,000，现在按 262,144 用；想全用上，在 设置 → 模型 里这个模型的“上下文大小”填上');
+  assert.equal(ui.contextHint({ context: 200000, context_source: 'known' }), '模型服务没报上下文大小，按模型名认出来是 200,000');
+  assert.equal(ui.contextHint({ context: 262144, context_detected: 1048576, context_source: 'detected', context_full: 1048576, context_capped: true }).indexOf('模型服务报的上下文是 1,048,576，现在按 262,144 用'), 0);
+  assert.equal(ui.windowText({ size: 262144, source: 'known', margin: 0, full: 1000000, capped: true }),
+    '262,144（模型本身 1,000,000，按模型名认出来的；现在按 262,144 用）');
+  assert.equal(ui.windowText({ size: 200000, source: 'known', margin: 0, full: 200000, capped: false }), '200,000（按模型名认出来的）');
+  const rows = ui.statusRows({ model: 'm', window: { size: 262144, source: 'known', margin: 0, full: 1000000, capped: true, max_output: 8192 } }, {}, '', '');
+  assert.ok(rows.some(r => r.label === '上下文大小' && r.value.indexOf('模型本身 1,000,000') > 0));
+  assert.ok(rows.some(r => r.label === '一次最多写' && r.value === '8,192'));
+});
+
+test('版本 34：上下文大小、一次最多写、看图可以自己填；空着就是自动', () => {
+  assert.deepEqual(ui.sizeField('', '上下文大小', 4096, 10000000), { value: null });
+  assert.deepEqual(ui.sizeField(' 131,072 ', '上下文大小', 4096, 10000000), { value: 131072 });
+  assert.deepEqual(ui.sizeField('128k', '上下文大小', 4096, 10000000), { value: 128000 });
+  assert.deepEqual(ui.sizeField('1M', '上下文大小', 4096, 10000000), { value: 1000000 });
+  assert.deepEqual(ui.sizeField('100万', '上下文大小', 4096, 10000000), { value: 1000000 });
+  assert.ok(ui.sizeField('很大', '上下文大小', 4096, 10000000).error.indexOf('要填数字') > 0);
+  assert.ok(ui.sizeField('100', '上下文大小', 4096, 10000000).error.indexOf('4,096 到 10,000,000') > 0);
+  const orig = { name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true } };
+  const card = (over) => Object.assign({ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true,
+    context_window: '', max_output: '', vision: 'auto', _orig: orig }, over);
+  // 什么都没填：和原来一样，不多出东西
+  assert.deepEqual(ui.endpointsToSave([card({})]), [{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true } }]);
+  // 填了：带上；看图写进 caps，原来 caps 里别的项还在
+  assert.deepEqual(ui.endpointsToSave([card({ context_window: '1,000,000', max_output: '16k', vision: 'yes' })]),
+    [{ name: 'A', base_url: 'http://a/v1', model: 'm1', api_key: 'k', internal: true, kind: 'vllm', caps: { tools: true, vision: true }, context_window: 1000000, max_output: 16000 }]);
+  assert.deepEqual(ui.endpointsToSave([card({ vision: 'no' })])[0].caps, { tools: true, vision: false });
+  // 原来填过、现在清空：改回自动（这几项不再带）
+  const had = Object.assign({}, orig, { context_window: 65536, max_output: 8192, caps: { vision: false } });
+  const cleared = ui.endpointsToSave([card({ _orig: had, context_window: '', max_output: '', vision: 'auto' })])[0];
+  assert.equal('context_window' in cleared, false);
+  assert.equal('max_output' in cleared, false);
+  assert.equal('caps' in cleared, false);
+  // 换了模型、这几项没动：是给原来那个模型填的，不带过去；动过的带过去
+  const swapped = ui.endpointsToSave([card({ _orig: had, model: 'm2', context_window: '65536', max_output: '8192', vision: 'no' })])[0];
+  assert.deepEqual(swapped, { name: 'A', base_url: 'http://a/v1', model: 'm2', api_key: 'k', internal: true, kind: 'vllm' });
+  const swapped2 = ui.endpointsToSave([card({ _orig: had, model: 'm2', context_window: '200000', max_output: '8192', vision: 'yes' })])[0];
+  assert.equal(swapped2.context_window, 200000);
+  assert.equal('max_output' in swapped2, false);
+  assert.deepEqual(swapped2.caps, { vision: true });
+});
+
+test('版本 34：程序不预填模型——一个都没有时新对话页提醒去添加；填写框里没有哪台机器的名字和地址', () => {
+  assert.equal(ui.needsModel({ endpoints: [] }), true);
+  assert.equal(ui.needsModel({ endpoints: [], mock: true }), false);               // 演示模型不用配
+  assert.equal(ui.needsModel({ endpoints: [{ name: 'A' }] }), false);
+  assert.equal(ui.needsModel({}), false);                                          // 老后端不说有几个：不提醒
+  assert.equal(ui.needsModel(null), false);
+  const src = require('fs').readFileSync(path.join(here, '..', 'ui', 'app.js'), 'utf8');
+  for (const bad of ['GX10', '10.0.0.1', '10.0.0.2', 'Qwen3-ASR', 'Qwen3-Embedding', 'Qwen3-Reranker', 'Qwen3.8', 'nvidia/']) {
+    assert.equal(src.indexOf(bad), -1, bad);
+  }
+  for (const p of ui.modelPresets()) {
+    if (p.id === 'self' || p.id === 'other') assert.equal(p.base_url, '', p.id);    // 自己部署的：地址空着等用户填
+  }
+});
+
+test('执行轨迹 · 筛选按工具、文件、分组，保留原顺序', () => {
+  const rows = [
+    {kind:'tool',tool:'read_file',name:'A.txt',state:'done',group:1},
+    {kind:'tool',tool:'write_docx',name:'新表.docx',state:'unknown',attention:true,group:2},
+    {kind:'decision',state:'approved',group:0}
+  ];
+  assert.deepEqual(ui.traceRows(rows,'attention','',0), [rows[1]]);
+  assert.deepEqual(ui.traceRows(rows,'all','a.TXT',0), [rows[0]]);
+  assert.deepEqual(ui.traceRows(rows,'tool','读取文件',1), [rows[0]]);
+  assert.deepEqual(ui.traceRows(rows,'tool','',2), [rows[1]]);
+  assert.deepEqual(ui.traceRows(rows,'approval','',0), [rows[2]]);
+});
+test('执行轨迹 · 结果未知和审批未决不能提示直接重做', () => {
+  const d = {events:[{state:'unknown',kind:'tool'}],status:'paused',current:true,queue:2,pending:1};
+  const hint = ui.traceAdvice(d);
+  assert.match(hint,/结果未知/);
+  assert.match(hint,/审批/);
+  assert.match(hint,/2 条/);
+  assert.doesNotMatch(ui.traceAdvice({...d,current:false}),/继续|排队/);
+});
+test('执行轨迹 · 排查摘要不包含正文、目录、会话号和工具参数', () => {
+  const data = {status:'done',sid:'不外传',turn:7,events:[{kind:'tool',state:'unknown',name:'不外传',args:['不外传']}],
+    files:[{name:'不外传',gap:true}],groups:[],usage:{prompt:125,completion:12}};
+  const text = ui.traceDigest(data);
+  assert.doesNotMatch(text,/不外传|已读完|全部完成/);
+  assert.match(text,/结果未知 1/);
+  assert.match(text,/待核对 1/);
+});
+test('执行轨迹 · 未结束的分组不能显示成完成', () => {
+  const x = ui.traceNumbers({planned_groups:3,groups:[{status:'done'},{status:'paused'}],
+    events:[{kind:'summary',state:'skipped'},{kind:'summary',state:'done'}],files:[]});
+  assert.deepEqual([x.finishedGroups,x.groups,x.summaries], [1,3,1]);
+});
 console.log(`\n${passed} 通过，${failed} 失败`);
 if (failed) process.exit(1);

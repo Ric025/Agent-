@@ -169,7 +169,8 @@ def _url_ok(v):
 
 
 ENDPOINT_KEYS = {"name": str, "base_url": str, "model": str, "api_key": str, "kind": str, "internal": bool,
-                 "thinking": bool, "context_window": int, "max_model_len": int, "caps": dict}
+                 "thinking": bool, "context_window": int, "max_model_len": int, "max_output": int, "caps": dict,
+                 "max_images": int, "image_tokens": int, "context_from_name": bool, "thinking_request": str}
 
 
 def _check_endpoints(cfg, v):
@@ -191,7 +192,12 @@ def _check_endpoints(cfg, v):
             want = ENDPOINT_KEYS[k]
             if val is None:
                 continue
-            if want is int:
+            if want is int and k == "max_output":
+                if isinstance(val, bool) or not isinstance(val, int) or not 256 <= val <= 1_000_000:
+                    raise BadInput("端点的 max_output 应该是 256 到 1000000 之间的整数")
+            elif k in ("max_images", "image_tokens"):
+                pass  # 正整数范围由共用的 _endpoint_options 检查
+            elif want is int:
                 if isinstance(val, bool) or not isinstance(val, int) or not 4096 <= val <= 10_000_000:
                     raise BadInput("端点的 %s 应该是 4096 以上的整数" % k)
             elif want is dict:
@@ -204,6 +210,10 @@ def _check_endpoints(cfg, v):
             elif want is str and len(val) > 500:
                 raise BadInput("端点的 %s 太长" % k)
             ep[k] = val
+        try:
+            srv._endpoint_options(ep)
+        except srv.HTTPError as ex:
+            raise BadInput(_http_msg(ex))
         if not _url_ok(ep["base_url"]) or not ep["base_url"].strip():
             raise BadInput("端点的 base_url 应该是 http:// 或 https:// 开头的地址")
         out.append(ep)
@@ -219,13 +229,18 @@ DICT_LEAVES = {
 # 白名单（5.3）。值是"一项"的粒度：对象类的四项（embedding、rerank、asr、web）按子键叠加
 WHITELIST = {("endpoints",), ("embedding",), ("rerank",), ("asr",), ("web",),
              ("browser", "allowed_domains"), ("browser", "blocked_domains"),
+             ("desktop", "enabled"),
              ("kb", "top_k"), ("kb", "min_cover"), ("kb", "min_sim"), ("kb", "cards"),
-             ("tools", "lazy"), ("ui", "theme"), ("approval_mode",)}
+             ("tools", "lazy"), ("ui", "theme"), ("approval_mode",), ("instructions",),
+             # 安装别人写的技能包（docs/技能安装.md）：公司可以统一关掉，或者加上自己的镜像网站
+             ("skills", "install"), ("skills", "sources"), ("skills", "directory")}
 FORBIDDEN = {
     "mcp_servers": "不能由公司下发：里面是要在这台电脑上执行的命令",
+    "hooks": "不能由公司下发：里面是要在这台电脑上执行的命令（要统一配置，写在程序目录的 site.json 里）",
     "default_folder": "不能由公司下发：默认文件夹只能在本机设置",
     "shared": "不能由公司下发：共享目录只能在本机设置",
     "model.caps": "不能由公司下发：模型能力只能写在本机的配置文件里",
+    "gateway": "不能由公司下发：聊天平台的凭据等于谁能指挥这台电脑上的助手，只能在本机设置",
 }
 
 
@@ -257,6 +272,16 @@ def _check_leaf(cfg, section, path, v):
                     if not _url_ok(v["search_url"]):
                         raise BadInput("web.search_url 应该是 http:// 或 https:// 开头的地址")
                     out["search_url"] = v["search_url"].strip()
+                if "github" in v:                       # 在 GitHub 上找开源项目（版本 21），公司可以统一关掉
+                    if not isinstance(v["github"], bool):
+                        raise BadInput("web.github 应该是 true 或 false")
+                    out["github"] = v["github"]
+                for sk in ("provider", "api_key"):      # 用哪家搜索、它的钥匙（版本 21）：和本机保存时同一套校验
+                    if sk in v:
+                        try:
+                            out.update(srv._web_patch(cfg, {sk: v[sk]}))
+                        except srv.HTTPError as e:
+                            raise BadInput(e.msg)
             if "base_url" in out and not _url_ok(out["base_url"]):
                 raise BadInput("%s.base_url 应该是 http:// 或 https:// 开头的地址" % key)
             for sk in ("api_key", "model", "query_prefix"):
@@ -265,12 +290,34 @@ def _check_leaf(cfg, section, path, v):
             if isinstance(out.get("api_key"), str) and out["api_key"].startswith(srv.MASK):
                 raise BadInput("%s.api_key 是打了码的值" % key)
             return [((key, sk), val) for sk, val in out.items()]
+        if path == ("desktop", "enabled"):
+            if v is not False:
+                raise BadInput("共享目录只能关闭桌面操作（desktop.enabled 为 false），不能替员工开启")
+            return [(path, False)]
         if key == "browser":
             out = srv._browser_patch({path[1]: v})
             return [(path, out[path[1]])]
         if key == "kb":
             out = srv._kb_patch({path[1]: v})
             return [(path, out[path[1]])]
+        if path == ("skills", "install"):
+            if v not in ("ask", "off"):
+                raise BadInput("skills.install 只能是 ask 或 off")
+            return [(path, v)]
+        if path == ("skills", "sources"):
+            if not isinstance(v, list) or len(v) > 20 or not all(isinstance(x, str) and srv.DOMAIN_RE.match(x.strip().lower()) for x in v):
+                raise BadInput("skills.sources 应该是域名的列表（最多 20 个，只写域名）")
+            return [(path, [x.strip().lower() for x in v])]
+        if path == ("instructions",):               # 公司给所有人的要求（版本 21）；本机设置里写了就用本机的
+            try:
+                return [(path, srv.clean_instructions(v))]
+            except srv.HTTPError as e:
+                raise BadInput(e.msg)
+        if path == ("skills", "directory"):
+            # 找技能时查的目录网站；空 = 不查它（只查 GitHub）
+            if not isinstance(v, str) or (v.strip() and not re.match(r"^https://[A-Za-z0-9.-]+(/[\w./-]*)?$", v.strip())):
+                raise BadInput("skills.directory 应该是一个 https 网址，或者留空")
+            return [(path, v.strip())]
         if path == ("tools", "lazy"):
             fn = srv.SETTINGS_EXT.get("tools")
             if fn is not None:
@@ -286,7 +333,7 @@ def _check_leaf(cfg, section, path, v):
             return [(path, v)]
         if path == ("approval_mode",):
             if v == "full":
-                raise BadInput("approval_mode 不能下发 full（那样只有删除才问），只能是 manual 或 auto")
+                raise BadInput("approval_mode 只能下发 manual 或 auto，不能统一下发 full。")
             if v not in ("manual", "auto"):
                 raise BadInput("approval_mode 只能是 manual 或 auto")
             return [(path, v)]

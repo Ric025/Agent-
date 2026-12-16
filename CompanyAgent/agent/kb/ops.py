@@ -317,6 +317,7 @@ def table_rows(name, data):
         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         try:
             ws = wb.worksheets[0]
+            ws.reset_dimensions()
             return [["" if v is None else str(v).strip() for v in row] for row in ws.iter_rows(values_only=True)]
         finally:
             wb.close()

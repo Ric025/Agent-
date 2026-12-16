@@ -53,6 +53,12 @@
  */
 
 :root {
+  --brand-light: #75DCFB;
+  --brand-mid: #407AF5;
+  --brand-deep: #5D45D7;
+  --indigo: #8261DA;
+  --aqua: #07887F;
+  --amber: #C46C0D;
   --font-sans: -apple-system, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Noto Sans Mono CJK SC", monospace;
   --font-serif: "Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", serif;
@@ -61,7 +67,7 @@
   --lh-tight: 1.3; --lh-ui: 1.5; --lh-body: 1.7;
   --fw-normal: 400; --fw-medium: 500; --fw-strong: 600;
 
-  --r-xs: 4px; --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 20px; --r-full: 999px;
+  --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-xl: 16px; --r-full: 999px;   /* 版本 18：整体收一档，少一点圆 */
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px; --sp-12: 48px;
   --side-w: 260px; --col-w: 720px; --col-w-max: 760px;
   --dur-fast: 120ms; --dur: 180ms; --ease: cubic-bezier(.2, .7, .2, 1);
@@ -69,26 +75,26 @@
 
 /* ================= 我们自己的四个 ================= */
 
-/* 素白：一张白纸。纯中性的白和灰（不带蓝），强调色就是墨色，主按钮是黑的。
+/* 素白：白色主区、雾灰侧栏，主要动作和链接用蓝色。
    唯一带色相的是链接和焦点环：一种压暗的靛蓝，避开后台系统常见的宝蓝。 */
 :root:not([data-theme]),
 [data-theme="plain"] {
   color-scheme: light;
   --bg: #FFFFFF;
-  --bg-side: #F7F7F6;
+  --bg-side: #F5F7FB;
   --surface: #FFFFFF;
-  --surface-2: #EFEFED;
-  --border: #E8E8E6;
-  --border-strong: #CFCFCC;
-  --text: #18181A;
-  --text-2: #57575C;
-  --text-3: #85858A;
-  --accent: #18181A;
-  --accent-hover: #3A3A3E;
+  --surface-2: #EBEFF6;
+  --border: #E4E8F0;
+  --border-strong: #CAD1DD;
+  --text: #191F2C;
+  --text-2: #536073;
+  --text-3: #616D80;
+  --accent: #2460CF;
+  --accent-hover: #164FBF;
   --on-accent: #FFFFFF;
-  --accent-soft: #F1F1EF;
-  --on-accent-soft: #18181A;
-  --link: #2648A6;
+  --accent-soft: #EAF2FF;
+  --on-accent-soft: #191F2C;
+  --link: #255CC2;
   --ok: #2F7448;
   --ok-soft: #EAF3ED;
   --warn: #92600B;
@@ -96,7 +102,7 @@
   --err: #B3261E;
   --err-soft: #FBECEA;
   --code-bg: #F4F4F2;
-  --focus: #2648A6;
+  --focus: #255CC2;
   --selection: rgba(38, 72, 166, .16);
   --shadow: 0 1px 2px rgba(20, 20, 22, .04), 0 4px 18px rgba(20, 20, 22, .06);
   --shadow-pop: 0 2px 6px rgba(20, 20, 22, .06), 0 14px 40px rgba(20, 20, 22, .12);
@@ -177,24 +183,23 @@
   --font-display: var(--font-sans);
 }
 
-/* 墨夜：蓝黑的墨色底，柔和的字，强调色是月白（主按钮是一块发亮的浅色）。
-   用户气泡用带一点蓝的深底，不用强调色本身，免得一屏都是亮块。 */
+/* 墨夜：石墨色主区、灰蓝工作区、浅蓝操作提示。 */
 [data-theme="ink-night"] {
   color-scheme: dark;
-  --bg: #15171B;
-  --bg-side: #101216;
-  --surface: #1C1F25;
-  --surface-2: #252A32;
-  --border: #2A2F37;
-  --border-strong: #3E4551;
-  --text: #E6E8EC;
-  --text-2: #A3AAB5;
-  --text-3: #7A828F;
-  --accent: #DCE6FF;
-  --accent-hover: #C3D2F7;
+  --bg: #151517;
+  --bg-side: #343A43;
+  --surface: #232325;
+  --surface-2: #2C2C2E;
+  --border: #303033;
+  --border-strong: #44464B;
+  --text: #F9FAFB;
+  --text-2: #CFD3D6;
+  --text-3: #ADB2B8;
+  --accent: #8AB5FF;
+  --accent-hover: #A8C8FF;
   --on-accent: #12151B;
   --accent-soft: #232B3A;
-  --on-accent-soft: #E6E8EC;
+  --on-accent-soft: #F9FAFB;
   --link: #8FB3FF;
   --ok: #7DBE96;
   --ok-soft: rgba(125, 190, 150, .13);
@@ -217,20 +222,20 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
     color-scheme: dark;
-    --bg: #15171B;
-    --bg-side: #101216;
-    --surface: #1C1F25;
-    --surface-2: #252A32;
-    --border: #2A2F37;
-    --border-strong: #3E4551;
-    --text: #E6E8EC;
-    --text-2: #A3AAB5;
-    --text-3: #7A828F;
-    --accent: #DCE6FF;
-    --accent-hover: #C3D2F7;
+    --bg: #151517;
+    --bg-side: #343A43;
+    --surface: #232325;
+    --surface-2: #2C2C2E;
+    --border: #303033;
+    --border-strong: #44464B;
+    --text: #F9FAFB;
+    --text-2: #CFD3D6;
+    --text-3: #ADB2B8;
+    --accent: #8AB5FF;
+    --accent-hover: #A8C8FF;
     --on-accent: #12151B;
     --accent-soft: #232B3A;
-    --on-accent-soft: #E6E8EC;
+    --on-accent-soft: #F9FAFB;
     --link: #8FB3FF;
     --ok: #7DBE96;
     --ok-soft: rgba(125, 190, 150, .13);
@@ -297,7 +302,7 @@
   color-scheme: light;
   --bg: #eff1f5;
   --bg-side: #e6e9ef;
-  --surface: #eff1f5;
+  --surface: #f9fafc;      /* 版本 18：原来和底色一样（base），卡片、输入框和页面糊成一片；抬高一档 */
   --surface-2: #dce0e8;
   --border: #dce0e8;
   --border-strong: #acb0be;

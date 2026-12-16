@@ -301,6 +301,119 @@ def has_refs(text):
 
 # ---------------- 挂在运行时上 ----------------
 
+# 简短的单个设备报码查询。型号或同一系列的相近号码不是该码原文。
+_FAULT = re.compile(
+    r"(?:报错(?:代码|码)?|错误(?:代码|码)|故障(?:代码|码)|报警(?:代码|码))\s*[:：]?\s*"
+    r"([A-Z]{1,6}[-_]?\d{3,10}|0X[0-9A-F]{4,12})(?![A-Z0-9])", re.I)
+_FAULT_ASK = re.compile(r"(?:是|指|表示|代表)?(?:什么|啥)(?:原因|意思|含义)?|原因(?:是什么)?|怎么(?:处理|解决|排查)|如何(?:处理|解决|排查)")
+_FAULT_OTHER = re.compile(r"写|生成|邮件|整理|制作|对比|比较|举例|报告|假设|推测|猜|可能|模拟|搜索网页|上网|编程|打印|[。!?！？；;]\s*\S")
+
+
+def unverified_error(store, sid, user):
+    """仅校验本轮确实检索过资料库的单一报码问答。不覆盖多目标请求、员工插话和其它来源。"""
+    raw = user.get("text") or ""
+    if len(raw) > 128:
+        return None
+    text = unicodedata.normalize("NFKC", raw).strip()
+    match = _FAULT.search(text)
+    if not match or _FAULT_OTHER.search(text) or not _FAULT_ASK.fullmatch(text[match.end():].strip(" 的 ,，?。!")):
+        return None
+    code = match[1]
+    exact = re.compile(r"(?<![a-z0-9])" + re.escape(code) + r"(?![a-z0-9])", re.I)
+    if store.one("SELECT 1 FROM events WHERE session_id=? AND seq>? AND type IN ('steer','question',"
+                 "'approval_requested') LIMIT 1", (sid, user["seq"])):
+        return None
+    searched = False
+    cursor = user["seq"]
+    while True:
+        rows = store.q("SELECT seq,json_extract(payload,'$.tool') AS tool,json_extract(payload,'$.content') AS body,"
+                       "json_type(payload,'$.image') AS image FROM events WHERE session_id=? AND seq>? "
+                       "AND type='tool_result' AND json_extract(payload,'$.ok')=1 ORDER BY seq LIMIT 12",
+                       (sid, cursor))
+        if not rows:
+            break
+        for row in rows:
+            cursor = row["seq"]
+            tool = row["tool"]
+            if tool in ("tool_load", "skill_load", "list_dir"):
+                continue
+            if tool not in ("kb_search", "kb_open", "kb_list", "read_file", "search_files") or row["image"]:
+                return None
+            searched |= tool in ("kb_search", "kb_open")
+            if exact.search(unicodedata.normalize("NFKC", str(row["body"] or ""))):
+                return None
+    return code if searched else None
+
+
+# 生成简报时在落盘前检查两类容易越过证据范围的断言。只对可判断的单来源做检查。
+_REPORT_CLAIM = re.compile(
+    r"(?:属(?:于)?|为|是)(?P<duration>一次性|阶段性|临时性|暂时性?|永久性|偶发性|周期性)(?:因素|影响|事件|问题|原因|冲击)"
+    r"|(?P<ratio>毛利率|净利率|利润率|合格率|达成率|转化率|回款率|退货率|投诉率)"
+    r"(?:同比|环比)?(?:提升|提高|上升|增加|增长|升|增|下降|下滑|降低|减少|回落|降|跌)(?:至|到)[+\-]?\d+(?:\.\d+)?%")
+_QUALIFIED = re.compile(r"建议|预计|希望|预测|预期|目标|假设|若|可能|有待|尚|待核|待确|是否|或许|或属|"
+                        r"无法|不能|并非|不属|不是|未必|不一定|不排除|难以|未能|不代表|还需")
+_BASELINE = re.compile(r"上年|去年|同期|上期|上季|上月|上周|前期|前一|基期|年初|(?:19|20)\d{2}年.{0,8}(?:19|20)\d{2}年")
+
+
+def _compact_report(text):
+    return re.sub(r"[ \t*]+", "", unicodedata.normalize("NFKC", text))
+
+
+def unsupported_report_claims(source, body):
+    """给出缺乏时长或方向对照的用语。不验证财务计算，也不把跨部门的高低视为涨跌。"""
+    source = _compact_report(source)
+    missing = []
+    for phrase in re.split(r"[,。;!?\n]", _compact_report(body)):
+        if _QUALIFIED.search(phrase):
+            continue
+        for claim in _REPORT_CLAIM.finditer(phrase):
+            ratio, duration = claim["ratio"], claim["duration"]
+            if duration and duration not in source:
+                missing.append(duration)
+            if (ratio and ratio in source and not _BASELINE.search(source)
+                    and not re.search(ratio + r"(?:[|,:]?(?:同比|环比)|(?:由|从)\d|提|升|上升|增|降|下|减|回落|跌)",
+                                      source)):
+                missing.append(ratio)
+    return list(dict.fromkeys(missing))
+
+
+def report_issues(store, sid, body):
+    """仅限本轮点名并完整读完的一份短文本。跳过多来源、创作、插话及不完整的读取。"""
+    if not _REPORT_CLAIM.search(_compact_report(body)):
+        return []
+    from . import readledger
+    user = store.one("SELECT seq,json_extract(payload,'$.text') AS text,"
+                     "json_array_length(payload,'$.files') AS n FROM events WHERE session_id=? "
+                     "AND type='user_message' ORDER BY seq DESC LIMIT 1", (sid,))
+    prompt = user["text"] or "" if user else ""
+    if (not prompt or len(prompt) > 400 or (user["n"] or 0) > 1
+            or not re.search(r"根据|基于|依据|按照|依照", prompt)
+            or not re.search(r"报告|汇报|简报|总结|分析", prompt)
+            or re.search(r"假设|创作|虚构|预测|模拟|举例|设想|推演|示例|原样|照抄", prompt)):
+        return []
+    upto = store.last_seq()
+    records = store.q(
+        "SELECT type,json_extract(payload,'$.tool') AS tool FROM events "
+        "WHERE session_id=? AND seq>? AND seq<=? AND (type IN ('steer','question') OR "
+        "(type='tool_result' AND json_extract(payload,'$.ok')=1 AND "
+        "json_extract(payload,'$.tool') NOT IN ('tool_load','list_dir','todo_write','write_todos'))) LIMIT 2",
+        (sid, user["seq"], upto))
+    if len(records) != 1 or records[0]["type"] != "tool_result" or records[0]["tool"] != "read_file":
+        return []
+    row = next((r for r in readledger.reads(store, sid, user["seq"], upto, include_children=False)
+                if r["success"]), None)
+    if not row or row["truncated"] or row["image_count"]:
+        return []
+    data = row["data"]
+    path, source = data.get("path"), data.get("text")
+    if (not isinstance(path, str) or not path.lower().endswith((".md", ".txt", ".csv", ".tsv"))
+            or path.replace("\\", "/") not in prompt.replace("\\", "/")
+            or not isinstance(source, str) or not 0 < len(source) <= 20000
+            or data.get("offset") != 0 or data.get("truncated") or data.get("total_chars") != len(source)):
+        return []
+    return unsupported_report_claims(source + "\n" + prompt, body)
+
+
 def after_answer(rt, ev):
     """Runtime.emit 写完一条 assistant_message 之后调用：是最后那条回答（不带工具调用）就核对并写 grounding 事件。
     出任何错都吞掉（核对不能影响回答）。返回写下的事件或 None。"""

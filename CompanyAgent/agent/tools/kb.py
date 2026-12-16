@@ -3,7 +3,7 @@
 资料库、收录、检索的实现在 agent/kb/ 里，这里只是给模型的那一层：参数、编号、给模型看的文字、给界面的 hits 和 display。"""
 from __future__ import annotations
 import os, re, time
-from . import tool, S, I, A, ToolError, WithData
+from . import tool, S, I, A, O, ToolError, WithData
 from .. import policy
 from .. import kb as kbm
 from ..kb import retrieve
@@ -82,7 +82,8 @@ def _search_display(ctx, args):
       {"query": S("问题或关键词"), "queries": A("1 到 3 种问法", {"type": "string"}),
        "library": S("资料库名"), "kind": {"type": "string", "enum": KINDS}, "top_k": I("条数"),
        "doc": S("只查这份文件"), "tag": S("只查带这个标签的")},
-      required=[], sub_ok=True, display=_search_display)
+      required=[], sub_ok=True, display=_search_display,
+      output=S(""))
 def kb_search(ctx, query=None, queries=None, library=None, kind=None, top_k=None, doc=None, tag=None):
     qs = [q for q in (queries or []) if isinstance(q, str) and q.strip()][:3]
     if isinstance(query, str) and query.strip() and query.strip() not in qs:
@@ -114,7 +115,7 @@ def kb_search(ctx, query=None, queries=None, library=None, kind=None, top_k=None
     k = max(1, min(k, 10))
     cw = _cw(ctx)
     res = retrieve.search(_svc(ctx), qs, lib_ids, kind=kind or None, top_k=k, context_window=cw, doc_ids=doc_ids)
-    hits = retrieve.expand(store, res["hits"])
+    hits = retrieve.expand(store, res["hits"], qs)
     _numbered(store, ctx.sid, hits)
     text, kept = retrieve.render(hits, retrieve.budget(cw))
     tip = lang_tip(store, base, qs, kept, res["used"].get("vector"))
@@ -237,7 +238,8 @@ def _find_doc(ctx, ref):
 
 @tool("kb_open", "打开出处：ref 给编号看整节，给文件名整份读（more 接着读）；outline 看文件的摘要和目录；section 打开目录里的一节",
       {"ref": S("编号或文件名"), "more": {"type": "boolean"}, "outline": {"type": "boolean"}, "section": {"type": "string"}},
-      required=["ref"], sub_ok=True, display=_open_display)
+      required=["ref"], sub_ok=True, display=_open_display,
+      output=S(""))
 def kb_open(ctx, ref, more=False, outline=False, section=None):
     store = ctx.store
     ref = str(ref or "").strip()
@@ -377,13 +379,14 @@ def _open_section(ctx, doc, want, disp):
                      "score": 0.0, "kind": doc.get("kind") or "", "version_label": doc.get("version_label") or "",
                      "superseded": False, "newer": "", "standard": doc["library_id"] == kbm.ANSWERS_ID})
     # 先按预算挑出放得下的几节，再一起编号（一起编，同一次打开的几节编号才不会重）
-    picked, left = [], 0
+    picked, left, clipped = [], 0, False
     for k, h in enumerate(cand):
         t = estimate_text("[%d] %s\n%s" % (999, retrieve.header(h), h["text"])) + 1
         if picked and used + t > cap:
             left = len(cand) - k
             break
         if used + t > cap:
+            clipped = True
             h["text"] = retrieve._clip(h["text"], max(100, int(cap - used - 40)))
             t = estimate_text("[%d] %s\n%s" % (999, retrieve.header(h), h["text"])) + 1
         picked.append(h)
@@ -392,6 +395,8 @@ def _open_section(ctx, doc, want, disp):
     blocks, hits = [retrieve.BEGIN], picked
     for h in picked:
         blocks.append("[%d] %s\n%s" % (h["n"], retrieve.header(h), h["text"]))
+    if clipped:
+        blocks.append("（这一节很长，只给了开头。请用 kb_open(ref=文件名) 从头分段读，再用 more=true 续读。）")
     if left:
         blocks.append("（这一节下面还有 %d 小节没打开：用 section 写更具体的小节标题再打开）" % left)
     blocks.append(retrieve.END)
@@ -420,69 +425,83 @@ def _open_ref(ctx, n, disp):
 
 
 def _last_open(store, sid, doc_id):
-    ids = kbm._ledger_sessions(store, sid)
-    if not ids:
-        return None
+    """只用当前阅读者的成功返回。并行子任务可能正在读同一篇的不同位置。"""
     import json
-    rows = store.q("SELECT payload FROM events WHERE type='tool_result' AND session_id IN (%s) ORDER BY seq DESC"
-                   % ",".join("?" * len(ids)), tuple(ids))
-    for r in rows:
-        p = json.loads(r["payload"]) if isinstance(r["payload"], str) else r["payload"]
-        o = p.get("open") if p.get("tool") == "kb_open" else None
-        if isinstance(o, dict) and o.get("doc_id") == doc_id:
-            return o
-    return None
+    row = store.one(
+        "SELECT json_extract(payload,'$.open') AS cursor FROM events WHERE type='tool_result' "
+        "AND session_id=? AND json_extract(payload,'$.ok')=1 "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.tool') END='kb_open' "
+        "AND json_extract(payload,'$.open.doc_id')=? ORDER BY seq DESC LIMIT 1",
+        (sid, doc_id))
+    return json.loads(row["cursor"]) if row else None
 
 
 def _open_doc(ctx, doc, more, disp):
-    """整份读：文件不超过上下文的 25% 就一次给完，超过就分段，结尾写明还剩多少、用 more 接着读。"""
-    from ..context import estimate_text
+    """整份读。游标保存到节内字符，只推进两个内核都能完整交付的部分。"""
+    from .. import context, cancellation
     store = ctx.store
     secs = store.q("SELECT id, loc, heading, text, tokens FROM kb_sections WHERE doc_id=? ORDER BY seq", (doc["id"],))
     if not secs:
         raise ToolError("「%s」里没有读到文字。" % doc["title"])
-    start = 0
-    if more:
-        last = _last_open(store, ctx.sid, doc["id"])
-        start = int((last or {}).get("next") or 0)
-        if last and last.get("done"):
-            start = len(secs)
-        if start >= len(secs):
-            return WithData("「%s」已经读完了，没有更多内容。" % doc["title"], {"hits": [], "display": disp,
-                                                                       "open": {"doc_id": doc["id"], "next": len(secs), "done": True}})
+    warning = kbm.index_warning(doc)
+    version = doc.get("sha") or ""
+    last = (_last_open(store, ctx.sid, doc["id"]) or {}) if more else {}
+    if last.get("sha") and last["sha"] != version:
+        raise ToolError("「%s」已经更新，旧的阅读位置不适用。请用 more=false 从新版开头阅读。" % doc["title"])
+    start, offset = int(last.get("next") or 0), int(last.get("offset") or 0)
+    if last.get("done") or start >= len(secs):
+        msg = "已读到收录内容末尾。" + warning if warning else "已经读完了，没有更多内容。"
+        return WithData("「%s」%s" % (doc["title"], msg), {"hits": [], "display": disp,
+                        "open": {"doc_id": doc["id"], "next": len(secs), "done": True, "sha": version}})
     cap = max(800, int(_cw(ctx) * OPEN_SHARE))
-    blocks, used, i = [], 0, start
+    chars = max(context.DISPLAY_RESULT_CHARS, context.result_chars(ctx.cfg, ctx.rt)) - 2048
+    blocks, used, i, pos = [], 0, start, offset
     while i < len(secs):
+        cancellation.checkpoint()
         s = secs[i]
-        block = ("【%s】\n" % s["loc"] if s["loc"] else "") + (s["text"] or "")
-        t = estimate_text(block) + 1
-        if blocks and used + t > cap:
-            break
-        if not blocks and t > cap:
-            block = retrieve._clip(block, cap)
-            t = cap
+        label = ("【%s】\n" % s["loc"][:240] if s["loc"] else "")
+        text = s["text"] or ""
+        available = cap - used - context.estimate_text(label) - 1
+        count = max(0, chars - len(label))
+        fragment = text[pos:pos + count + 1]
+        n = context.prefix_length(fragment, available, count)
+        if blocks and pos + n < len(text):
+            break  # 下一页从完整的新节开始
+        block = label + fragment[:n]
         blocks.append(block)
-        used += t
+        used += context.estimate_text(block) + 1
+        chars -= len(block) + 2
+        pos += n
+        if pos < len(text):
+            break
         i += 1
+        pos = 0
     rest = secs[i:]
     first_part = store.one("SELECT id FROM kb_parts WHERE parent=? ORDER BY seq LIMIT 1", (secs[start]["id"],))
-    whole = start == 0 and not rest
+    whole = not (start or offset or rest or warning)
+    loc = "第 %d–%d 节" % (start + 1, i + bool(pos))
+    if offset or pos:
+        loc += "（分段）"
     hit = {"doc_id": doc["id"], "part_id": (first_part or {}).get("id"), "parts": [], "library": doc["lib_name"],
            "library_id": doc["library_id"], "title": doc["title"], "path": kbm.doc_ref(store, doc, doc["lib_name"]),
-           "loc": "全文" if whole else "第 %d–%d 节" % (start + 1, i), "heading": "", "text": "\n\n".join(blocks),
+           "loc": "全文" if whole else loc, "heading": "", "text": "\n\n".join(blocks),
            "via": "keyword", "score": 0.0, "kind": doc.get("kind") or "", "version_label": doc.get("version_label") or "",
            "superseded": False, "newer": "", "standard": doc["library_id"] == kbm.ANSWERS_ID}
     if hit["part_id"] is not None:
         _numbered(store, ctx.sid, [hit])
     else:
         hit["n"] = None
-    tail = ("（全文到此结束）" if not rest else
-            "（这份文件还剩 %d 节、约 %d 个 token 没读，用 kb_open(ref=\"%s\", more=true) 接着读）"
-            % (len(rest), int(sum(estimate_text(s["text"] or "") for s in rest)), doc["title"]))
+    tail = "（收录部分到此结束）" if warning else "（全文到此结束）"
+    if rest:
+        remaining = context.estimate_text((rest[0]["text"] or "")[pos:]) + sum(s["tokens"] or 0 for s in rest[1:])
+        tail = "（这份文件还剩 %d 节、约 %d 个 token 没读，用 kb_open(ref=\"%s\", more=true) 接着读）" % (
+            len(rest), int(remaining), doc["title"])
+    if warning:
+        tail += "\n" + warning
     head = "[%s] 《%s》（%s）" % (hit["n"], kbm.stem(doc["title"]), hit["loc"]) if hit["n"] else "《%s》" % kbm.stem(doc["title"])
     body = "\n".join([retrieve.BEGIN, head, hit["text"], tail, retrieve.END])
     return WithData(body, {"hits": [retrieve.public(hit)] if hit["n"] else [], "display": disp,
-                           "open": {"doc_id": doc["id"], "next": i, "done": not rest}})
+                           "open": {"doc_id": doc["id"], "next": i, "offset": pos, "done": not rest, "sha": version}})
 
 
 # ---------------- kb_list ----------------
@@ -498,7 +517,8 @@ def _size_text(doc):
     if m.get("slides"):
         return "%d 页" % m["slides"]
     if m.get("rows") is not None and m.get("sheets"):
-        return ("%d 张表 · " % m["sheets"] if m["sheets"] > 1 else "") + "%d 行" % m["rows"]
+        size = ("%d 张表 · " % m["sheets"] if m["sheets"] > 1 else "") + "%d 行" % m["rows"]
+        return size + ("（部分收录）" if kbm.index_warning(doc) else "")
     if m.get("chars"):
         return "约 %d 字" % m["chars"]
     return ""
@@ -513,7 +533,8 @@ LIST_HINT = "这些是文件的简介，用来定位。要引用，先用 kb_sea
 @tool("kb_list", "资料库里有哪些文件和简介。query 在文件名、简介、关键词、标签里找",
       {"library": S("资料库名"), "query": {"type": "string"}, "tag": {"type": "string"}}, required=[], sub_ok=True,
       display=lambda ctx, a: _display("看资料库里有哪些文件" + ("（%s）" % (a.get("query") or a.get("tag"))[:20]
-                                                          if a.get("query") or a.get("tag") else "")))
+                                                          if a.get("query") or a.get("tag") else "")),
+      output=O({"libraries": A("", {"type": "object"}), "files": A("", {"type": "object"})}))
 def kb_list(ctx, library=None, query=None, tag=None):
     from ..kb import cards
     from ..context import estimate_text
@@ -664,7 +685,8 @@ def add_path(store, ws, target, svc=None):
             "files": [d["file"] for d in done][:30]}
 
 
-@tool("kb_add", "把当前文件夹里的文件或目录收进资料库，之后才能用 kb_search 检索", {"path": S("文件或目录路径")}, risk="memory")
+@tool("kb_add", "把当前文件夹里的文件或目录收进资料库，之后才能用 kb_search 检索", {"path": S("文件或目录路径")}, risk="memory",
+      output=O({"indexed": I(""), "chunks": I(""), "failed": {"type": "array"}}))
 def kb_add(ctx, path):
     p = policy.resolve(ctx.root, path)
     if not os.path.exists(p):

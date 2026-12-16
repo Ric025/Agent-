@@ -71,9 +71,11 @@ class LGSkillSave(Case):
 
     def test_suggestion_event(self):
         reads = [tc(("list_dir", {"path": "."})) for _ in range(3)]
-        e = self.lg_env(reads + [{"content": "做完了"}], skills={"suggest_after": 3}, tools={"loop_guard": 0})
+        e = self.lg_env(reads + [{"content": "做完了"}], skills={"suggest_after": 3, "auto_learn": "ask"}, tools={"loop_guard": 0})
         sid = e.start("整理一下")
         self.assertTrue(e.rt.wait_idle(sid, 10))
+        # 建议是任务线程在"已完成"之后才记的（agent/runtime.py），wait_idle 可能先回来：等它一下
+        self.assertTrue(wait_until(lambda: e.events(sid, ("suggestion",)), 5))
         self.assertEqual([x["payload"]["kind"] for x in e.events(sid, ("suggestion",))], ["save_skill"])
 
 
@@ -89,6 +91,17 @@ class LGReview(Case):
         self.assertEqual([x["text"] for x in mem.entries(e.rt.store, e.ws["id"], "user")], ["报告先给结论"])
         self.assertEqual(e.events(s, ("memory",))[0]["payload"]["origin"], "review")
         self.assertGreater(e.rt.store.session(s)["meta"]["reviewed_seq"], 0)
+
+    def test_review_rejects_ephemeral_file_but_allows_format(self):
+        calls = [("memory", {"action": "add", "target": "user", "content": text})
+                 for text in ("习惯核对 daily-06.PDF 的内容", "默认提交 .xlsx 格式")]
+        rv = MockLLM([tc(*calls), {"content": "无"}])
+        e = self.lg_env([], review=rv)
+        sid = e.rt.store.add_session(e.ws["id"], "任务")["id"]
+        e.rt.emit(sid, "user_message", {"text": "以后都交 .xlsx 格式。本次请核对 daily-06.PDF。"})
+        self.assertEqual(e.rt.reviewer.run_once(sid), "done")
+        self.assertEqual([m["text"] for m in mem.entries(e.rt.store, e.ws["id"], "user")],
+                         ["默认提交 .xlsx 格式"])
 
     def test_review_rounds_limited(self):
         many = [tc(("memory", {"action": "add", "target": "user", "content": "第%d条不同的偏好" % i})) for i in range(8)]

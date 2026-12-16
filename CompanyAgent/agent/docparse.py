@@ -15,17 +15,21 @@ Excel 是"工作表「明细」· 第 2–40 行"）。片段的 text 不带标�
 依赖 python-docx、python-pptx、openpyxl、pypdf，都在用到时才导入。"""
 from __future__ import annotations
 import csv, datetime, io, os, re, time
+from decimal import Decimal
 
 TARGET, MAX = 350, 600          # 片段大小：目标约 350 token，上限 600
 OVERLAP_MAX = 80                # 重叠的那一句最多多少 token
 EXCEL_MAX_ROWS = 20000
 HEAD_MAX_CHARS = 40
 
-DOC_EXT = {".docx", ".pdf"}
+# 版本 33：多认网页、旧格式（.doc/.ppt/.rtf/.odt/.xls，要这台电脑上有能转换的程序或组件）；扫描件 PDF、文档里的图片做文字识别。
+# 单独的图片文件不自动收（一个资料文件夹里常有很多和内容无关的图）。
+DOC_EXT = {".docx", ".pdf", ".doc", ".rtf", ".odt", ".wps"}
 TEXT_EXT = {".txt", ".md", ".markdown"}
-SHEET_EXT = {".xlsx", ".xlsm", ".csv"}
-SLIDE_EXT = {".pptx"}
-SUPPORTED = DOC_EXT | TEXT_EXT | SHEET_EXT | SLIDE_EXT
+HTML_EXT = {".html", ".htm"}
+SHEET_EXT = {".xlsx", ".xlsm", ".csv", ".xls"}
+SLIDE_EXT = {".pptx", ".ppt", ".pps", ".odp"}
+SUPPORTED = DOC_EXT | TEXT_EXT | HTML_EXT | SHEET_EXT | SLIDE_EXT
 
 
 class ParseError(Exception):
@@ -139,15 +143,14 @@ def _sentences(text):
 
 
 def _hard_split(text, limit):
-    """一句话也超过上限：按字数硬切。"""
-    out, cur = [], ""
-    for ch in text:
-        cur += ch
-        if len(cur) % 50 == 0 and tokens(cur) >= limit:
-            out.append(cur)
-            cur = ""
-    if cur:
-        out.append(cur)
+    """按估算值切长句，不丢掉超出上限的尾部。"""
+    from .context import prefix_length
+    out, start = [], 0
+    while start < len(text):
+        segment = text[start:start + int(3.3 * limit) + 2]
+        n = max(1, prefix_length(segment, limit, len(segment)))
+        out.append(segment[:n])
+        start += n
     return out
 
 
@@ -284,17 +287,49 @@ def parse_text(text, markdown=False):
     return b.build()
 
 
-def _iter_docx_blocks(d):
-    """按正文里的顺序给出段落和表格。"""
+def _word_children(element):
+    """展开正文/段落里的表单内容。只读当前值，不把字段定义、修订删除内容当作正文。"""
+    from docx.oxml.ns import qn
+    for child in element.iterchildren():
+        if child.tag == qn("w:sdt"):
+            content = child.find(qn("w:sdtContent"))
+            if content is not None:
+                yield from _word_children(content)
+        elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
+            yield from _word_children(child)
+        else:
+            yield child
+
+
+def _word_blocks(element, owner):
+    from docx.oxml.ns import qn
     from docx.table import Table
     from docx.text.paragraph import Paragraph
-    body = d.element.body
-    for child in body.iterchildren():
-        tag = child.tag.rsplit("}", 1)[-1]
-        if tag == "p":
-            yield Paragraph(child, d)
-        elif tag == "tbl":
-            yield Table(child, d)
+    for child in _word_children(element):
+        if child.tag == qn("w:p"):
+            yield Paragraph(child, owner)
+        elif child.tag == qn("w:tbl"):
+            yield Table(child, owner)
+
+
+def _iter_docx_blocks(d):
+    """页眉/正文/页脚。按节读取已有的定义，继承的页眉不重复，不在空节创建新定义。"""
+    even = d.settings.odd_and_even_pages_header_footer
+    for kind, label in (("header", "页眉"), ("body", ""), ("footer", "页脚")):
+        if kind == "body":
+            for block in _word_blocks(d.element.body, d):
+                yield "", block
+            continue
+        seen = set()
+        for section in d.sections:
+            for prefix, enabled in (("", True), ("first_page_", section.different_first_page_header_footer),
+                                    ("even_page_", even)):
+                area = getattr(section, prefix + kind)
+                if not enabled or area.is_linked_to_previous or area.part in seen:
+                    continue
+                seen.add(area.part)
+                for block in _word_blocks(area._element, area):
+                    yield "〔%s〕" % label, block
 
 
 def _outline_level(p):
@@ -312,23 +347,31 @@ def _outline_level(p):
 
 def parse_docx(path):
     import docx
+    from . import doctext
     d = docx.Document(path)
     b = _Builder()
     chars = 0
-    for blk in _iter_docx_blocks(d):
-        if blk.__class__.__name__ == "Table":
-            for r in blk.rows:
-                cells = []
-                for c in r.cells:
-                    t = c.text.strip()
-                    if not cells or cells[-1] != t:      # 合并单元格会重复出现
-                        cells.append(t)
-                line = " | ".join(cells)
+    pics = doctext._Pictures(path)          # 文档里的图片（截图、扫描页）：认出里面的字，接在所在的那一段后面
+    from . import cancellation
+    from docx.table import Table
+    for prefix, blk in _iter_docx_blocks(d):
+        cancellation.checkpoint()
+        if isinstance(blk, Table):
+            for cells in doctext._docx_rows(blk, pics.text):
+                line = prefix + " | ".join(cells)
                 chars += len(line)
                 b.para(line)
             continue
-        text = blk.text.strip()
+        text = doctext._docx_text(blk)
+        boxes = [s for s in doctext._docx_boxes(blk) if s != text]
+        text = "\n".join(filter(None, (text, *boxes)))
+        if text:
+            text = prefix + text
+        seen = [t for t in (pics.text(x) for x in doctext._docx_blobs(blk)) if t]
         if not text:
+            for t in seen:
+                chars += len(t)
+                b.block("图片里的字：" + t)
             continue
         chars += len(text)
         rank = None
@@ -338,23 +381,28 @@ def parse_docx(path):
             rank = None
         if rank is None:
             rank = _outline_level(blk)
-        if rank is not None and len(text) <= 80:
+        if prefix:
+            b.para(text)
+        elif rank is not None and len(text) <= 80:
             b.heading(text, rank=rank)
         else:
             b.block(text)
-    return b.build(), {"chars": chars}
+        for t in seen:
+            chars += len(t)
+            b.block("图片里的字：" + t)
+    return b.build(), {"chars": chars, "ocr_images": pics.count}
 
 
 def parse_pdf(path):
     import pypdf
+    from . import doctext
     rd = pypdf.PdfReader(path)
     b = _Builder()
-    total = 0
+    total, by_ocr, why = 0, 0, ""
     for i, page in enumerate(rd.pages):
-        try:
-            text = page.extract_text() or ""
-        except Exception:
-            text = ""
+        text, used, err = doctext.pdf_content(path, i, page)
+        by_ocr += int(used)
+        why = err or why
         total += len(re.sub(r"\s", "", text))
         b.set_page(i + 1)
         para = []
@@ -380,8 +428,8 @@ def parse_pdf(path):
                 flush()
         flush()
     if len(rd.pages) and total < 10:
-        raise ParseError("这份 PDF 是扫描件，读不出文字")
-    return b.build(), {"pages": len(rd.pages)}
+        raise ParseError("这份 PDF 是扫描件，读不出文字" + ("（%s）" % why if why else ""))
+    return b.build(), {"pages": len(rd.pages), "ocr_pages": by_ocr}
 
 
 def _shape_texts(shapes, title_shape):
@@ -411,8 +459,10 @@ def _shape_texts(shapes, title_shape):
 
 def parse_pptx(path):
     import pptx
+    from . import doctext
     prs = pptx.Presentation(path)
     out = []
+    pics = doctext._Pictures(path)          # 整页是一张截图的幻灯片很常见：认出图片里的字（版本 33）
     for i, sl in enumerate(prs.slides):
         title_shape = sl.shapes.title if sl.shapes.title is not None else None
         title = title_shape.text_frame.text.strip().replace("\n", " ") if title_shape is not None and title_shape.has_text_frame else ""
@@ -431,6 +481,10 @@ def parse_pptx(path):
         body += lines
         for t in tables:
             body.append("表格：\n" + t)
+        for blob in doctext._slide_blobs(sl.shapes):
+            seen = pics.text(blob)
+            if seen:
+                body.append("图片里的字：\n" + seen)
         if notes:
             body.append("备注：" + notes)
         text = "\n".join(body).strip()
@@ -451,7 +505,8 @@ def _cell(v):
     if v is None:
         return ""
     if isinstance(v, float):
-        return str(int(v)) if v.is_integer() else ("%.10g" % v)
+        # 读取用原数值的十进制表示。固定有效位数会把大额预算取整、小比例写成零。
+        return str(int(v)) if v.is_integer() else format(Decimal(str(v)), "f")
     if isinstance(v, datetime.datetime):
         return v.strftime("%Y-%m-%d") if (v.hour, v.minute, v.second) == (0, 0, 0) else v.strftime("%Y-%m-%d %H:%M")
     if isinstance(v, datetime.date):
@@ -484,14 +539,15 @@ def _table_sections(name, rows, label):
         for no, r in data:
             q = r[qi] if qi < len(r) else ""
             a = r[ai] if ai < len(r) else ""
-            if not q and not a:
+            extra = ["%s：%s" % ((header[j] if j < len(header) else "") or "第%d列" % (j + 1), v)
+                     for j, v in enumerate(r) if j not in (qi, ai) and v]
+            text = "问：%s\n答：%s" % (q, a) if q or a else ""
+            if extra:
+                text += ("\n" if text else "") + "；".join(extra)
+            if not text:
                 continue
-            extra = ["%s：%s" % (header[j], r[j]) for j in range(len(r)) if j not in (qi, ai) and j < len(header)
-                     and header[j] and r[j]]
-            text = "问：%s\n答：%s" % (q, a) + ("\n" + "；".join(extra) if extra else "")
             loc = pre + "第 %d 行" % no
-            out.append({"loc": loc, "heading": q[:60], "text": text, "tokens": tokens(text),
-                        "parts": [{"loc": loc, "heading": q[:60], "text": text, "tokens": tokens(text)}]})
+            out.append(_table_section(loc, q[:60], text))
         return out, True
     head_line = " | ".join(header)
     cols = "、".join(h for h in header if h)
@@ -500,8 +556,7 @@ def _table_sections(name, rows, label):
     if sample:
         ov += "\n前几行：\n" + head_line + "\n" + "\n".join(sample)
     ov_loc = _dot(label or name) + "概况"
-    out.append({"loc": ov_loc, "heading": label or name, "text": ov, "tokens": tokens(ov),
-                "parts": [{"loc": ov_loc, "heading": label or name, "text": ov, "tokens": tokens(ov)}]})
+    out.append(_table_section(ov_loc, label or name, ov))
     ht = tokens(head_line)
     group, gt, first = [], ht, None
     for no, r in data:
@@ -527,11 +582,15 @@ def _dot(label):
 
 def _group(head_line, lines, first, last, pre):
     text = "表头：" + head_line + "\n" + "\n".join(lines)
-    if tokens(text) > MAX:
-        text = text[:int(len(text) * MAX / max(1, tokens(text)))]
     loc = pre + ("第 %d–%d 行" % (first, last) if last != first else "第 %d 行" % first)
-    return {"loc": loc, "heading": "", "text": text, "tokens": tokens(text),
-            "parts": [{"loc": loc, "heading": "", "text": text, "tokens": tokens(text)}]}
+    return _table_section(loc, "", text)
+
+
+def _table_section(loc, heading, text):
+    """一行也可能是几千字的反馈。保留完整行，按预算切检索片段。"""
+    parts = _hard_split(text, MAX) if tokens(text) > MAX else [text]
+    return {"loc": loc, "heading": heading, "text": text, "tokens": tokens(text),
+            "parts": [{"loc": loc, "heading": heading, "text": t, "tokens": tokens(t)} for t in parts]}
 
 
 def _trim_rows(rows):
@@ -546,18 +605,28 @@ def _trim_rows(rows):
             cells.pop()
         width = max(width, len(cells))
         out.append((no, cells))
-    return [(no, c + [""] * (width - len(c))) for no, c in out]
+    # 只扩展表头。末行远端单元格不应让几万条短记录都补齐到同一宽度。
+    if out:
+        out[0][1].extend([""] * (width - len(out[0][1])))
+    return out
+
+
+def _sheet_meta(sheets, rows, qa, limited):
+    meta = {"sheets": sheets, "rows": rows, "qa": qa}
+    if limited:
+        meta.update(limited_sheets=limited, row_limit=EXCEL_MAX_ROWS)
+    return meta
 
 
 def parse_xlsx(path):
-    import openpyxl
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    out, total, qa_sheets, sheets = [], 0, 0, 0
-    try:
-        for ws in wb.worksheets:
+    from .doctext import ExcelValues
+    out, total, qa_sheets, sheets, limited = [], 0, 0, 0, []
+    with ExcelValues(path) as reader:
+        for ws in reader.book.worksheets:
             rows = []
-            for n, r in enumerate(ws.iter_rows(values_only=True), 1):
+            for n, r in enumerate(reader.rows(ws), 1):
                 if n > EXCEL_MAX_ROWS:
+                    limited.append(ws.title)
                     break
                 rows.append((n, r))
             rows = _trim_rows(rows)
@@ -568,9 +637,44 @@ def parse_xlsx(path):
             secs, qa = _table_sections(ws.title, rows, "工作表「%s」" % ws.title)
             qa_sheets += 1 if qa else 0
             out += secs
-    finally:
-        wb.close()
-    return out, {"sheets": sheets, "rows": total, "qa": bool(sheets) and qa_sheets == sheets}
+    return out, _sheet_meta(sheets, total, bool(sheets) and qa_sheets == sheets, limited)
+
+
+def parse_xls(path):
+    """旧格式的 Excel（.xls）：用 xlrd 读，之后和 .xlsx 一样切。"""
+    try:
+        import xlrd
+    except ImportError:
+        raise ParseError("旧格式的 Excel（.xls）要 xlrd 组件才能读；或者另存为 .xlsx")
+    wb = xlrd.open_workbook(path)
+    out, total, qa_sheets, sheets, limited = [], 0, 0, 0, []
+    for sh in wb.sheets():
+        rows = []
+        if sh.nrows > EXCEL_MAX_ROWS:
+            limited.append(sh.name)
+        for r in range(min(sh.nrows, EXCEL_MAX_ROWS)):
+            vals = []
+            for c in range(sh.ncols):
+                cell = sh.cell(r, c)
+                v = cell.value
+                if cell.ctype == 3:
+                    try:
+                        v = xlrd.xldate_as_datetime(v, wb.datemode)
+                    except Exception:
+                        pass
+                elif cell.ctype in (0, 6):
+                    v = None
+                vals.append(v)
+            rows.append((r + 1, tuple(vals)))
+        rows = _trim_rows(rows)
+        if not rows:
+            continue
+        sheets += 1
+        total += max(0, len(rows) - 1)
+        secs, qa = _table_sections(sh.name, rows, "工作表「%s」" % sh.name)
+        qa_sheets += 1 if qa else 0
+        out += secs
+    return out, _sheet_meta(sheets, total, bool(sheets) and qa_sheets == sheets, limited)
 
 
 def parse_csv(path):
@@ -579,17 +683,50 @@ def parse_csv(path):
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;")
     except csv.Error:
         dialect = csv.excel
-    rows = [(i, r) for i, r in enumerate(csv.reader(io.StringIO(text), dialect), 1) if i <= EXCEL_MAX_ROWS]
+    rows, limited = [], []
+    for i, r in enumerate(csv.reader(io.StringIO(text), dialect), 1):
+        if i > EXCEL_MAX_ROWS:
+            limited.append(os.path.basename(path))
+            break
+        rows.append((i, r))
     rows = _trim_rows(rows)
     name = os.path.splitext(os.path.basename(path))[0]
     secs, qa = _table_sections(name, rows, "")
-    return secs, {"sheets": 1, "rows": max(0, len(rows) - 1), "qa": qa}
+    return secs, _sheet_meta(1, max(0, len(rows) - 1), qa, limited)
 
 
 def parse_file(path):
     """一个文件 → {"kind", "meta", "sections", "tokens"}。读不出来抛 ParseError 或底层库的异常。"""
     ext = os.path.splitext(path)[1].lower()
     meta = {}
+    if ext in (".doc", ".rtf", ".odt", ".wps", ".ppt", ".pps", ".odp"):
+        # 旧格式：自己解析，直接读出文字（agent/oldformats.py）；不打开 Office。读不了就说明原因
+        from . import doctext
+        try:
+            doc = doctext.read_old(path)
+        except doctext.DocError as e:
+            raise ParseError(str(e))
+        if doc.kind == "slides":
+            secs = []
+            for label, body in doc.segs:
+                for sec in parse_text(body, markdown=False):
+                    sec["loc"] = label if not sec.get("loc") else "%s · %s" % (label, sec["loc"])
+                    secs.append(sec)
+            meta = {"slides": len(doc.segs)}
+            return {"kind": "slides", "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+        text = doc.text
+        secs = parse_text(text, markdown=True)
+        return {"kind": "text", "meta": {"chars": len(text)}, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+    if ext in HTML_EXT:
+        from . import doctext
+        text = doctext.read_html(path).text
+        secs = parse_text(text, markdown=True)
+        meta = {"chars": len(text)}
+        return {"kind": "text", "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
+    if ext == ".xls":
+        secs, meta = parse_xls(path)
+        kind = "qa" if meta.pop("qa", False) else "sheet"
+        return {"kind": kind, "meta": meta, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
     if ext == ".docx":
         secs, meta = parse_docx(path)
     elif ext == ".pdf":
