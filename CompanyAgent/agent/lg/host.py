@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from .. import context, policy
-from ..loop import (VOID_TEXT, DENIED_TEXT, denied_text, UNKNOWN_TEXT, TERMINAL, Counters, Shutdown, action_for, cancel_pending,
+from ..loop import (VOID_TEXT, DENIED_TEXT, DISABLED_TEXT, denied_text, UNKNOWN_TEXT, TERMINAL, Counters, Shutdown, action_for, cancel_pending,
                     pending_calls, write_result)
 from . import models, tools as lgtools, middleware
 from .kernel import TaskKernel, Abort, ModelUnavailable, LIMIT_ERRORS
@@ -89,7 +89,7 @@ class Host:
                 return obj
             return models.ChatAdapter(obj)
         from ..llm import OpenAIClient
-        return OpenAIClient(self.rt.cfg)
+        return OpenAIClient(self.rt.cfg, self.rt)
 
     # ---------------- 执行中的调用 ----------------
     def set_inflight(self, sid, cid, on):
@@ -126,6 +126,26 @@ class Host:
             except (TypeError, ValueError):
                 self._durability = False
         return {"durability": "sync"} if self._durability else {}
+
+    def drive(self, graph, kernel, inp, cfg):
+        """图的一段执行抵达框架的递归保护线，只有继续取得进展才从同步检查点换段。"""
+        from langgraph.errors import GraphRecursionError
+        from ..persistent import progressed
+        while True:
+            before = kernel.store.last_seq()
+            try:
+                return graph.invoke(inp, cfg, **self.invoke_kwargs(graph))
+            except GraphRecursionError:
+                # 员工指定的模型 / 工具硬上限不能通过重置 run_limit 绕过。
+                if (kernel.budget("sub_agent_steps" if kernel.sub else "max_steps")
+                        or kernel.budget("max_tool_calls") or not progressed(kernel.store, kernel.sid, before)):
+                    raise
+                snap = graph.get_state(cfg)
+                if not snap.next or pending_interrupts(snap):
+                    return
+                kernel.check_flags()
+                kernel.ctx.emit("run_continued", {"reason": "checkpoint"})
+                inp = None
 
     # ---------------- 入口 ----------------
     def run_task(self, sid, lv):
@@ -188,23 +208,35 @@ class Host:
             raise stop
         return report
 
-    def _sub_one(self, ctx, task, detached=False):
-        """跑一个子代理。返回 (status, 结论或没得出结论的说明, 要往上抛的 Abort 或 None)。
-        detached：在干净的上下文里跑（并行扇出时），没有检查点——这时不能带 durability="sync"
-        （LangGraph 在没有检查点时带这个参数会找一个不存在的属性而报错）。"""
+    def _sub_one(self, ctx, task, index=0, prog=None):
+        """子图按子会话单独同步落盘。图与父级隔离，父工具恢复时按原序号重新汇合。"""
+        import contextvars
+        from .. import delegation
         rt, store = self.rt, self.rt.store
-        parent_k = getattr(ctx, "kernel", None)
-        parent = ctx.sid
-        sub = store.add_session(ctx.ws["id"], "子任务：" + task.strip()[:20], kind="sub", parent_id=parent)
+        sub, reason = rt.claim_child(ctx, index, task)
+        if reason:
+            return "stopped", "", Abort(reason)
+        if prog is not None:
+            prog.started(index)
         sid = sub["id"]
-        rt.emit(sid, "user_message", {"text": task})
-        rt.set_status(sid, "running")
+        if sub["status"] == "done":
+            return "done", delegation.last_report(store, sid), None
+
+        def resume():
+            parent = getattr(getattr(ctx, "kernel", None), "ctl", ctx.sid)
+            k = TaskKernel(self, sid, sub=True, ctl=parent, counters=Counters())
+            graph = self.build_graph(k, self.saver())
+            cfg = {"configurable": {"thread_id": sid}, "recursion_limit": RECURSION_LIMIT}
+            snap = graph.get_state(cfg)
+            messages = (snap.values or {}).get("messages")
+            if messages and not snap.next:
+                return     # 最终回复和检查点都已落盘，只差提交结果
+            start = None if messages else {"messages": [HumanMessage(content=task, id="sub-" + sid)]}
+            self.drive(graph, k, start, cfg)
+
         status, reason = "done", None
         try:
-            k = TaskKernel(self, sid, sub=True, ctl=parent_k.ctl if parent_k else parent, counters=Counters())
-            graph = self.build_graph(k, None)
-            graph.invoke({"messages": [HumanMessage(content=task)]}, {"recursion_limit": RECURSION_LIMIT},
-                         **({} if detached else self.invoke_kwargs(graph)))
+            contextvars.Context().run(resume)
         except Abort as e:
             if e.kind == "stop":
                 status, reason = e.status or "paused", e.reason
@@ -224,15 +256,7 @@ class Host:
             else:
                 raise
         rt.set_status(sid, status, reason)
-        last = None
-        for e in reversed(store.events(sid, types=("assistant_message",))):
-            last = e
-            break
-        content = (last["payload"].get("content") or "").strip() if last else ""
-        if status == "done" and content:
-            return "done", content, None
-        why = (store.session(sid)["meta"] or {}).get("reason") or status
-        return "failed", "子代理没有得出结论（%s）。%s" % (why, ("它最后说：" + content) if content else ""), None
+        return delegation.outcome(store, sid, status)
 
     def run_subagents(self, ctx, tasks, n, prog):
         """同时派几个子代理（版本 26）：用 LangGraph 自己的扇出——一张小图，START 用 Send 给每个子任务派一个 child 节点，
@@ -247,9 +271,8 @@ class Host:
 
         def child(arg):
             i, task = arg["i"], arg["task"]
-            prog.started(i)
             try:
-                status, report, stop = self._sub_one(ctx, task, detached=True)
+                status, report, stop = self._sub_one(ctx, task, i, prog)
             except Exception as e:
                 traceback.print_exc()
                 status, report, stop = "failed", "子代理出错了：%s" % e, None
@@ -263,7 +286,7 @@ class Host:
         g.add_conditional_edges(START, route, ["child"])
         g.add_edge("child", END)
         # 在一个干净的上下文里跑：这张小图和里面的子代理都不接主任务那张图的检查点和回调
-        # （子代理本来就不续跑；几个线程同时往主任务的检查点里写也没有必要）
+        # 派工的对应关系在动作账本，各个子图自己保存进度，不复用父图的检查点命名空间。
         import contextvars
         fan = g.compile()
         out = contextvars.Context().run(lambda: fan.invoke({"tasks": list(tasks), "results": []},
@@ -373,24 +396,34 @@ class Runner:
         return ("paused", "内核状态异常")
 
     def first_run(self):
-        """这个任务还没有检查点：新任务，或者旧内核留下的任务。把账本投影成消息作为第一次的输入。"""
+        """图为空也可能是仅恢复了账本。当前轮的计划先按原调用 ID 进入审批，不能当成旧内核的过期请求。"""
         events = self.store.events(self.sid)
-        if not any(e["type"] in context.CHAT_TYPES for e in events):
+        chat = [e for e in events if e["type"] in context.CHAT_TYPES]
+        if not chat:
             return ("idle", None)
-        unfed = self.kernel.unfed()
-        last = None
-        for e in reversed(events):
-            if e["type"] in context.CHAT_TYPES:
-                last = e
-                break
-        if not unfed and last["type"] == "assistant_message" and not last["payload"].get("tool_calls"):
+        last = chat[-1]
+        revision = self.kernel.session()["revision"]
+        if (last["type"] == "assistant_message" and not last["payload"].get("tool_calls")
+                and (not self.kernel.unfed() or
+                     (last["revision"] == revision and last["payload"].get("lg_input_id")))):
             return ("done", None)
-        self.settle_legacy(events)
-        events = self.store.events(self.sid)
-        msgs = [models.from_openai(m) for m in context.project(events)]
-        users = [e["seq"] for e in events if e["type"] == "user_message"]
+        users = [e["seq"] for e in chat if e["type"] == "user_message"]
         if users:
             self.kernel.fed = max(users)
+        plan, pending = pending_calls(chat)
+        if (pending and users and plan["seq"] > self.kernel.fed and plan["revision"] == revision
+                and plan["payload"].get("lg_input_id")):
+            # 重建到该次推理之前。saved_reply 会交回已落盘的提案，依旧走 gate、审批、动作
+            # 查重与结果未知判定。用户改变要求时不进入此分支。严禁直接调用工具或复制授权。
+            prefix = [e for e in events if e["seq"] < plan["seq"]]
+            msgs = [models.from_openai(m) for m in context.project(prefix, for_graph=True)]
+            input_id = plan["payload"]["lg_input_id"]
+            if msgs and (msgs[-1].id == input_id or msgs[-1].type == "tool"):
+                msgs[-1].id = input_id
+                return self.invoke({"messages": msgs, "ledger_user_seq": self.kernel.fed})
+        self.settle_legacy(events)
+        events = self.store.events(self.sid)
+        msgs = [models.from_openai(m) for m in context.project(events, for_graph=True)]
         if not msgs:
             return ("idle", None)
         return self.invoke({"messages": msgs, "ledger_user_seq": self.kernel.fed})
@@ -401,6 +434,9 @@ class Runner:
         _, pend = pending_calls(events)
         for c in pend:
             a = action_for(store, sid, c["id"])
+            if a and a["state"] == "running":
+                from ..tools.office_checkpoint import reconcile
+                a = reconcile(self.kernel.ctx, a, c, reenter=False)
             if a and a["state"] == "running":
                 store.set_action(a["id"], "unknown")
                 store.audit(sid, a, "恢复", "结果未知")
@@ -432,7 +468,7 @@ class Runner:
         if rt.store.session(self.sid)["status"] != "running":
             rt.set_status(self.sid, "running")
         try:
-            self.graph.invoke(inp, self.config, **self.host.invoke_kwargs(self.graph))
+            self.host.drive(self.graph, self.kernel, inp, self.config)
         except Abort as e:
             if e.kind == "shutdown":
                 raise Shutdown()
@@ -502,7 +538,7 @@ class Runner:
                 # 同一批里用户对某个工具点了"以后都允许"：同工具的其他待批准一并放行（删除除外）。
                 # 旧内核逐个处理，后面的那个根本不会问；这里批准请求是一起发出的，所以补上这一步
                 if a is not None and a["state"] == "awaiting" and not policy.always_asks(a["risk"]) \
-                        and store.tool_setting(a["tool"]) == "allow":
+                        and policy.setting_allows(store.tool_setting(a["tool"]), a["risk"]):
                     store.set_action(a["id"], "approved")
                     self.rt.emit(sid, "approval_decided", {"action_id": a["id"], "allow": True, "always": False})
                     a["state"] = "approved"
@@ -517,7 +553,9 @@ class Runner:
                 decisions.append({"type": "approve"})
                 continue
             text = denied_text(a.get("risk")) if a["state"] == "denied" else VOID_TEXT
-            if a["state"] == "denied":
+            if a["state"] == "denied" and (a.get("result") or {}).get("by") == "setting":
+                text = DISABLED_TEXT
+            elif a["state"] == "denied":
                 store.audit(sid, a, "用户拒绝", "未执行")
             elif a["state"] not in TERMINAL:
                 store.set_action(a["id"], "voided")

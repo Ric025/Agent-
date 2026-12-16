@@ -92,6 +92,17 @@ class LGReview(Case):
         self.assertEqual(e.events(s, ("memory",))[0]["payload"]["origin"], "review")
         self.assertGreater(e.rt.store.session(s)["meta"]["reviewed_seq"], 0)
 
+    def test_review_rejects_ephemeral_file_but_allows_format(self):
+        calls = [("memory", {"action": "add", "target": "user", "content": text})
+                 for text in ("习惯核对 daily-06.PDF 的内容", "默认提交 .xlsx 格式")]
+        rv = MockLLM([tc(*calls), {"content": "无"}])
+        e = self.lg_env([], review=rv)
+        sid = e.rt.store.add_session(e.ws["id"], "任务")["id"]
+        e.rt.emit(sid, "user_message", {"text": "以后都交 .xlsx 格式。本次请核对 daily-06.PDF。"})
+        self.assertEqual(e.rt.reviewer.run_once(sid), "done")
+        self.assertEqual([m["text"] for m in mem.entries(e.rt.store, e.ws["id"], "user")],
+                         ["默认提交 .xlsx 格式"])
+
     def test_review_rounds_limited(self):
         many = [tc(("memory", {"action": "add", "target": "user", "content": "第%d条不同的偏好" % i})) for i in range(8)]
         rv = MockLLM(many)

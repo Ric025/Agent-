@@ -28,7 +28,7 @@ import argparse, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.re
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 APP_PARTS = ("agent", "ui", "skills", "docs", "chrome-extension", "examples")      # 程序目录里要带上的文件夹
-APP_FILES = ("site.example.json",)
+APP_FILES = ("site.example.json", "windows-acceptance.bat")
 SKIP_DIRS = {"__pycache__", ".git", ".venv", ".tools", "node_modules", "results", "wheels"}
 SKIP_FILES = {"site.json", "settings.json", "token", ".DS_Store", "mirror.env"}      # 这台电脑自己的东西，不能进安装包
 SKIP_EXT = (".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".log")
@@ -39,7 +39,9 @@ SIGNER = "Python Software Foundation"
 MODULES = ("langchain", "langchain_core", "langgraph", "langgraph.checkpoint.sqlite", "langchain_openai", "langchain_mcp_adapters",
            "httpx", "openpyxl", "docx", "pptx", "pypdf", "numpy", "playwright.sync_api", "chromadb", "langchain_chroma",
            "langchain_classic", "websockets", "pandas", "rapidocr_onnxruntime", "onnxruntime", "cv2", "pypdfium2", "xlrd",
-           "sqlite3", "ssl", "ctypes")
+           "sqlite3", "ssl", "ctypes", "win32gui", "win32com.client", "pythoncom", "comtypes",
+           "win32api", "win32process", "win32job",
+           "uiautomation", "PIL", "PIL.Image")
 LAUNCH = ["-X", "utf8", "-m", "agent"]       # 快捷方式里的启动参数（后面再加 --app）。-X utf8：读写文件默认按 UTF-8
 
 

@@ -536,7 +536,8 @@ class Program(Tmp):
         self.assertEqual(st.get("s"), "failed", read(a.logpath))
         self.assertTrue(st.get("msg"))
         self.assertEqual(st.get("log"), appwin.log_path(self.home))
-        self.assertIn("--app=file://", read(args_log))                      # 窗口是开了的，用户看得到说明
+        # 写失败状态和浏览器子进程记录参数互不等待，并行回归时后者可能稍晚。
+        self.assertTrue(wait_until(lambda: "--app=file://" in read(args_log), 10, 0.1), read(a.logpath))
         self.assertFalse(os.path.exists(os.path.join(self.home, appwin.DIR, appwin.STARTING_FILE)))
         self.assertFalse(os.path.exists(os.path.join(self.home, instance.INSTANCE_FILE)))
 

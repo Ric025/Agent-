@@ -87,13 +87,17 @@ def interrupted_worker(home, kernel, boundary):
 
 
 class QueueCrash(unittest.TestCase):
-    def check_boundary(self, kernel, boundary):
+    def check_boundary(self, kernel, boundary, *, lose_checkpoints=False):
         with tempfile.TemporaryDirectory() as home:
             env = dict(os.environ, COMPANYAGENT_SITE='', TMPDIR=home)
             result = subprocess.run([sys.executable, __file__, 'crash', home, kernel, boundary],
                                     env=env, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 73, result.stderr.decode(errors='replace'))
             sid = Path(home, 'sid').read_text()
+            if lose_checkpoints:
+                # 临时目录中的进程已退出。只保留会话账本，模拟图数据库未随备份恢复。
+                for file in Path(home, 'data').glob('checkpoints.db*'):
+                    file.unlink()
 
             def answer(messages, tools):
                 text = [m['content'] for m in messages if m['role'] == 'user'][-1]
@@ -121,6 +125,8 @@ class QueueCrash(unittest.TestCase):
                 self.assertEqual(replies(), [first] + ['处理 ' + t for t in expected[1:]])
                 self.assertEqual([x['payload']['text'] for x in e.events(sid, ('user_message',))], expected)
                 if boundary == 'assistant_tool':
+                    self.assertTrue(Path(e.root, 'result.txt').is_file(),
+                                    (e.results(sid), e.rt.store.actions(sid), e.mock.calls[0][-1]))
                     self.assertEqual(e.read('result.txt'), '写好')
                     self.assertEqual(e.mock.calls[0][-1]['role'], 'tool')
                     planned = [ev for ev in e.events(sid, ('assistant_message',)) if ev['payload']['tool_calls']]
@@ -159,6 +165,14 @@ class QueueCrash(unittest.TestCase):
     @unittest.skipUnless(HAS_LG, LG_SKIP)
     def test_langgraph_crash_after_tool_plan(self):
         self.check_boundary('langgraph', 'assistant_tool')
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_langgraph_crash_before_graph_keeps_tool_plan_from_ledger(self):
+        self.check_boundary('langgraph', 'assistant_tool', lose_checkpoints=True)
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_langgraph_crash_before_graph_keeps_final_reply_from_ledger(self):
+        self.check_boundary('langgraph', 'assistant', lose_checkpoints=True)
 
     @unittest.skipUnless(HAS_LG, LG_SKIP)
     def test_langgraph_crash_after_reply(self):

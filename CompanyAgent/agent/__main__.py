@@ -107,6 +107,20 @@ def run(a, cfg, splash=False):
         print("提示：没能准备默认文件夹：%s" % e, file=sys.stderr)
     srv = make_server(rt, a.port or cfg.get("port") or 8765)
     url = srv.url()
+    stop = threading.Event()
+
+    def on_signal(*_):
+        stop.set()
+    rt.request_quit = stop.set
+    instance.mark_running(cfg.home, srv.port)
+    # 先登记实例、安装信号处理、启动本地服务，再通知界面可以连接。
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, on_signal)
+            except (ValueError, OSError):
+                pass
+    srv.start()
     print("CompanyAgent 已启动%s。" % ("（演示模式：假模型）" if a.mock else ""))
     # 输出进了日志文件时不把令牌写进去（日志可能会发给管理员看）
     print("在浏览器打开：" + (url.split("?")[0] + "?t=…" if a.quiet else url), flush=True)
@@ -122,20 +136,6 @@ def run(a, cfg, splash=False):
     if not a.quiet:
         print("按 Ctrl+C 退出。", flush=True)
 
-    stop = threading.Event()
-
-    def on_signal(*_):
-        stop.set()
-    rt.request_quit = stop.set          # /api/shutdown 用：下一次启动会先请这一个退出
-    instance.mark_running(cfg.home, srv.port)
-    # SIGHUP：关掉终端窗口时也走正常退出，把浏览器关好
-    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)):
-        if sig is not None:
-            try:
-                signal.signal(sig, on_signal)
-            except (ValueError, OSError):
-                pass
-    srv.start()
     # 界面：--app 时让启动页跳过去（窗口已经开着）；没开成窗口、或者不是 --app，用默认浏览器打开
     if a.app:
         appwin.clear_starting(cfg.home)

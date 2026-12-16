@@ -181,6 +181,16 @@ def endpoint_allowed(ep, cfg):
     return not keep_inside(cfg) or endpoint_inside(ep, cfg)
 
 
+def current_endpoint(ep, cfg):
+    """在发包时核对目标与当前策略。改显示名无需重新选模型，地址、服务或鉴权变化要重选。"""
+    def identity(row):
+        return (str(row.get("base_url") or "").rstrip("/"), row.get("model"), row.get("api_key") or "",
+                row.get("kind", "vllm"), bool(row.get("internal", True)))
+    return (isinstance(ep, dict) and bool(ep.get("model") and ep.get("base_url")) and endpoint_allowed(ep, cfg)
+            and any(isinstance(row, dict) and identity(row) == identity(ep)
+                    for row in cfg.get("endpoints") or []))
+
+
 def check_url(cfg, url, what):
     """这个地址要收到内容（模型、向量、语音、连接器）：在外面而且「资料不外传」开着 → 抛 Blocked。"""
     if keep_inside(cfg) and not is_inside_service(url, inside_hosts(cfg)):

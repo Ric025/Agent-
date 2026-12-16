@@ -57,6 +57,22 @@ class Charts(Case):
         from agent import versions
         self.assertGreaterEqual(len(versions.list_versions(e.ws["path"], "经营.xlsx")), 2)
 
+    def test_chart_obeys_total_slide_cap_and_leaves_existing_deck_unchanged(self):
+        e = self.env([
+            call("write_pptx", {"path": "汇报.pptx", "title": "销售汇报",
+                                "slides": [{"title": "结论", "bullets": ["增长"]}]}),
+            call("pptx_chart", {"path": "汇报.pptx", "title": "收入", "type": "line",
+                                "categories": ["一月"], "series": [{"name": "销售额", "values": [100]}]}),
+            {"content": "已生成两页，无法加图表页。"}
+        ], mode="full")
+        sid = e.start("做个汇报 PPT，含封面最多 2 页。")
+        self.assertTrue(e.rt.wait_idle(sid, 15))
+        results = e.results(sid)
+        self.assertEqual([r["ok"] for r in results], [True, False])
+        self.assertIn("封面", results[1]["content"])
+        self.assertEqual(len(pptx.Presentation(os.path.join(e.root, "汇报.pptx")).slides), 2)
+        self.assertEqual(len(e.events(sid, ("artifact",))), 1)
+
     def test_ppt(self):
         e, res = self.run_script([
             call("write_pptx", {"path": "汇报.pptx", "title": "一季度经营", "slides": [{"title": "概况", "bullets": ["收入增长"]}]}),

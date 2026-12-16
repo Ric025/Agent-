@@ -35,8 +35,15 @@ class LGCompression(Case):
         from agent.lg.kernel import TaskKernel
         fixed = TaskKernel(e.rt.lg, sid).fixed_tokens()
         e.rt.cfg.update({"model": {"context_window": fixed + 9000 + 1024 + 512, "max_output": 512}})
+        queue = e.rt.subscribe()
         e.rt.send_message(sid, "把 a1 到 a6 各读一遍，告诉我哪份金额最大（暗号：蓝鲸）")
         self.assertTrue(e.rt.wait_idle(sid, 30))
+        state["progress"] = []
+        while not queue.empty():
+            ev = queue.get_nowait()
+            if ev and ev["type"] == "compact" and ev["payload"].get("automatic"):
+                state["progress"].append(ev["payload"]["state"])
+        e.rt.unsubscribe(queue)
         self.assertEqual(e.status(sid), "done")
         return e, sid, state
 
@@ -70,6 +77,44 @@ class LGCompression(Case):
         self.assertIn("暗号：蓝鲸", sums[-1]["payload"]["text"])
         self.assertIn("用过的工具：read_file", sums[-1]["payload"]["text"])
 
+    def test_expanded_summary_does_not_inflate_the_next_request(self):
+        e, sid, state = self._big_reads({"content": "复述旧内容" * 3600})
+        sums = e.events(sid, ("summary",))
+        self.assertTrue(sums)
+        self.assertEqual(len(state["inputs"]), len(sums))
+        for event in sums:
+            record = event["payload"]
+            self.assertNotIn("复述旧内容", record["text"])
+            self.assertIn("暗号：蓝鲸", record["text"])
+            self.assertEqual((record["method"], record["reason"]), ("local", "no_gain"))
+            self.assertGreater(record["covered_messages"], 1)
+            self.assertGreater(record["estimated_before"], record["estimated_after"])
+
+    def test_truncated_summary_is_discarded_and_automatic_progress_always_finishes(self):
+        from unittest.mock import patch
+        from agent.lg import models
+        convert = models.result_to_ai
+
+        def truncate(result):
+            ai = convert(result)
+            if result.content == "整理到一半的错误摘要":
+                ai.response_metadata["finish_reason"] = "length"
+            return ai
+
+        with patch.object(models, "result_to_ai", truncate):
+            env, sid, state = self._big_reads({"content": "整理到一半的错误摘要"})
+        summaries = env.events(sid, ("summary",))
+        self.assertTrue(summaries)
+        for event in summaries:
+            self.assertNotIn("整理到一半的错误摘要", event["payload"]["text"])
+            self.assertIn("暗号：蓝鲸", event["payload"]["text"])
+            self.assertEqual(event["payload"]["method"], "local")
+            self.assertEqual(event["payload"]["reason"], "length")
+            self.assertEqual(event["payload"]["attempts"], 2)
+        self.assertEqual(state["progress"], ["started", "done"] * len(summaries))
+        self.assertEqual(len(state["inputs"]), 2 * len(summaries))
+        self.assertFalse(env.events(sid, ("compact",)))
+
     def test_old_page_views_are_counted_as_sent(self):
         """更早的网页结果发给模型时只有一行，数 token 时也按一行数。原来按检查点里的全文数：
         看过四五次网页就以为满了，刚做几步就开始压缩（2026-12-01 用户截图里的"较早的过程已整理成摘要"）。"""
@@ -77,7 +122,9 @@ class LGCompression(Case):
         from agent import pageview
         body = lambda i: "看了页面。\n" + pageview.wrap(["页面：第%d次" % i, "网址：u"], ["- button \"按钮%d\" [ref=e%d]" % (j, j) for j in range(260)])   # noqa: E731
         script = [tc(("browser_look", {}))] * 8 + [{"content": "好"}]
-        e = self.lg_env(script, mode="full", tools={"loop_guard": 0, "lazy": "off"})
+        window = 16384  # 操作网页要求的最小窗口
+        e = self.lg_env(script, mode="full", tools={"loop_guard": 0, "lazy": "off"},
+                        model={"context_window": window, "max_output": 512})
         orig = REGISTRY["browser_look"].handler
         n = {"i": 0}
 
@@ -93,13 +140,10 @@ class LGCompression(Case):
                 self.skipTest("这台电脑上操作网页不可用")
             fixed = TaskKernel(e.rt.lg, sid).fixed_tokens()
             one = context.estimate_text(body(1))
-            window = 16384                                            # 操作网页要求的最小窗口
-            budget = window - 512 - 1024 - fixed                      # 对话部分的预算
-            self.assertLess(one * 2, budget)                          # 装得下一份全文加几行
-            self.assertGreater(one * 8, budget * 1.5)                 # 八份全文远远装不下：按全文数一定会压缩
-            e.rt.cfg.update({"model": {"context_window": window, "max_output": 512}})
-            if not capability.get(e.rt).ok("browser"):
-                self.skipTest("这台电脑上操作网页不可用")
+            # 系统提示包含用户主目录。旧断言假定能放下两份完整页面，实际只发送最新一份。
+            budget = window - 512 - 1024 - fixed
+            self.assertLess(one + 7 * context.estimate_text(pageview.omitted(body(1))), budget)
+            self.assertGreater(one * 8, budget * 1.5)  # 八份全文远远装不下，按全文数一定会压缩
             e.rt.send_message(sid, "看八次")
             self.assertTrue(e.rt.wait_idle(sid, 30))
         finally:
@@ -107,9 +151,16 @@ class LGCompression(Case):
         self.assertEqual(e.status(sid), "done")
         self.assertEqual(n["i"], 8)
         self.assertFalse(e.events(sid, ("summary",)))                 # 八次都看完了，没有压缩
-        last = e.mock.calls[-1]
-        self.assertTrue(any("看八次" in str(m.get("content")) for m in last))
-        self.assertEqual(sum(1 for m in last if m["role"] == "tool" and pageview.DATA_BEGIN in (m["content"] or "")), 1)
+        self.assertEqual(len(e.mock.calls), 9)
+        for i, request in enumerate(e.mock.calls[1:], 1):
+            with self.subTest(page=i):
+                history = [m for m in request if m["role"] != "system"]
+                self.assertLess(context.estimate(history), budget)
+                self.assertTrue(any(m["role"] == "user" and "看八次" in str(m["content"]) for m in history))
+                results = [m["content"] for m in history if m["role"] == "tool"]
+                self.assertEqual(len(results), i)
+                self.assertEqual(results[:-1], [pageview.omitted(body(j)) for j in range(1, i)])
+                self.assertEqual(results[-1], body(i))
 
     def test_compress_when_over_budget(self):
         state = {"n": 0, "summaries": 0}
@@ -200,7 +251,9 @@ class LGTodo(Case):
         e = self.lg_env([tc(("write_todos", {"todos": todos})), {"content": "好"}])
         sid = e.start("对账并写报告")
         self.assertTrue(e.rt.wait_idle(sid, 10))
-        self.assertEqual(e.status(sid), "done")
+        # 能看见计划不代表任务已完成。一项在做、一项待做，不能用“好”直接收尾。
+        self.assertEqual(e.status(sid), "paused")
+        self.assertIn("写报告", str(e.events(sid, ("notice",))))
         ev = e.events(sid, ("todo",))
         self.assertTrue(ev)
         want = [{"text": "看表", "status": "done"}, {"text": "对账", "status": "doing"}, {"text": "写报告", "status": "pending"}]

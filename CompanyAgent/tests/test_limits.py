@@ -23,7 +23,16 @@ class Defaults(unittest.TestCase):
         self.assertEqual((b["max_steps"], b["max_minutes"]), (0, 0))
         self.assertEqual(config_mod.DEFAULTS["browser"]["max_actions"], 0)
         self.assertEqual(b["max_failures"], 4)                               # 连续失败照样停
-        self.assertEqual(b["sub_agent_steps"], 10)                           # 派出去的助手一直有上限
+        self.assertEqual(b["sub_agent_steps"], 0)
+
+    def test_old_default_upgrades_once_and_custom_limits_survive(self):
+        for old, expected in [(10, 0), (3, 3), (40, 40), (0, 0)]:
+            value = {"settings_version": 34, "budgets": {"sub_agent_steps": old}}
+            migrated = config_mod.carry_over(value)
+            self.assertEqual(migrated["budgets"]["sub_agent_steps"], expected)
+            self.assertEqual(value["budgets"]["sub_agent_steps"], old)
+        migrated["budgets"]["sub_agent_steps"] = 10
+        self.assertEqual(config_mod.carry_over(migrated)["budgets"]["sub_agent_steps"], 10)
 
     def test_limit_of(self):
         for v in (0, None, "", "乱写", -5, "0", False, [], {}):
@@ -43,6 +52,46 @@ class Defaults(unittest.TestCase):
 
 class Settings(ApiCase):
     """设置页能改这几个上限；0 是不限。"""
+
+    def test_desktop_and_reconnect_settings_accept_only_documented_fields_and_types(self):
+        for item in (None, 1, {}, {"enabled": "false"}, {"enabled": 1}, {"enabled": True, "driver": "abc"}):
+            self.assertEqual(self.req("POST", "/api/settings", {"desktop": item})[0], 400)
+        for value in (-1, True, None, 2.5, "0", 86401):
+            self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"reconnect_seconds": value}})[0], 400)
+        self.assertEqual(self.e.cfg.get("budgets", "reconnect_seconds"), 120)
+        for switch, value in [(False, 0), (True, 86400)]:
+            self.assertEqual(self.req("POST", "/api/settings", {"desktop": {"enabled": switch},
+                                                                 "budgets": {"reconnect_seconds": value}})[0], 200)
+            self.assertIs(self.e.cfg.get("desktop", "enabled"), switch)
+            self.assertEqual(self.e.cfg.get("budgets", "reconnect_seconds"), value)
+
+    def test_read_strategy_and_tool_parallel_limits_are_independent(self):
+        for strategy, width in (("groups", 1), ("adaptive", 6)):
+            patch = {"subagents": {"strategy": strategy}, "tools": {"max_parallel": width}}
+            self.assertEqual(self.req("POST", "/api/settings", patch)[0], 200)
+            config = self.req("GET", "/api/settings")[1]["config"]
+            self.assertEqual(config["subagents"]["strategy"], strategy)
+            self.assertEqual(config["tools"]["max_parallel"], width)
+            self.assertEqual(config["subagents"]["max_parallel"], 3)
+        for invalid in (True, 0, 11, 3.5, "5", None):
+            self.assertEqual(self.req("POST", "/api/settings", {"tools": {"max_parallel": invalid}})[0], 400)
+            self.assertEqual(self.req("POST", "/api/settings", {"subagents": {"strategy": invalid}})[0], 400)
+
+    def test_delegation_controls_persist_and_invalid_numbers_do_not_override_them(self):
+        st, _ = self.req("POST", "/api/settings", {"subagents": {"auto_split": False, "max_parallel": 2}})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.req("GET", "/api/settings")[1]["config"]["subagents"],
+                         {"auto_split": False, "max_parallel": 2, "max_tasks": 8})
+        for value in ({"auto_split": "on"}, [], {"max_parallel": True}, {"max_parallel": 0},
+                      {"max_parallel": 17}, {"max_tasks": 33}, {"max_tasks": 1.5}, {"unexpected": False}):
+            self.assertEqual(self.req("POST", "/api/settings", {"subagents": value})[0], 400)
+        self.assertEqual(self.e.rt.sub_limits()["max_parallel"], 2)
+        self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"sub_agent_steps": 40}})[0], 200)
+        for bad in (True, False, -1, None, "0", 2.5, 1000001):
+            self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"sub_agent_steps": bad}})[0], 400)
+        self.assertEqual(self.e.cfg.get("budgets", "sub_agent_steps"), 40)
+        self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"sub_agent_steps": 0}})[0], 200)
+        self.assertEqual(self.e.cfg.get("budgets", "sub_agent_steps"), 0)
 
     def test_save_and_validate(self):
         self.req("POST", "/api/settings", {"budgets": {"max_steps": 100}})
@@ -90,6 +139,22 @@ class Mixin:
         s = e.rt.store.session(sid)
         self.assertEqual((s["status"], s["meta"]["reason"]), ("paused", "步数用尽"))
         self.assertEqual(len(e.results(sid)), 5)
+
+    def test_child_past_40_steps_finishes_without_a_resume(self):
+        calls = [tc(("read_file", {"path": "交接/%03d.txt" % n})) for n in range(64)]
+        e = self.make([tc(("spawn_agent", {"task": "逐个核查交接编号"})), *calls,
+                       {"content": "交接单共 64 张"}, {"content": "64 张已核实"}], mode="full",
+                      model={"context_window": 131072})
+        for n in range(64):
+            e.write("交接/%03d.txt" % n, "编号 %05d" % n)
+        sid = e.start("查交接单")
+        self.assertTrue(e.rt.wait_idle(sid, 120))
+        child, = e.rt.store.q("SELECT id,status FROM sessions WHERE parent_id=?", (sid,))
+        self.assertEqual((child["status"], e.status(sid)), ("done", "done"))
+        self.assertEqual(len(e.results(child["id"])), 64)
+        self.assertTrue(all(x["ok"] for x in e.results(child["id"])))
+        self.assertIn("64 张", e.results(sid)[0]["content"])
+        self.assertEqual(len(e.events(sid, ("user_message",))), 1)
 
     def test_spinning_in_place_still_stops(self):
         # 同一个调用翻来覆去做：不靠步数上限，靠"原地转圈"的检测停下来

@@ -6,7 +6,8 @@
 要点按钮、填表、登录、网页靠脚本才显示时才用 browser_open（agent/tools/browser.py，会在对话右边打开网页面板）。"""
 from __future__ import annotations
 import json, re, urllib.request, urllib.parse
-from . import tool, S, I, ToolError
+from . import tool, S, I, A, O, ToolError
+from ..netcancel import web_call
 
 
 def _on(ctx):
@@ -69,7 +70,9 @@ def _fix_fetch(args):
 
 @tool("web_fetch", "读一个网页的正文，只取文字，不开浏览器。长网页用 part 翻段、find 找某句话。要点按钮、登录或读不到时才用 browser_open",
       {"url": S("网址"), "part": I("第几段，从 1 起"), "find": S("在全文里找的文字")},
-      required=["url"], risk=_fetch_risk, enabled=_on, sub_ok=True, display=_fetch_display, fix=_fix_fetch)
+      required=["url"], risk=_fetch_risk, enabled=_on, sub_ok=True, display=_fetch_display, fix=_fix_fetch,
+      output=S(""))
+@web_call
 def web_fetch(ctx, url, part=1, find=None):
     from .. import webread
     a = assess_fetch(ctx, {"url": url})
@@ -92,7 +95,9 @@ def _gh_on(ctx):
 @tool("github_search", "在 GitHub 上找开源项目：按关键词搜仓库，返回名字、简介、星数、语言、许可证、最近更新时间",
       {"query": S("搜索词，用英文关键词。可以带 GitHub 的限定词，例如 language:python、stars:>500"),
        "sort": S("排序：stars 按星数（默认），updated 按最近更新，best 按相关程度", ["stars", "updated", "best"])},
-      required=["query"], risk="external", enabled=_gh_on, sub_ok=True)
+      required=["query"], risk="external", enabled=_gh_on, sub_ok=True,
+      output=S(""))
+@web_call
 def github_search(ctx, query, sort="stars"):
     from .. import skillhub
     _outgoing(lambda eg: eg.check_outgoing(ctx.rt, ctx.sid, query, "搜索词", SEARCH_HINT))
@@ -109,7 +114,9 @@ def _search_on(ctx):
     return bool(ctx.cfg.get("web", "enabled"))
 
 
-@tool("web_search", "联网搜索：只发出搜索词，返回标题、网址和摘要。要看正文用 web_fetch", {"query": S("搜索词")}, risk="external", enabled=_search_on, sub_ok=True)
+@tool("web_search", "联网搜索：只发出搜索词，返回标题、网址和摘要。要看正文用 web_fetch", {"query": S("搜索词")}, risk="external", enabled=_search_on, sub_ok=True,
+      output=O({"results": A("", {"type": "object"})}))
+@web_call
 def web_search(ctx, query):
     from .. import websearch
     _outgoing(lambda eg: eg.check_outgoing(ctx.rt, ctx.sid, query, "搜索词", SEARCH_HINT))

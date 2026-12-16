@@ -10,11 +10,8 @@ from agent.config import Config          # noqa: E402
 from agent.runtime import Runtime        # noqa: E402
 from agent.tools import REGISTRY         # noqa: E402
 
-_EP = (Config().get("endpoints") or [{}])[0]          # 没给参数：用程序设置里的第一个模型（settings.json 或 site.json）
-BASE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else str(_EP.get("base_url") or "")
-MODEL = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else str(_EP.get("model") or "")
+BASE = MODEL = ""
 OUT = os.path.join(HERE, "results")
-os.makedirs(OUT, exist_ok=True)
 try:
     import openpyxl, docx, pptx  # noqa: F401
     OFFICE = True
@@ -208,7 +205,33 @@ def hs_scenarios(rt, root, case, used, exists):
     case("Hspace：有哪些文件", "资料库里有哪些和差旅有关的文件？各讲什么？", which_check, mode="hspace")
 
 
+def audit_office_case(name, root, child_statuses, events):
+    """独立于工具的返回值和旧评分检查成品、每组状态及后台实际写入。"""
+    issues = []
+    if any(status != "done" for status in child_statuses):
+        issues.append("仍有调查子任务未正常交回结果")
+    if name == "做PPT":
+        try:
+            deck = pptx.Presentation(os.path.join(root, "简报", "季度分析.pptx"))
+            count = len(deck.slides)
+            if not 1 <= count <= 5:
+                issues.append("幻灯片实际 %d 页（要求 1 至 5 页）" % count)
+            if any(not slide.shapes for slide in deck.slides):
+                issues.append("演示文稿有空白页")
+        except Exception as exc:
+            issues.append("演示文稿无法打开（%s）" % type(exc).__name__)
+    for event in events:
+        p = event.get("payload") or {}
+        if (name == "后台整理记忆" and event["type"] == "memory" and p.get("origin") == "review"
+                and p.get("target") == "profile" and p.get("op") in ("add", "replace", "update")):
+            issues.append("仅一次员工发言就写入了推断画像")
+        if event["type"] == "notice" and p.get("goal_incomplete"):
+            issues.append("有待核实的交付或未完成的待办")
+    return list(dict.fromkeys(issues))
+
+
 def main():
+    os.makedirs(OUT, exist_ok=True)
     home, root = tempfile.mkdtemp(prefix="ca_e2e_home_"), tempfile.mkdtemp(prefix="ca_e2e_ws_")
     make_workspace(root)
     cfg = Config(home)
@@ -242,6 +265,14 @@ def main():
         try:
             r = run(rt, ws, drv, prompt, timeout, mode=mode, depth=depth)
             ok, why = check(r)
+            r["legacy_passed"] = bool(ok)
+            children = rt.store.q("SELECT status FROM sessions WHERE parent_id=? AND kind='sub'", (r["sid"],))
+            r["child_statuses"] = [child["status"] for child in children]
+            audit = rt.store.events(r["sid"], types=("memory", "notice"))
+            r["audit_failures"] = audit_office_case(name, root, r["child_statuses"], audit)
+            if r["audit_failures"]:
+                ok = False
+                why += " · " + "；".join(r["audit_failures"])
         except Exception as ex:
             r, ok, why = {"status": "error", "final": "", "calls": [], "seconds": 0, "steps": 0, "bad_args": 0,
                           "max_prompt_tokens": 0, "completion_tokens": 0, "types": [], "events": []}, False, "脚本异常：%s" % ex
@@ -427,4 +458,7 @@ def main():
 
 
 if __name__ == "__main__":
+    _EP = (Config().get("endpoints") or [{}])[0]
+    BASE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else str(_EP.get("base_url") or "")
+    MODEL = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else str(_EP.get("model") or "")
     main()

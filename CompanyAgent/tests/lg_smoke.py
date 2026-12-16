@@ -157,8 +157,10 @@ def s04():
     check(ai.tool_calls and ai.tool_calls[0]["name"] == "echo", "没有工具调用：%r" % ai)
     check(mock.calls[0][-1] == {"role": "user", "content": "你好"} or mock.calls[0][-1].get("content") == "你好",
           "假模型收到的消息不对：%r" % mock.calls[0])
-    names = [t["function"]["name"] for t in (model.specs or [])]
+    names = [t["function"]["name"] for t in (bound.specs or [])]
     check(names == ["echo"], "bind_tools 后工具清单不对：%r" % names)
+    check(not model.specs, "绑定工具污染了不带工具的请求")
+    check(not model.bind_tools([]).specs and bound.specs, "不同请求的工具绑定没有隔离")
     ai2 = bound.invoke([HumanMessage(content="再来")])
     check(not ai2.tool_calls and ai2.invalid_tool_calls, "解析失败的参数应该进 invalid_tool_calls：%r" % ai2)
     # 官方文档推荐的写法也试一下：GenericFakeChatModel 子类 + bind_tools 返回 self

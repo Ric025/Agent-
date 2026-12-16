@@ -1,4 +1,7 @@
 # 可选的依赖：一行一个，逐个安装；哪个装不上只少对应的功能，不影响启动。
+pywin32>=308; sys_platform == "win32"         # Windows 原生窗口及 Microsoft Office COM
+uiautomation>=2.0.29,<3; sys_platform == "win32"    # Windows UI Automation，读取与操作控件
+Pillow>=10; sys_platform == "win32"          # 将单个窗口的像素编码为 PNG
 playwright>=1.63; python_version >= "3.10"   # 操作网页（用电脑上已有的 Chrome 或 Edge）
 chromadb                                     # 资料库的向量存进 Chroma（kb.engine=langchain）；装不上时向量存在账本里，照样能用
 langchain-chroma

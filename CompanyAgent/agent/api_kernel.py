@@ -4,7 +4,7 @@
 设置里新加的键用 SETTINGS_EXT / KB_KEYS_EXT 登记校验函数，保存之后要做的事放进 SETTINGS_AFTER。
 
 - GET /api/toolsets：工具分组（设置页展示用，第 3.9 节）
-- 设置 tools：只收 lazy（auto / on / off）和 loop_guard（0 到 10 的整数）
+- 设置 tools：按需加载、重复调用检测，以及同批独立读取的并行数
 - GET /api/templates（换掉原来的）、POST /api/templates、PATCH / DELETE /api/templates/<id>、
   POST /api/templates/render、POST /api/templates/parse（第 6 节；parse 是规格外加的，给"我的模板"实时显示解析结果）"""
 from __future__ import annotations
@@ -33,9 +33,11 @@ def api_toolsets(h, qs):
 def _tools_patch(h, v):
     if not isinstance(v, dict):
         raise HTTPError(400, "tools 应该是对象")
-    bad = [k for k in v if k not in ("lazy", "loop_guard")]
+    bad = [k for k in v if k not in ("lazy", "loop_guard", "max_parallel")]
     if bad:
-        raise HTTPError(400, "tools 在这里只能改 lazy 和 loop_guard：%s" % "、".join(bad))
+        raise HTTPError(400, "tools 在这里只能改 lazy、loop_guard 和 max_parallel：%s" % "、".join(bad))
+    if "max_parallel" in v and (type(v["max_parallel"]) is not int or not 1 <= v["max_parallel"] <= 10):
+        raise HTTPError(400, "tools.max_parallel 应该是 1 到 10 的整数")
     if "lazy" in v and v["lazy"] not in ("auto", "on", "off"):
         raise HTTPError(400, "tools.lazy 只能是 auto、on 或 off")
     if "loop_guard" in v:
@@ -127,7 +129,21 @@ def api_templates_render(h, qs):
             parts.append("；".join("%s %s" % (x["name"], x["why"]) for x in r["invalid"]))
         h.send_json({"error": "。".join(parts), "missing": r["missing"], "invalid": r["invalid"]}, 400)
         return
-    h.send_json({"text": r["text"]})
+    result = {"text": r["text"]}
+    # 模板管理页可以只预览文字。对话里填空时额外返回可附加的真实相对路径。
+    if "workspace_id" in b:
+        from .server import check_files
+        ws = h.ws_from(wid=b["workspace_id"])
+        fields = item.get("params") or tplm.parse(item["prompt"])["params"]
+        paths = []
+        for field in fields:
+            name = field["name"]
+            if field["type"] == "file" and tplm._appears(item["prompt"], name):
+                value = str(values.get(name) or "").strip() or field.get("default")
+                if value:
+                    paths.append(value)
+        result["files"] = check_files(ws, paths, h.rt.cfg.home)
+    h.send_json(result)
 
 
 @route("POST", "/api/templates/parse")

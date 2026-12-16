@@ -94,7 +94,7 @@ def _flat(b):
     """请求体 → [(路径元组, 值)]，粒度和下发设置的叠加一样（对象类的按子键）。"""
     out = []
     for k, v in b.items():
-        if k in shm.DICT_LEAVES or k in ("browser", "kb", "tools", "ui"):
+        if k in shm.DICT_LEAVES or k in ("browser", "desktop", "kb", "tools", "ui"):
             if isinstance(v, dict):
                 out += [((k, sk), x) for sk, x in v.items()]
                 continue

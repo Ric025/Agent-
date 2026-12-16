@@ -171,9 +171,9 @@ def agent_screen_tool(handler=None, *, desktop=False):
     @wraps(handler)
     def guarded(ctx, *args, **kwargs):
         try:
-            with _mgr(ctx).agent_access(None if desktop else ctx.sid):
+            with _mgr(ctx).agent_access(None if desktop else ctx.sid, should_stop=_should_stop(ctx)):
                 return handler(ctx, *args, **kwargs)
-        except bmod.EmployeeControl as exc:
+        except (bmod.EmployeeControl, bmod.Stopped) as exc:
             raise ToolError(str(exc)) from exc
     return guarded
 
@@ -482,7 +482,7 @@ def _words(info):
 def assess_do(ctx, args):
     m = _mgr(ctx)
     try:
-        with m.agent_access(ctx.sid):
+        with m.agent_access(ctx.sid, should_stop=_should_stop(ctx)):
             return _assess_cached(ctx, args, m)
     except bmod.EmployeeControl as exc:
         return {"risk": "none", "refuse": str(exc), "display": _display("员工正在操作网页"), "info": None}
@@ -630,18 +630,15 @@ def _look_variant(ctx, t):
     """看网页截图可用时，browser_look 多一个 image 参数。"""
     if not _vision(ctx):
         return t
-    from . import Tool
     props = dict(t.props)
     props["image"] = {"type": "boolean", "description": "附上截图"}
-    nt = Tool(t.name, t.desc, props, t.required, t.handler, t.risk, t.sub_ok, t.enabled)
-    nt.display = t.display
-    nt.variant = None
-    return nt
+    return t.with_parameters(props)
 
 
 # ---------------- 工具 ----------------
 
-@tool("browser_open", "在对话右边的网页面板里打开网址，返回页面概况。只是查资料用 web_search、web_fetch", {"url": S("网址")}, risk=_risk_open, enabled=_enabled, display=_disp_open)
+@tool("browser_open", "在对话右边的网页面板里打开网址，返回页面概况。只是查资料用 web_search、web_fetch", {"url": S("网址")}, risk=_risk_open, enabled=_enabled, display=_disp_open,
+      output=S(""))
 def browser_open(ctx, url):
     a = assess_open(ctx, {"url": url})
     if a["refuse"]:
@@ -664,7 +661,8 @@ def _open_allowed(ctx, url):
 
 @tool("browser_look", "看当前页面。不带参数返回概况；find 在整页找文字；more 接着往下看",
       {"find": S("要找的文字"), "more": {"type": "boolean", "description": "接着上次往下看"}},
-      required=[], enabled=_enabled, display=_disp_look, variant=_look_variant)
+      required=[], enabled=_enabled, display=_disp_look, variant=_look_variant,
+      output=S(""))
 @agent_screen_tool
 def browser_look(ctx, find=None, more=False, image=False):
     m = _mgr(ctx)
@@ -718,7 +716,8 @@ def _keep_inside(ctx, action, url, text):
 @tool("browser_do", "在页面上做一个动作，返回结果和新的页面概况",
       {"action": S("click、type、select、key、back、upload 之一", list(ACTIONS)), "ref": S("元素编号，如 e13"),
        "text": S("要填的字、选项、按键名或工作区文件路径"), "submit": {"type": "boolean", "description": "这一步是提交"}},
-      required=["action"], risk=_risk_do, display=_disp_do, enabled=_enabled, fix=fix_do)
+      required=["action"], risk=_risk_do, display=_disp_do, enabled=_enabled, fix=fix_do,
+      output=S(""))
 @agent_screen_tool
 def browser_do(ctx, action, ref=None, text=None, submit=False):
     args = {"action": action}
@@ -788,8 +787,12 @@ def browser_do(ctx, action, ref=None, text=None, submit=False):
         from .fs import publish
         try:
             folder = policy.resolve(ctx.root, "下载", write=True)
-            for p in m.save_downloads(r["downloads"], folder, sid=ctx.sid):
-                publish(ctx, p, "从网页下载")
+            for p, digest in m.save_downloads(r["downloads"], folder, sid=ctx.sid, with_hash=True):
+                try:
+                    publish(ctx, p, "从网页下载", expected_hash=digest)
+                except ToolError as e:
+                    notes.append("%s：%s" % (policy.relpath(ctx.root, p), e))
+                    continue
                 notes.append("下载了文件：%s" % policy.relpath(ctx.root, p))
         except Exception as e:
             notes.append("下载没有保存成功：%s" % _short(e))

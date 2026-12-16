@@ -55,7 +55,7 @@ for line in sys.stdin:
         elif name == "fail":
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "后台系统报错：没有权限"}]}})
         elif name == "slow.tool":
-            time.sleep(3)
+            time.sleep(10 if "--stall" in sys.argv else 3)
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "慢"}]}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "没有这个工具"}})

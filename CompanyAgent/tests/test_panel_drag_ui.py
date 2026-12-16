@@ -63,7 +63,7 @@ class PanelDrag(ApiCase):
     env_kw = {"browser": {"view": "panel", "allow_local": True, "allowed_domains": ["127.0.0.1"]}}
 
     @contextmanager
-    def live_panel(self):
+    def live_panel(self, *, reopen=False, fail_first_size=False, mjpeg=False):
         from playwright.sync_api import sync_playwright
 
         allowed, why = bmod.component_ok(self.e.cfg)
@@ -74,24 +74,68 @@ class PanelDrag(ApiCase):
         with patch.dict(PAGES, {"/volume": lambda _: VOLUME_PAGE}), closing(Site()) as site:
             try:
                 self.manager.open(self.sid, site.url("/volume"))
+                if reopen:
+                    # 另一个尺寸的面板刚刚关闭，本机已有可立刻重放的旧画面。
+                    self.manager.watch(self.sid)
+                    try:
+                        old = self.manager.wait_frame(self.sid, 0, 10)
+                        self.assertIsNotNone(old)
+                    finally:
+                        self.manager.unwatch(self.sid)
                 with sync_playwright() as pw:
                     exe, _ = bmod.pick_browser(self.e.cfg)
                     chrome = pw.chromium.launch(executable_path=exe, headless=True)
                     page = chrome.new_page(viewport={"width": 1440, "height": 900})
+                    if mjpeg:
+                        page.add_init_script("window.ReadableStream = undefined")
                     base = "http://127.0.0.1:%d/" % self.srv.port
                     page.route("http*://**", lambda r: r.continue_() if r.request.url.startswith(base) else r.abort())
+                    if fail_first_size:
+                        requests = []
+
+                        def interrupt_once(route):
+                            requests.append("size")
+                            if len(requests) == 1:
+                                route.abort()
+                            else:
+                                route.continue_()
+
+                        page.route(base + "api/browser/size", interrupt_once)
+                        page.on("request", lambda r: requests.append("view")
+                                if r.url.startswith(base + "api/browser/view?") else None)
                     page.goto(self.srv.url() + "#/task/" + self.sid, wait_until="domcontentloaded")
                     toggle = page.locator("#btn-web-toggle")
                     toggle.wait_for(state="visible")
                     if toggle.get_attribute("aria-expanded") != "true":
                         toggle.click()
                     coords = page.wait_for_function(FRAME_POINTS, timeout=15000).json_value()
+                    if fail_first_size:
+                        self.assertEqual(requests[:3], ["size", "size", "view"])
                     yield page, coords
             finally:
                 self.manager.close()
 
     def target(self, expression):
         return self.manager.call(lambda _: self.manager.tab(self.sid).handle["page"].evaluate(expression))
+
+    def test_reopen_uses_new_viewport_from_the_first_frame(self):
+        with self.live_panel(reopen=True) as (page, coords):
+            # 立即按员工看到的首帧点击，旧画面高度不同会点到别处。
+            page.mouse.click(*coords["save"])
+            self.assertTrue(wait_until(lambda: self.target("result.saved === 1"), 3))
+            self.assertEqual(self.target("result.down"), 0)
+
+    def test_retry_size_before_fetching_the_first_frame(self):
+        with self.live_panel(fail_first_size=True) as (page, coords):
+            page.mouse.click(*coords["save"])
+            self.assertTrue(wait_until(lambda: self.target("result.saved === 1"), 3))
+
+    def test_fallback_stream_enables_clicks_on_real_frame(self):
+        with self.live_panel(mjpeg=True, reopen=True) as (page, coords):
+            self.assertTrue(page.locator("#wp-img").evaluate(
+                "e => e.src.includes('/api/browser/view?') && !e.src.includes('mode=frames')"))
+            page.mouse.click(*coords["save"])
+            self.assertTrue(wait_until(lambda: self.target("result.saved === 1"), 3))
 
     def test_drag_slider_then_click_once(self):
         with self.live_panel() as (page, coords):

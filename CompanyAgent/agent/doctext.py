@@ -18,9 +18,15 @@
 need：只要前面这么多字就够了（read_file 分段读时用）。扫描件一页要认一两秒，一百页的合同不用一次认完：
 认到够数就停，Doc.complete = False，接着往后读时再认后面的（认过的有缓存）。"""
 from __future__ import annotations
+import hashlib
 import os, re, shutil, struct, subprocess, sys, tempfile
+import threading
+from collections import OrderedDict
+from contextlib import ExitStack
+from pathlib import Path
+import zipfile
 
-from . import ocr
+from . import cancellation, ocr
 
 TEXT_EXT = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml", ".ini", ".py", ".js", ".sql", ".sh", ".bat",
             ".css", ".ts", ".java", ".c", ".h", ".cpp", ".go", ".rs", ".toml", ".cfg", ".conf", ".properties", ".srt", ".vtt"}
@@ -32,7 +38,7 @@ READABLE = TEXT_EXT | HTML_EXT | IMAGE_EXT | SHEET_EXT | set(OLD_EXT) | {".docx"
 RAW_MARKS = ("#源码", "#raw")
 
 SHEET_MAX_ROWS = 2000
-PAGE_MIN_CHARS = 20          # 一页的文字不到这么多：当它是扫描件，去认图
+PAGE_MIN_CHARS = 20          # 字很少且不能确认只有文字时，还需看图
 IMAGE_MIN = (160, 60)        # 文档里的图片小于这个（图标、分隔线）不认
 DOC_MAX_IMAGES = 40          # 一份文档里最多认这么多张图
 CONVERT_SECONDS = 120
@@ -41,6 +47,25 @@ OCR_NOTE = "文字是识别出来的，可能有个别错字"
 
 class DocError(Exception):
     """预期内的读不了：原因直接给用户看。"""
+
+
+class PageRangeError(DocError):
+    """页码错误与无法解码的文件需分别处理。"""
+
+
+def read_extension(path):
+    """版本目录中的只读副本沿用原格式，不改路径、权限判断或版本命名。"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext[1:2].isdigit():
+        from . import policy, versions
+        p = Path(path)
+        if p.parent.parent.name.casefold() == policy.INTERNAL_DIR and p.parent.name in dict(versions.KINDS):
+            stamp = versions.STAMP.fullmatch(p.name)
+            if stamp:
+                original = Path(stamp["name"]).suffix.lower()
+                if original in {".docx", ".xlsx", ".xlsm", ".pptx", ".pdf"}:
+                    return original
+    return ext
 
 
 class Doc:
@@ -69,22 +94,25 @@ def split_page(path):
 VIEW_SPAN = 50              # #3-60 这样的范围一次最多认这么多个
 
 
-def split_view(path):
+def split_view(path, *, full_span=False):
     """路径后面带"看哪几页／哪几张图"的（版本 34）：
         合同.pdf#3        → (合同.pdf, "page", [3])
         合同.pdf#3-6      → (合同.pdf, "page", [3, 4, 5, 6])
         方案.docx#图2     → (方案.docx, "pic", [2])
         汇报.pptx#图2-5   → (汇报.pptx, "pic", [2, 3, 4, 5])
     没有返回 (路径, None, [])。"""
-    m = re.match(r"^(.*\.[A-Za-z0-9]{2,5})#(图|pic|img)?(?:p|第)?(\d{1,5})(?:\s*(?:-|–|—|~|至|到)\s*第?(\d{1,5}))?(?:页|张)?$",
+    m = re.match(r"^(.*\.[A-Za-z0-9]{2,5}(?:\.\d{8}-\d{6})?)#(图|pic|img)?(?:p|第)?(\d{1,5})(?:\s*(?:-|–|—|~|至|到)\s*第?(\d{1,5}))?(?:页|张)?$",
                  path or "", re.I)
-    if not m:
+    # 有时间戳的文件名只在应用自己的版本目录里按原扩展名解释。
+    if not m or len(read_extension(m[1])) > 6:
         return path, None, []
     a = int(m.group(3))
     b = int(m.group(4)) if m.group(4) else a
     if b < a:
         a, b = b, a
-    return m.group(1), ("pic" if m.group(2) else "page"), list(range(a, min(b, a + VIEW_SPAN - 1) + 1))
+    span = range(a, b + 1)
+    # 需要续读的工具只对 range 切片，既不展开所有页也不截掉最后一个页码。
+    return m.group(1), ("pic" if m.group(2) else "page"), span if full_span else list(span[:VIEW_SPAN])
 
 
 VIEW_MAX_SIDE = 1600        # 给模型看的图最长边：再大模型也是缩小了看，只是多占上下文
@@ -96,10 +124,11 @@ def view_url(img):
     import base64, io
     try:
         from PIL import Image
-        if isinstance(img, (bytes, bytearray)):
-            im = Image.open(io.BytesIO(bytes(img)))
-        elif isinstance(img, str):
-            im = Image.open(img)
+        if isinstance(img, (bytes, bytearray, str, os.PathLike)):
+            src = io.BytesIO(bytes(img)) if isinstance(img, (bytes, bytearray)) else img
+            # GIF、多帧 TIFF 即使解码首帧也会占用原文件。只关闭本函数打开的文件。
+            with Image.open(src) as original:
+                im = original.copy()
         else:
             im = img
         if im.mode in ("RGBA", "LA", "P"):
@@ -120,65 +149,198 @@ def view_url(img):
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def pdf_page_view(path, number):
-    """PDF 的第 number 页（从 1 数）→ (这一页的文字, 给模型看的图的 data URL 或 None, 总页数)。"""
+def image_pages_view(path, nums, limit, *, images, recognize):
+    """多页 TIFF 和动图按实际帧号取本批，后续页不解码、不写到原目录。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as source:
+            total = getattr(source, "n_frames", 1)
+            selected = nums or range(1, total + 1)
+            if not 1 <= selected[0] <= total:
+                raise PageRangeError("该图片共 %d 页，没有第 %d 页。" % (total, selected[0]))
+            end = min(selected[-1], total)
+            result = []
+            for n in range(selected[0], min(end + 1, selected[0] + limit)):
+                cancellation.checkpoint()
+                source.seek(n - 1)
+                frame = source.copy()
+                text = ""
+                if recognize:
+                    try:
+                        text = ocr.image_text(path) if total == 1 else ocr.frame_text(path, n, frame)
+                    except ocr.OcrError as exc:
+                        if not images:
+                            raise DocError("这是一张图片，里面的字读不出来：%s。" % exc)
+                result.append((n, text, view_url(frame) if images else None))
+            return result, total, range(result[-1][0] + 1, end + 1)
+    except (DocError, cancellation.Cancelled):
+        raise
+    except Exception as exc:
+        raise DocError("这张图片打不开（%s）。" % type(exc).__name__)
+
+
+def _pdf_reader(path):
     try:
         import pypdf
+    except ImportError:
+        raise DocError("读 PDF 文件要 pypdf 组件，这台电脑上没有装。")
+    try:
         rd = pypdf.PdfReader(path)
         if rd.is_encrypted and not rd.decrypt(""):
-            raise DocError("这份 PDF 加了密码，读不了。")
-        total = len(rd.pages)
+            raise DocError("这份 PDF 加了密码，读不了。请先去掉密码，或者把内容另存一份。")
+        return rd, len(rd.pages)
     except DocError:
         raise
     except Exception as e:
         raise DocError("这份 PDF 打不开（%s）。" % type(e).__name__)
-    if not 1 <= number <= total:
-        raise DocError("这份 PDF 只有 %d 页，没有第 %d 页。" % (total, number))
-    page = rd.pages[number - 1]
+
+
+def _pdf_text(page):
     try:
-        text = (page.extract_text() or "").strip()
+        return (page.extract_text() or "").strip()
     except Exception:
-        text = ""
-    img = ocr.render_pdf_page(path, number - 1)
-    if img is None:
-        img = ocr._largest_image(page)
-    return text, (view_url(img) if img is not None else None), total
+        return ""
 
 
-def pdf_pages_view(path, numbers, images=True):
-    """PDF 的几页（页码从 1 数）→ ([(页码, 这一页的文字, 图的 data URL 或 None)], 总页数)。只打开一次文件。
-    页码超出范围的那几个不给；一个都不在范围里抛 DocError。images=False 不画图（模型看不了图时省事）。"""
+_TEXT_ONLY_OPS = frozenset(b"""BT ET Tf Td TD Tm T* Tj TJ ' " TL Tc Tw Tz Ts
+                              q Q cm rg RG g G k K""".split())
+
+
+def _needs_ocr(text, page):
+    short = re.sub(r"\s", "", text)
+    if len(short) >= PAGE_MIN_CHARS:
+        return False
+    # 只对含可选数字且内容流仅有文字的短页省去转图。短水印、空页和解析异常仍看原页。
+    if "\ufffd" in short or not any(c.isdecimal() for c in short):
+        return True
     try:
-        import pypdf
-        rd = pypdf.PdfReader(path)
-        if rd.is_encrypted and not rd.decrypt(""):
-            raise DocError("这份 PDF 加了密码，读不了。")
-        total = len(rd.pages)
-    except DocError:
-        raise
-    except Exception as e:
-        raise DocError("这份 PDF 打不开（%s）。" % type(e).__name__)
+        if page.get("/Annots"):
+            return True
+        ops = page.get_contents().operations
+        return not ops or any(op not in _TEXT_ONLY_OPS for _, op in ops)
+    except Exception:
+        return True
+
+
+def _pdf_layout(page):
+    """带可选页眉的整页扫描图，不能仅凭字数判为文字页。按实际绘制面积跳过小标志。"""
+    large = False
+    try:
+        if "/Resources" not in page or "/XObject" not in page["/Resources"]:
+            return _pdf_text(page), False
+        objects = page["/Resources"]["/XObject"]
+        area = float(page.cropbox.width) * float(page.cropbox.height)
+
+        def inspect(op, args, matrix, _tm):
+            nonlocal large
+            if op != b"Do" or large or not args or args[0] not in objects:
+                return
+            a, b, c, d = matrix[:4]
+            # PDF 把图片绘在单位方块内，矩阵行列式的绝对值是变换后面积，含旋转。
+            if 0 < area * .35 <= abs(a * d - b * c):
+                large = objects[args[0]].get("/Subtype") == "/Image"
+
+        text = (page.extract_text(visitor_operand_before=inspect) or "").strip()
+        return text, large and len(re.sub(r"\s", "", text)) < 512
+    except Exception:
+        return _pdf_text(page), False
+
+
+def pdf_content(path, index, page, text=None, image=None, *, recognize=True, large=False):
+    """正文、指定页、资料库用同一规则。→ (文字, 是否采用了识别结果, 缺字原因)。"""
+    if text is None:
+        text, large = _pdf_layout(page)
+    if not large and not _needs_ocr(text, page):
+        return text, False, ""
+    if not recognize:
+        return text, False, "本次只读取原文和可用图像，未做本机文字识别"
+    try:
+        seen = ocr.pdf_page_text(path, index, page, image=image).strip()
+    except ocr.OcrError as e:
+        return text, False, str(e)
+    if large and text and seen and seen not in text:
+        return (seen if text in seen else text + "\n" + seen), True, ""
+    if len(seen) > len(text):
+        return seen, True, ""
+    if large and text:
+        return text, False, "仅取得页面文字，无法确认图中正文"
+    return text, False, "" if seen else "本机文字识别没有认出字"
+
+
+def _pdf_picture(path, index, page):
+    img = ocr.pdf_image(path, index, page)
+    if img is not None:
+        try:
+            return img, view_url(img)
+        except DocError:
+            pass
+    return img, None
+
+
+def _pdf_notes(scanned, unread, why, partial=()):
+    notes = []
+    if scanned:
+        notes.append("第 %s 页是扫描件，%s" % (ranges(scanned), OCR_NOTE))
+    if unread:
+        notes.append("第 %s 页没有文字（多半是扫描件），读不出来：%s" % (ranges(unread), why))
+    if partial:
+        notes.append("第 %s 页有大幅图片，仅返回可选文字，图中正文读不出来，请用能看图的模型核对" % ranges(partial))
+    return notes
+
+
+def preview_page(path, number, *, recognize=False):
+    """员工手动看这一页。只有完整渲染的 PDF 才能标为原页，不能用页里最大的图片代替。"""
+    if read_extension(path) != ".pdf":
+        rows, total, _ = image_pages_view(path, [number], 1, images=True, recognize=recognize)
+        _, text, picture = rows[0]
+        note = ("本页文字来自本机识别，请对照原图" if text else "本机没有识别出文字，请查看原图") if recognize else ""
+        return text, picture, total, note, True
+    reader, total = _pdf_reader(path)
+    if not 1 <= number <= total:
+        raise PageRangeError("这份 PDF 共 %d 页，没有第 %d 页。" % (total, number))
+    page = reader.pages[number - 1]
+    text, large = _pdf_layout(page)
+    can_recognize = large or _needs_ocr(text, page)
+    img = ocr.render_pdf_page(path, number - 1)
+    notes = []
+    if img is None:
+        notes.append("本机无法绘制这一页，请下载原件核对")
+    if recognize and can_recognize:
+        text, used, error = pdf_content(path, number - 1, page, text, img, large=large)
+        notes.append("包含本机识别的文字，请对照原页" if used else error or "未识别出更多文字")
+    elif large and text:
+        notes.append("仅提取可选文字，图片内容请对照原页")
+    return text, view_url(img) if img is not None else "", total, "。".join(notes), can_recognize
+
+
+def pdf_page_view(path, number):
+    pages, total = pdf_pages_view(path, [number])
+    return pages[0][1], pages[0][2], total
+
+
+def pdf_pages_view(path, numbers, images=True, notes=None, *, recognize=True):
+    """从 1 数。即使没有视觉模型，指定页也照常认字；带图时只渲染一次。"""
+    rd, total = _pdf_reader(path)
     want = [n for n in numbers if 1 <= n <= total]
     if not want:
         raise DocError("这份 PDF 只有 %d 页，没有第 %s 页。" % (total, ranges(list(numbers)) or "?"))
-    out = []
+    out, scanned, unread, partial, why = [], [], [], [], ""
     for n in want:
+        cancellation.checkpoint()
         page = rd.pages[n - 1]
-        try:
-            text = (page.extract_text() or "").strip()
-        except Exception:
-            text = ""
-        url = None
-        if images:
-            img = ocr.render_pdf_page(path, n - 1)
-            if img is None:
-                img = ocr._largest_image(page)
-            if img is not None:
-                try:
-                    url = view_url(img)
-                except DocError:
-                    url = None
+        img, url = _pdf_picture(path, n - 1, page) if images else (None, None)
+        text, large = _pdf_layout(page)
+        text, used, err = pdf_content(path, n - 1, page, text, img, recognize=recognize, large=large)
+        if used:
+            scanned.append(n)
+        elif large and text and not url:
+            partial.append(n)
+        elif not text and not url:
+            unread.append(n)
+            why = err
         out.append((n, text, url))
+    if notes is not None:
+        notes.extend(_pdf_notes(scanned, unread, why, partial))
     return out, total
 
 
@@ -202,13 +364,50 @@ def ranges(nums):
     return "、".join(str(a) if a == b else "%d–%d" % (a, b) for a, b in out)
 
 
+def _encodings(start):
+    if start.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ("utf-16",)
+    return ("utf-8-sig", "gb18030")
+
+
 def _decode(raw):
-    for enc in ("utf-8-sig", "gb18030"):
+    for enc in _encodings(raw):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", "replace")
+
+
+def number_boundary(text, start, stop):
+    """分批时避免把一串数字从中间切开。超长数字串和极小预算仍确保向前推进。"""
+    if not (start < stop < len(text) and text[stop].isdecimal()):
+        return stop
+    prev = stop
+    while prev > start and stop - prev < 32 and text[prev - 1].isdecimal():
+        prev -= 1
+    if prev <= start or stop - prev >= 32:
+        return stop
+    return prev
+
+
+def text_slice(path, offset, limit):
+    """大日志按字符而非字节翻页。跳过前文只保留一个小块，保留 Windows 换行符。"""
+    with open(path, "rb") as f:
+        encs = _encodings(f.read(2))
+    for enc in (*encs, None):
+        try:
+            with open(path, encoding=enc or "utf-8", errors="strict" if enc else "replace", newline="") as f:
+                skipped = 0
+                while skipped < offset:
+                    piece = f.read(min(65536, offset - skipped))
+                    if not piece:
+                        return "", skipped
+                    skipped += len(piece)
+                chunk = f.read(limit + 1)
+                return chunk[:number_boundary(chunk, 0, limit)], None if len(chunk) > limit else skipped + len(chunk)
+        except UnicodeDecodeError:
+            continue
 
 
 def _cell(v):
@@ -231,8 +430,9 @@ def md_table(rows):
 class _Pictures:
     """一份文档里的图片：够大的才认，最多认 DOC_MAX_IMAGES 张，同一张图只认一次。"""
 
-    def __init__(self, path):
+    def __init__(self, path, recognize=True):
         self.path, self.count, self.skipped, self.seen, self.failed = path, 0, 0, {}, ""
+        self.recognize = recognize
         self.blobs = []         # 够大的、没重复的图，按在文档里出现的先后（版本 34：能看图的模型直接看，编号从 1 数）
 
     def mark(self, blob):
@@ -249,7 +449,6 @@ class _Pictures:
         """→ (编号, 认出来的字)。太小的、出现过的：(None, "")。"""
         if not blob:
             return None, ""
-        import hashlib
         key = hashlib.sha1(blob).hexdigest()[:20]
         if key in self.seen:
             return None, ""                         # 同一张图（页眉的标志、重复的截图）出现过了
@@ -258,23 +457,19 @@ class _Pictures:
         if w < IMAGE_MIN[0] or h < IMAGE_MIN[1]:
             return None, ""
         self.blobs.append(blob)
-        return len(self.blobs), self._read(key, blob)
+        return len(self.blobs), self._read(blob) if self.recognize else ""
 
-    def _read(self, key, blob):
-        hit = ocr.cached(self.path, "blob:" + key)
-        if hit is not None:
-            return hit
-        if not ocr.available():
-            self.skipped += 1
-            self.failed = ocr.why_not()
-            return ""
-        if self.count >= DOC_MAX_IMAGES:
+    def _read(self, blob):
+        # 命中缓存也占一个编号，保证同一份文档冷读和续读时的字符位置一致。
+        if len(self.blobs) > DOC_MAX_IMAGES:
             self.skipped += 1
             self.failed = "图片太多，只认了前 %d 张" % DOC_MAX_IMAGES
             return ""
-        self.count += 1
         try:
-            return ocr.remember(self.path, "blob:" + key, ocr.recognize(blob))
+            text = ocr.embedded_text(self.path, blob)
+            if text:
+                self.count += 1
+            return text
         except ocr.OcrError as e:
             self.skipped += 1
             self.failed = str(e)
@@ -291,12 +486,56 @@ class _Pictures:
 
 # ---------------- Word ----------------
 
-def _docx_blobs(p, d):
+def _docx_text(p):
+    """段落正文（python-docx 的 Paragraph.text 会遗漏嵌在内容控件里的 run）。"""
+    from docx.oxml.ns import qn
+    from docx.text.run import Run
+    from .docparse import _word_children
+
+    def runs(element):
+        for child in _word_children(element):
+            if child.tag == qn("w:r"):
+                yield Run(child, p).text
+            elif child.tag in (qn("w:hyperlink"), qn("w:fldSimple")):
+                yield from runs(child)
+    return "".join(runs(p._p)).strip()
+
+
+def _docx_rows(table, read_picture):
+    """聊天和资料库共用。按内容顺序展开嵌套表格，两个相邻的同值单元格仍然是两列。"""
+    from docx.oxml.ns import qn
+    from docx.table import Table, _Cell
+    from .docparse import _word_blocks, _word_children
+    # row.cells 按视觉网格补齐合并格，且跳过包在内容控件内的行和格。按 XML 实体读一次。
+    for row in _word_children(table._tbl):
+        if row.tag != qn("w:tr"):
+            continue
+        cancellation.checkpoint()
+        cells = []
+        for node in _word_children(row):
+            if node.tag != qn("w:tc"):
+                continue
+            cell = _Cell(node, table)
+            parts = []
+            for item in _word_blocks(cell._tc, cell):
+                if isinstance(item, Table):
+                    parts.extend(" | ".join(r) for r in _docx_rows(item, read_picture))
+                    continue
+                text = _docx_text(item)
+                parts.append(text)
+                parts.extend(s for s in _docx_boxes(item) if s != text)
+                parts.extend(read_picture(blob) for blob in _docx_blobs(item))
+            cells.append(" ".join(filter(None, parts)))
+        if any(cells):
+            yield cells
+
+
+def _docx_blobs(p):
     """这一段里嵌的图片（字节）。"""
     out = []
     try:
-        for rid in p._p.xpath(".//a:blip/@r:embed"):
-            part = d.part.related_parts.get(rid)
+        for rid in p._p.xpath(".//a:blip[not(ancestor::w:del or ancestor::w:moveFrom)]/@r:embed"):
+            part = p.part.related_parts.get(rid)     # 页眉、页脚和正文的关系编号相互独立
             if part is not None:
                 out.append(part.blob)
     except Exception:
@@ -308,7 +547,7 @@ def _docx_boxes(p):
     """这一段里文本框的字（正文段落的 text 里不包含它们）。同一个文本框在文件里会存两份（新旧两种写法），去重。"""
     out = []
     try:
-        for tp in p._p.xpath(".//w:txbxContent//w:p"):
+        for tp in p._p.xpath(".//w:txbxContent//w:p[not(ancestor::w:del or ancestor::w:moveFrom)]"):
             t = "".join(x.text or "" for x in tp.xpath(".//w:t")).strip()
             if t and t not in out:
                 out.append(t)
@@ -317,7 +556,7 @@ def _docx_boxes(p):
     return out
 
 
-def read_docx(path):
+def read_docx(path, *, recognize=True, blocks=None):
     try:
         import docx
     except ImportError:
@@ -328,38 +567,41 @@ def read_docx(path):
         d = docx.Document(path)
     except Exception as e:
         raise DocError("这份 Word 文件打不开（%s）。如果它其实是旧格式改的后缀，请用 Word 另存为 .docx。" % type(e).__name__)
-    pics = _Pictures(path)
+    pics = _Pictures(path, recognize)
     out = []
-    for block in docparse._iter_docx_blocks(d):
+    for prefix, block in docparse._iter_docx_blocks(d):
+        cancellation.checkpoint()
         if isinstance(block, Table):
-            rows = []
-            for r in block.rows:
-                cells, seen = [], set()
-                for c in r.cells:
-                    if id(c._tc) in seen:          # 合并过的格子会重复出现
-                        continue
-                    seen.add(id(c._tc))
-                    cells.append(c.text.strip())
-                if any(cells):
-                    rows.append(cells)
+            rows = list(_docx_rows(block, pics.mark))
             if rows:
-                out.append(md_table(rows))
+                out.append((prefix + "\n" if prefix else "") + md_table(rows))
+                if blocks is not None:
+                    if prefix:
+                        blocks.append({"text": prefix})
+                    blocks.append({"table": rows})
             continue
-        t = block.text.strip()
+        t = _docx_text(block)
         if t:
             level = None
             try:
                 level = docparse.style_rank(block.style.name) or docparse._outline_level(block)
             except Exception:
                 level = None
-            out.append(("#" * min(level, 6) + " " + t) if level else t)
+            heading = "#" * min(level, 6) + " " if level and not prefix else ""
+            out.append(prefix + heading + t)
+            if blocks is not None:
+                blocks.append({"text": prefix + t, "level": len(heading.strip())})
         for b in _docx_boxes(block):
             if b != t:
                 out.append(b)
-        for blob in _docx_blobs(block, d):
+                if blocks is not None:
+                    blocks.append({"text": b})
+        for blob in _docx_blobs(block):
             it = pics.mark(blob)
             if it:
                 out.append(it)
+                if blocks is not None:
+                    blocks.append({"text": it})
     doc = Doc([("", "\n\n".join(out))], pics.notes(), kind="docx")
     doc.pictures = pics.blobs
     return doc
@@ -404,7 +646,7 @@ def slide_text(sl, pics=None):
     return title, "\n".join(body).strip()
 
 
-def read_pptx(path):
+def read_pptx(path, *, recognize=True):
     try:
         import pptx
     except ImportError:
@@ -413,9 +655,10 @@ def read_pptx(path):
         prs = pptx.Presentation(path)
     except Exception as e:
         raise DocError("这份 PPT 打不开（%s）。" % type(e).__name__)
-    pics = _Pictures(path)
+    pics = _Pictures(path, recognize)
     segs = []
     for i, sl in enumerate(prs.slides):
+        cancellation.checkpoint()
         _, text = slide_text(sl, pics)
         segs.append(("第%d张" % (i + 1), text))
     doc = Doc(segs, pics.notes(), kind="pptx")
@@ -425,48 +668,127 @@ def read_pptx(path):
 
 # ---------------- Excel ----------------
 
-def read_xlsx(path):
-    try:
+class UnverifiedCell(str):
+    """表格中没有可靠结果的单元格。保留可读原文，和碰巧同名的正常文字区分。"""
+
+
+class ExcelValues:
+    """只读工作簿。仅遇到公式时打开数值缓存，不运行公式，不写回原文件。"""
+
+    CACHE_NOTE = "公式值来自文件中的缓存，未重新计算。"
+
+    def __init__(self, path):
+        self.path = path
+        self.cache = None
+        self.uncached = 0
+        self.cached = 0
+        self.resources = ExitStack()
+
+    def _open(self, data_only):
         import openpyxl
+        source = self.path
+        # openpyxl 会拒绝有时间戳的后缀。只对已有版本使用文件对象，两个视图各自持有句柄。
+        if read_extension(source) in (".xlsx", ".xlsm") and not str(source).lower().endswith((".xlsx", ".xlsm")):
+            source = self.resources.enter_context(open(source, "rb"))
+        book = openpyxl.load_workbook(source, read_only=True, data_only=data_only)
+        self.resources.callback(book.close)
+        return book
+
+    def __enter__(self):
+        try:
+            self.book = self._open(False)
+        except BaseException:
+            self.resources.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.resources.close()
+
+    def rows(self, ws, *, formulas_by_cell=None):
+        ws.reset_dimensions()  # 部分导出工具把整张表误标为 A1:A1
+        cached_rows, scanned = None, 0
+        for n, row in enumerate(ws.iter_rows(), 1):
+            cancellation.checkpoint()
+            values = [UnverifiedCell(c.value) if c.data_type == "e" else c.value for c in row]
+            formulas = [j for j, c in enumerate(row) if c.data_type == "f"]
+            if formulas:
+                if cached_rows is None:
+                    if self.cache is None:
+                        self.cache = self._open(True)
+                    sheet = self.cache[ws.title]
+                    sheet.reset_dimensions()
+                    cached_rows = sheet.iter_rows()
+                while scanned < n:
+                    cancellation.checkpoint()
+                    cached = next(cached_rows, ())
+                    scanned += 1
+                for j in formulas:
+                    formula = values[j]
+                    raw = formula if isinstance(formula, str) else getattr(formula, "text", "")
+                    if formulas_by_cell is not None:
+                        formulas_by_cell[n - 1, j] = raw or "公式原文不可用"
+                    if j < len(cached) and cached[j].value is not None:
+                        cell = cached[j]
+                        self.cached += 1
+                        values[j] = UnverifiedCell(cell.value) if cell.data_type == "e" else cell.value  # 包括 0 和 False
+                    else:
+                        self.uncached += 1
+                        values[j] = UnverifiedCell("〔未计算公式〕" + (raw or "结果未缓存"))
+            yield values
+
+
+def read_xlsx(path, *, grid_limit=0):
+    segs, limited = [], []
+    # 只为预览保留真实单元格边界。不能从制表符、换行符猜测行列。
+    sheets, remaining = [], grid_limit
+    try:
+        with ExcelValues(path) as reader:
+            for ws in reader.book.worksheets:
+                lines = []
+                if grid_limit and len(sheets) < 64:
+                    grid = {"name": ws.title, "rows": [], "limited": False}
+                    sheets.append(grid)
+                else:
+                    grid = None
+                for n, row in enumerate(reader.rows(ws)):
+                    if n >= SHEET_MAX_ROWS:
+                        limited.append(ws.title)
+                        if grid is not None:
+                            grid["limited"] = True
+                        lines.append("……（只读取了前 %d 行）" % SHEET_MAX_ROWS)
+                        break
+                    cells = [_cell(c) for c in row]
+                    if any(cells):
+                        lines.append("\t".join(cells))
+                        if grid is not None:
+                            shown = [v if isinstance(v, str) else cells[j] for j, v in enumerate(row[:20])]
+                            cost = sum(len(c) + 1 for c in shown)
+                            if cost > remaining or n >= 100:
+                                grid["limited"] = True
+                                grid = None
+                            else:
+                                remaining -= cost
+                                grid["limited"] |= any(cells[20:])
+                                grid["rows"].append({"number": n + 1, "cells": shown})
+                segs.append(("工作表 %s" % ws.title, "\n".join(lines)))
     except ImportError:
         raise DocError("读 Excel 文件要 openpyxl 组件，这台电脑上没有装。")
-    try:
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except cancellation.Cancelled:
+        raise
     except Exception as e:
         raise DocError("这份 Excel 打不开（%s）。" % type(e).__name__)
-    fb = None
-    try:
-        fb = openpyxl.load_workbook(path, read_only=True, data_only=False)     # 同一份文件再开一次，取公式
-    except Exception:
-        fb = None
-    segs, formulas = [], 0
-    try:
-        for ws in wb.worksheets:
-            frows = None
-            if fb is not None and ws.title in fb.sheetnames:
-                frows = fb[ws.title].iter_rows(values_only=True)
-            lines = []
-            for n, row in enumerate(ws.iter_rows(values_only=True)):
-                frow = next(frows, None) if frows is not None else None
-                if n >= SHEET_MAX_ROWS:
-                    lines.append("……（只读取了前 %d 行）" % SHEET_MAX_ROWS)
-                    break
-                cells = []
-                for j, c in enumerate(row):
-                    if c is None and frow is not None and j < len(frow) and isinstance(frow[j], str) and frow[j].startswith("="):
-                        cells.append(frow[j])           # 这个公式没有算过的结果（文件不是用 Excel 存的）：显示公式本身
-                        formulas += 1
-                    else:
-                        cells.append(_cell(c))
-                if any(cells):
-                    lines.append("\t".join(cells))
-            segs.append(("工作表 %s" % ws.title, "\n".join(lines)))
-    finally:
-        wb.close()
-        if fb is not None:
-            fb.close()
-    notes = ["有 %d 个格子是没算过的公式，显示的是公式本身" % formulas] if formulas else []
-    return Doc(segs, notes, kind="xlsx")
+    notes = ["有 %d 个格子是没算过的公式，显示的是公式本身" % reader.uncached] if reader.uncached else []
+    if reader.cached:
+        notes.append(reader.CACHE_NOTE)
+    doc = Doc(segs, notes, kind="xlsx")
+    doc.limited_sheets = limited
+    if grid_limit:
+        doc.sheets = sheets
+        doc.complete = not limited
+        if len(sheets) < len(segs):
+            doc.notes.append("表格视图最多列出前 64 张工作表")
+    return doc
 
 
 def read_xls(path):
@@ -482,6 +804,7 @@ def read_xls(path):
     for sh in wb.sheets():
         lines = []
         for r in range(sh.nrows):
+            cancellation.checkpoint()
             if r >= SHEET_MAX_ROWS:
                 lines.append("……（只读取了前 %d 行）" % SHEET_MAX_ROWS)
                 break
@@ -502,56 +825,103 @@ def read_xls(path):
             if any(cells):
                 lines.append("\t".join(cells))
         segs.append(("工作表 %s" % sh.name, "\n".join(lines)))
-    return Doc(segs, kind="xls")
+    doc = Doc(segs, kind="xls")
+    doc.limited_sheets = [sh.name for sh in wb.sheets() if sh.nrows > SHEET_MAX_ROWS]
+    return doc
 
 
 # ---------------- PDF ----------------
 
-def read_pdf(path, need=None):
-    try:
-        import pypdf
-    except ImportError:
-        raise DocError("读 PDF 文件要 pypdf 组件，这台电脑上没有装。")
-    try:
-        rd = pypdf.PdfReader(path)
-        if rd.is_encrypted and not rd.decrypt(""):
-            raise DocError("这份 PDF 加了密码，读不了。请先去掉密码，或者把内容另存一份。")
-        total = len(rd.pages)
-    except DocError:
-        raise
-    except Exception as e:
-        raise DocError("这份 PDF 打不开（%s）。" % type(e).__name__)
-    segs, got, read_by_ocr, unread, why, complete = [], 0, [], [], "", True
-    for i in range(total):
-        if need is not None and got > need:
-            complete = False
-            break
-        page = rd.pages[i]
-        try:
-            text = (page.extract_text() or "").strip()
-        except Exception:
-            text = ""
-        if len(re.sub(r"\s", "", text)) < PAGE_MIN_CHARS:
+class PDFLayoutCache:
+    """只在本次任务存放 PDF 自带的可选文字和版式标记。不保留文件句柄、图片或 OCR 结果。"""
+    MAX_PAGES = 2048
+    MAX_CHARS = 1_000_000
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pages = OrderedDict()
+        self.chars = 0
+
+    @staticmethod
+    def identity(reader):
+        # 对解析器实际打开的字节做摘要，避免同名、同大小、同修改时间的新文件命中。
+        # 非内存输入或超大文件沿用原解析路径，避免为了缓存额外加载整份文件。
+        stream = getattr(reader, "stream", None)
+        if hasattr(stream, "getbuffer"):
             try:
-                seen = ocr.pdf_page_text(path, i, page).strip()
-                if len(seen) > len(text):
-                    text = seen
-                    read_by_ocr.append(i + 1)
-            except ocr.OcrError as e:
-                if not text:
-                    unread.append(i + 1)
-                    why = str(e)
-        segs.append(("第%d页" % (i + 1), text))
-        got += len(text) + 12
-    notes = []
-    if read_by_ocr:
-        notes.append("第 %s 页是扫描件，%s" % (ranges(read_by_ocr), OCR_NOTE))
-    if unread:
-        notes.append("第 %s 页没有文字（多半是扫描件），读不出来：%s" % (ranges(unread), why))
+                with stream.getbuffer() as data:
+                    if len(data) <= 64 * 1024 * 1024:
+                        return hashlib.sha256(data).digest()
+            except (BufferError, OSError, TypeError, ValueError):
+                pass
+        return None
+
+    def layout(self, page, digest, index):
+        key = digest, index
+        with self.lock:
+            if key in self.pages:
+                self.pages.move_to_end(key)
+                return self.pages[key]
+        value = _pdf_layout(page)
+        size = len(value[0])
+        if 0 < size <= self.MAX_CHARS:
+            with self.lock:
+                if key not in self.pages:
+                    self.chars += size
+                    self.pages[key] = value
+                    while len(self.pages) > self.MAX_PAGES or self.chars > self.MAX_CHARS:
+                        self.chars -= len(self.pages.popitem(last=False)[1][0])
+        return value
+
+
+def read_pdf(path, need=None, *, offset=0, views=0, recognize=True, layout_cache=None):
+    """顺读时按 Doc.text 的实际长度切段。仅对本段要展示的页画图，避免扫描件被整本预读。"""
+    rd, total = _pdf_reader(path)
+    digest = layout_cache.identity(rd) if layout_cache is not None else None
+    segs, got, scanned, unread, why = [], 0, [], [], ""
+    pictures, failed_views, partial = [], [], []
+    # 资料库、完整预览（need=None）仍能取全本。只读文字也不在首次调用里认几百页。
+    limit = views or (12 if recognize and ocr.available() else 0)
+    taken = 0
+    for i in range(total):
+        cancellation.checkpoint()
+        if need is not None and got >= need:
+            break
+        page, n = rd.pages[i], i + 1
+        text, large = layout_cache.layout(page, digest, i) if digest is not None else _pdf_layout(page)
+        loc = "第%d页" % n
+        marker = got + (2 if i else 0)         # 正文段之间有两个换行
+        if large or _needs_ocr(text, page):
+            present = marker >= offset and (need is None or marker < need)
+            if present and need is not None and limit and taken >= limit:
+                break
+            img = url = None
+            if present:
+                taken += 1
+                if views:
+                    img, url = _pdf_picture(path, i, page)
+                    if url:
+                        pictures.append((n, url))
+                    else:
+                        failed_views.append(n)
+            text, used, err = pdf_content(path, i, page, text, img, recognize=recognize, large=large)
+            if used:
+                scanned.append(n)
+            elif large and text and not url and present:
+                partial.append(n)
+            elif not text and not url and present:
+                unread.append(n)
+                why = err
+        segs.append((loc, text))
+        got = marker + len(loc) + 3 + len(text)
+    notes = _pdf_notes(scanned, unread, why, partial)
+    if failed_views:
+        notes.append("第 %s 页画不成图" % ranges(failed_views))
+    complete = len(segs) == total
     if not complete:
         notes.append("这份 PDF 共 %d 页，现在读到第 %d 页；接着用 offset 往后读" % (total, len(segs)))
     doc = Doc(segs, notes, complete, kind="pdf")
-    doc.scanned, doc.unread, doc.pages = read_by_ocr, unread, total
+    doc.scanned, doc.unread, doc.pages, doc.views = scanned, sorted(unread + partial), total, pictures
     return doc
 
 
@@ -604,9 +974,9 @@ def converters(ext, target):
         def by_soffice(src, dst):
             d = os.path.dirname(dst)
             # 用单独的配置目录：不碰用户自己开着的 LibreOffice，也不会被它占着而转不了
-            prof = "-env:UserInstallation=file:///" + os.path.join(d, "lo-profile").replace(os.sep, "/").lstrip("/")
-            r = subprocess.run([so, prof, "--headless", "--norestore", "--convert-to", target.lstrip("."), "--outdir", d, src],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CONVERT_SECONDS)
+            prof = "-env:UserInstallation=" + Path(d, "lo-profile").absolute().as_uri()
+            r = cancellation.run_local([so, prof, "--headless", "--norestore", "--convert-to", target.lstrip("."), "--outdir", d, src],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CONVERT_SECONDS)
             made = os.path.join(d, os.path.splitext(os.path.basename(src))[0] + target)
             if r.returncode == 0 and os.path.isfile(made):
                 if made != dst:
@@ -616,8 +986,8 @@ def converters(ext, target):
         out.append(("LibreOffice", by_soffice))
     if sys.platform == "darwin" and target == ".docx" and os.path.isfile("/usr/bin/textutil"):
         def by_textutil(src, dst):
-            r = subprocess.run(["/usr/bin/textutil", "-convert", "docx", "-output", dst, src],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CONVERT_SECONDS)
+            r = cancellation.run_local(["/usr/bin/textutil", "-convert", "docx", "-output", dst, src],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CONVERT_SECONDS)
             return r.returncode == 0 and os.path.isfile(dst)
         out.append(("macOS 自带的 textutil", by_textutil))
     return out
@@ -628,22 +998,33 @@ def convert_old(path, how=None):
     ext = os.path.splitext(path)[1].lower()
     target = OLD_EXT[ext]
     base = os.path.join(ocr.CACHE_DIR, "converted") if ocr.CACHE_DIR else os.path.join(tempfile.gettempdir(), "companyagent-converted")
-    dst = os.path.join(base, ocr._key(path, "conv") + target)
-    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+    key = ocr._key(path, "conv2")
+    dst = os.path.join(base, key + target)
+    if os.path.isfile(dst) and zipfile.is_zipfile(dst):
         return dst
     os.makedirs(base, exist_ok=True)
-    kind = "Word" if target == ".docx" else "PPT"
     ways = converters(ext, target) if how is None else how
     for name, fn in ways:
+        cancellation.checkpoint()
         try:
-            if fn(os.path.abspath(path), dst):
+            # 各次转换独享输出和用户配置。进程中断、失败、源文件被换掉都不能污染缓存。
+            with tempfile.TemporaryDirectory(dir=base, prefix="convert-") as folder:
+                staged = os.path.join(folder, "out" + target)
+                if not fn(os.path.abspath(path), staged) or not zipfile.is_zipfile(staged):
+                    continue
+                cancellation.checkpoint()
+                if key != ocr._key(path, "conv2"):
+                    break
+                os.replace(staged, dst)
                 return dst
+        except cancellation.Cancelled:
+            raise
         except Exception:
             continue
     raise DocError("试过 " + "、".join(n for n, _ in ways) + "，没转成。" if ways else "")
 
 
-def read_old(path):
+def read_old(path, *, recognize=True):
     """旧格式（.doc .wps .rtf .odt .ppt .pps .odp）：自己解析，直接读出文字（agent/oldformats.py）。
     读不出来、而这台电脑上有 LibreOffice 或 textutil 时，转成新格式再读。都不行才说读不了。"""
     from . import oldformats
@@ -665,7 +1046,8 @@ def read_old(path):
     if "密码" not in why:
         try:
             new = convert_old(path)
-            doc = read_docx(new) if OLD_EXT[ext] == ".docx" else read_pptx(new)
+            reader = read_docx if OLD_EXT[ext] == ".docx" else read_pptx
+            doc = reader(new, recognize=recognize)
             doc.notes.insert(0, "原文件是旧格式（%s），已经转成新格式来读" % ext)
             return doc
         except DocError:
@@ -675,27 +1057,29 @@ def read_old(path):
 
 # ---------------- 入口 ----------------
 
-def read(path, need=None, raw=False):
-    ext = os.path.splitext(path)[1].lower()
+def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layout_cache=None):
+    ext = read_extension(path)
     if ext in HTML_EXT:
         return read_html(path, raw)
     if ext in TEXT_EXT or ext == "":
         with open(path, "rb") as f:
             return Doc([("", _decode(f.read()))], kind="text")
     if ext == ".docx":
-        return read_docx(path)
+        return read_docx(path, recognize=recognize and not views)
     if ext == ".pdf":
-        return read_pdf(path, need)
+        return read_pdf(path, need, offset=offset, views=views, recognize=recognize, layout_cache=layout_cache)
     if ext in (".xlsx", ".xlsm"):
         return read_xlsx(path)
     if ext == ".xls":
         return read_xls(path)
     if ext == ".pptx":
-        return read_pptx(path)
+        return read_pptx(path, recognize=recognize and not views)
     if ext in IMAGE_EXT:
+        if not recognize:
+            raise DocError("本次不使用本机文字识别，需用能看图的模型读取图片。")
         return read_image(path)
     if ext in OLD_EXT:
-        return read_old(path)
+        return read_old(path, recognize=recognize)
     if looks_text(path):                    # 不认识的后缀：里面是文字就当文本读
         with open(path, "rb") as f:
             return Doc([("", _decode(f.read()))], kind="text")

@@ -18,6 +18,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from . import pageview
 
@@ -654,9 +655,11 @@ class PlaywrightDriver(Driver):
         def on_download(dl):
             t["downloads"].append(dl)
         def on_nav(frame):
-            if frame == page.main_frame and (t.get("drag") or {}).get("page") is page:
-                # 旧文档已销毁，剩下的移动、松开都不能送到这份新文档。
-                self.cancel_drag(t)
+            drag = t.get("drag")
+            if frame == page.main_frame and drag and drag["page"] is page:
+                # 回调里的 Playwright 操作会让出控制权，清理时的忽略输入会吞掉下一次按下。
+                # 先使旧手势失效，由浏览器线程在下一次输入或推画面前串行清理。
+                drag["navigated"] = True
         page.on("popup", on_popup)
         page.on("framenavigated", on_nav)
         page.on("dialog", on_dialog)
@@ -695,14 +698,19 @@ class PlaywrightDriver(Driver):
         self.cancel_drag(tab)
         page = tab["page"]
         if self._surely_frozen(tab):
+            self.check_agent()
             page = self._replace_page(tab)          # 原来的页面卡住了：在它上面开新网址多半也开不了，换一个新的
+        self.check_agent()
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=OPEN_TIMEOUT * 1000)
         except Exception as e:
+            self.check_agent()
             # 等到超时还没打开：要是原来的页面不答应了（同一个网站的新网址要在它那个进程里打开），换一个新的再开一次
             if "Timeout" not in str(e) or page.is_closed() or self.responsive(tab, fresh=0):
                 raise
+            self.check_agent()
             page = self._replace_page(tab)
+            self.check_agent()
             page.goto(url, wait_until="domcontentloaded", timeout=OPEN_TIMEOUT * 1000)
         self.check_agent()
         try:
@@ -719,6 +727,7 @@ class PlaywrightDriver(Driver):
             raise BrowserError("正在操作弹出的页面，请返回原任务网页后再检查。")
         if not self.responsive(tab) and self._surely_frozen(tab):
             raise BrowserError(FROZEN_TEXT)
+        self.check_agent()
         try:
             text = page.aria_snapshot(mode="ai", timeout=ACTION_TIMEOUT * 1000)
         except TypeError:
@@ -820,12 +829,16 @@ class PlaywrightDriver(Driver):
                 pass
         return len(new), list(tab["dialogs"]), list(tab["downloads"])
 
-    def save_download(self, dl, path):
-        # 先存成 .part 再改名：文件出现在 下载/ 里的那一刻就是完整的（不然别的程序、Agent 可能读到存了一半的）
-        tmp = path + ".part"
-        dl.save_as(tmp)
-        os.replace(tmp, path)
-        return path
+    def save_download(self, dl, path, *, with_hash=False):
+        # 临时文件独占，下载期间同名目标刚出现也不能覆盖。
+        from . import versions
+        with versions.staged(path + ".part") as tmp:
+            dl.save_as(tmp)
+            if with_hash:
+                with open(tmp, "rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").hexdigest()
+            versions.move_new(tmp, path)
+        return (path, digest) if with_hash else path
 
     # ---- 网页面板 ----
     def cast(self, tab, on_frame, size=None):
@@ -839,7 +852,7 @@ class PlaywrightDriver(Driver):
                 page.set_viewport_size({"width": int(size[0]), "height": int(size[1])})
                 self.uncast(tab)
         c = tab.get("cast")
-        if c is not None and c["page"] is page and not page.is_closed():
+        if c is not None and c["page"] is page and c.get("size") == size and not page.is_closed():
             return True
         self.uncast(tab)
         if page.is_closed() or not self.responsive(tab):
@@ -877,13 +890,21 @@ class PlaywrightDriver(Driver):
                     except Exception:
                         pass
             try:
-                on_frame(base64.b64decode(ev.get("data") or ""), meta)
+                jpeg = base64.b64decode(ev.get("data") or "")
+                if size and self.headless:
+                    # 改尺寸时 CDP 会先报新视口，实际 JPEG 可能仍被裁切，甚至晚于完整帧到达。
+                    # 只查图片头，不做识别。允许等比缩放及 1 像素取整，避免按错误的比例点击。
+                    from .ocr import image_size
+                    w, h = image_size(jpeg)
+                    if w and h and abs(w * size[1] - h * size[0]) > max(size):
+                        return
+                on_frame(jpeg, meta)
             except Exception:
                 pass
         cdp.on("Page.screencastFrame", on)
         cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 70, "maxWidth": vp["width"],
                                           "maxHeight": vp["height"], "everyNthFrame": 1})
-        tab["cast"] = {"page": page, "cdp": cdp}
+        tab["cast"] = {"page": page, "cdp": cdp, "size": size}
         if not getattr(self, "headless", True):
             try:
                 page.bring_to_front()          # 有窗口时只有最前面的标签页在画
@@ -916,15 +937,38 @@ class PlaywrightDriver(Driver):
         page = tab["page"]
         return {"url": page.url, "title": self._title(tab), "frozen": self.frozen(tab)}
 
+    @staticmethod
+    def _release_pointer(tab, drag):
+        """只对本次拖动的原页面松开。发送失败时保留清理责任，绝不重放按下或点击。"""
+        page = drag["page"]
+        try:
+            if not page.is_closed():
+                page.mouse.up()
+        except Exception as exc:
+            drag["cancel_pending"] = True
+            drag["release_uncertain"] = True
+            drag["retry_at"] = time.monotonic() + 0.5
+            raise BrowserError("没有确认鼠标已松开，已中止拖动。下次输入前将先清理原页面。") from exc
+        if tab.get("drag") is drag:
+            tab.pop("drag")
+
     def cancel_drag(self, tab):
-        drag = tab.pop("drag", None)
+        drag = tab.get("drag")
         if not drag:
             return
         page = drag["page"]
         tab.pop("mouse", None)
         if page is tab["page"] and not self.responsive(tab):
-            return          # 网页不答应：鼠标键盘的调用不会回来，只把拖动的记号去掉
-        if not page.is_closed():
+            # 无响应时不能阻塞工作线程。保留待松开的状态，恢复后先放开再接收新输入。
+            drag["cancel_pending"] = True
+            return
+        if tab.get("drag") is not drag:
+            return
+        drag["cancel_pending"] = True
+        if page.is_closed():
+            tab.pop("drag")
+        else:
+            outside = False
             try:
                 # 取消原生拖放，在页面外松开。页面不能把清理用的 Escape 和鼠标定位
                 # 当成员工的输入，否则会关闭表单、把滑块拉回零或改变文字选区。
@@ -932,18 +976,32 @@ class PlaywrightDriver(Driver):
                 try:
                     cdp.send("Input.setIgnoreInputEvents", {"ignore": True})
                     try:
-                        page.keyboard.press("Escape")
-                        page.mouse.move(-1, -1)
+                        if drag.get("navigated") or drag.get("release_uncertain"):
+                            # 原事件可能已经送达。仅重置浏览器输入状态，不给页面重复派发松开事件。
+                            self._release_pointer(tab, drag)
+                        else:
+                            page.keyboard.press("Escape")
+                            page.mouse.move(-1, -1)
+                            outside = True
                     finally:
                         cdp.send("Input.setIgnoreInputEvents", {"ignore": False})
                 finally:
                     cdp.detach()
-            finally:
-                page.mouse.up()
+            except BrowserError:
+                raise
+            except Exception as exc:
+                # 通道断开时不能在未知位置派发松开事件。后台刷新稍后重试，主动输入仍先清理。
+                drag["retry_at"] = time.monotonic() + 0.5
+                raise BrowserError("原页面连接暂时不可用，已中止拖动。") from exc
+            if outside and not drag.get("navigated"):
+                self._release_pointer(tab, drag)
 
-    def expire_drag(self, tab):
+    def expire_drag(self, tab, *, background=False):
         drag = tab.get("drag")
-        if drag and time.monotonic() - drag["updated"] >= DRAG_TIMEOUT:
+        if background and drag and time.monotonic() < drag.get("retry_at", 0):
+            return
+        if drag and (drag.get("navigated") or drag.get("cancel_pending")
+                     or time.monotonic() - drag["updated"] >= DRAG_TIMEOUT):
             self.cancel_drag(tab)
 
     def _drag_input(self, tab, page, kind, drag_id, px, py):
@@ -953,6 +1011,8 @@ class PlaywrightDriver(Driver):
             if drag and drag["id"] == drag_id:
                 self.cancel_drag(tab)
             return
+        if drag and drag.get("cancel_pending"):
+            raise BrowserError("原页面的拖动尚未清理，稍后再试。")
         if kind == "dragstart":
             seen = tab.setdefault("drag_ids", deque(maxlen=64))
             if drag or drag_id in seen:
@@ -964,14 +1024,14 @@ class PlaywrightDriver(Driver):
 
         try:
             page.mouse.move(px, py)
-            if tab.get("drag") is not drag:   # 移动期间网页自己跳转了
+            if tab.get("drag") is not drag or drag.get("navigated"):
                 raise BrowserError("页面已经变化，请重新拖动。")
             tab["mouse"] = (page, round(px), round(py))
             if kind == "dragstart":
-                page.mouse.down()
+                # 面板已区分点按与拖动。Chromium 按按下时的 clickCount 决定松开是否额外派发 click。
+                page.mouse.down(click_count=0)
             elif kind == "dragend":
-                tab.pop("drag")
-                page.mouse.up()
+                self._release_pointer(tab, drag)
             drag["updated"] = time.monotonic()
         except Exception:
             self.cancel_drag(tab)
@@ -981,7 +1041,8 @@ class PlaywrightDriver(Driver):
         """用户在面板里的操作。x、y 是在画面上的位置（0 到 1）。返回有没有换到新开的页面。"""
         page = tab["page"]
         if not self.responsive(tab):
-            tab.pop("drag", None)
+            if tab.get("drag"):
+                tab["drag"]["cancel_pending"] = True
             raise BrowserError(FROZEN_USER)
         tab["user_dialogs"] = True
         vp = page.viewport_size or {"width": 1280, "height": 860}
@@ -993,6 +1054,8 @@ class PlaywrightDriver(Driver):
         try:
             if kind not in DRAG_KINDS:
                 self.cancel_drag(tab)
+                if tab.get("drag"):
+                    raise BrowserError("原页面的拖动尚未清理，稍后再试。")
             if kind in DRAG_KINDS:
                 self._drag_input(tab, page, kind, drag_id, px, py)
             elif kind == "click":
@@ -1192,6 +1255,9 @@ class Tab:
 
     def __init__(self, sid, handle):
         self.sid, self.handle = sid, handle
+        self.frame_epoch = 0        # 改尺寸时立即淘汰旧回调，哪怕下一次推流前又改回原尺寸
+        self.cast_epoch = None      # 以下两项只在浏览器线程更新
+        self.first_frame_retry = None
         self.url = ""
         self.title = ""
         self.snap = ""            # 最近一次的原始快照
@@ -1327,11 +1393,13 @@ class BrowserManager:
             return epoch
 
     @contextmanager
-    def agent_access(self, sid):
+    def agent_access(self, sid, should_stop=None):
         """sid=None 对应整台电脑的桌面，可能显示任何对话的网页。"""
         previous = getattr(self.scope, "ticket", None)
+        previous_stop = getattr(self.scope, "should_stop", None)
         ticket = [sid, self.agent_epoch(sid)]
         self.scope.ticket = ticket
+        self.scope.should_stop = should_stop or previous_stop
         try:
             yield
         finally:
@@ -1340,14 +1408,23 @@ class BrowserManager:
                     self.agent_epoch(sid)
             finally:
                 self.scope.ticket = previous
+                self.scope.should_stop = previous_stop
 
     def _agent_call(self, sid, fn, timeout, should_stop=None):
         epoch = self.agent_epoch(sid)
+        should_stop = should_stop or getattr(self.scope, "should_stop", None)
+        # native_command 可能仍在 Playwright 内等待。调用方一旦放弃，这个信号永不复位，
+        # 下一次继续不会让旧调用补做截图、下载、导航重试或表单提交。
+        abandoned = threading.Event()
+
+        def check():
+            self.agent_epoch(sid, epoch)
+            if abandoned.is_set() or self.rt.closing or (should_stop and should_stop()):
+                raise Stopped("网页操作已中断，已发出的请求可能已生效。请先重新查看原网页。")
 
         def run(d):
-            def check():
-                self.agent_epoch(sid, epoch)
             with self.native_command(sid, epoch):
+                check()
                 if not isinstance(d, PlaywrightDriver):
                     return fn(d, check)
                 previous, d.check_agent = d.check_agent, check
@@ -1356,8 +1433,12 @@ class BrowserManager:
                 finally:
                     d.check_agent = previous
         try:
-            return self.call(run, timeout, should_stop)
+            check()
+            result = self.call(run, timeout, should_stop)
+            check()
+            return result
         finally:
+            abandoned.set()
             if not self.rt.closing:
                 self.agent_epoch(sid, epoch)
 
@@ -1592,11 +1673,13 @@ class BrowserManager:
                 # by 只在需要时才传：测试里的假驱动没有这个参数
                 n_new, dialogs, downloads = d.act(t.handle, action, real, text, accept_dialogs, **({"by": by} if by else {}))
             except StaleRef:
+                check()
                 # 核对完到动手之间网页又把它重画了一遍：这时还什么都没做，按现在的编号再来一次；认不出是哪个就照旧报"页面已经变了"
                 again = self._find_again(d, t, want)
                 if again is None:
                     raise
                 # 风险是按刚才那个元素判的（是不是密码框、是不是表单里的提交）：重画出来的这个要一模一样，才照原来的判定做
+                check()
                 fresh = d.inspect(t.handle, again)
                 if fresh is None or seen is None or any(fresh.get(k) != seen.get(k) for k in SAME_KIND):
                     raise
@@ -1611,8 +1694,8 @@ class BrowserManager:
             return {"new_tabs": n_new, "dialogs": dialogs, "downloads": saved}
         return self._agent_call(sid, run, OPEN_TIMEOUT + 15, should_stop)
 
-    def save_downloads(self, downloads, folder, *, sid=None):
-        """把下载存到工作区的 下载/ 目录。返回保存的路径列表。"""
+    def save_downloads(self, downloads, folder, *, sid=None, with_hash=False):
+        """返回下载路径列表。Agent 登记成品时附上每份文件刚下载完的摘要。"""
         if not downloads:
             return []
 
@@ -1623,8 +1706,11 @@ class BrowserManager:
                 check()
                 name = os.path.basename(getattr(dl, "suggested_filename", "") or "下载的文件") or "下载的文件"
                 path = _unique(os.path.join(folder, name))
-                d.save_download(dl, path)
-                out.append(path)
+                if with_hash:
+                    out.append(d.save_download(dl, path, with_hash=True))
+                else:
+                    d.save_download(dl, path)
+                    out.append(path)
             return out
         return self._agent_call(sid, run, OPEN_TIMEOUT + 30)
 
@@ -1663,9 +1749,11 @@ class BrowserManager:
             except BrowserError:
                 pass
 
-    def _frame(self, sid, data, meta, tab=None):
+    def _frame(self, sid, data, meta, tab=None, size=None, epoch=None):
         with self.lock, self.frame_cv:
-            if tab is not None and self.tabs.get(sid) is not tab:
+            # 切换页面或改尺寸后，旧的 CDP 回调仍可能迟到，不能拿它恢复缓存。
+            if tab is not None and (self.tabs.get(sid) is not tab or size != self.sizes.get(sid)
+                                    or (epoch is not None and epoch != tab.frame_epoch)):
                 return
             self.frame_seq += 1
             self.frames[sid] = {"seq": self.frame_seq, "jpeg": data, "ts": time.time(),
@@ -1685,6 +1773,30 @@ class BrowserManager:
                     return None
                 self.frame_cv.wait(left)
 
+    def _cast_panel(self, driver, tab):
+        """仅重连员工打开的面板，不刷新或额外截图。静止网页可能不再发第二帧。"""
+        sid = tab.sid
+        now = time.monotonic()
+        with self.lock:
+            if self.tabs.get(sid) is not tab or not self.viewers.get(sid):
+                return
+            size = self.sizes.get(sid)
+            changed = tab.cast_epoch != tab.frame_epoch
+            retry = (not changed and sid not in self.frames and tab.first_frame_retry is not None
+                     and now >= tab.first_frame_retry)
+            if retry:
+                tab.frame_epoch += 1
+            epoch = tab.frame_epoch
+        # 不持有管理器锁调用驱动，取消订阅时也可能收到上一帧。
+        if tab.cast_epoch is not None and tab.cast_epoch != epoch:
+            driver.uncast(tab.handle)
+        if driver.cast(tab.handle, lambda b, m: self._frame(sid, b, m, tab, size, epoch), size):
+            tab.cast_epoch = epoch
+            if changed:
+                tab.first_frame_retry = now + 1.5
+            elif retry:
+                tab.first_frame_retry = None  # 同一次打开和尺寸下最多重试一次
+
     def _tick(self):
         """专用线程里、有人在看面板时：给在看的标签页推画面，没人看的停掉；处理事件；网址、标题、弹框变了告诉界面；
         用户自己点出来的下载存到工作区的 下载/ 里。"""
@@ -1702,14 +1814,21 @@ class BrowserManager:
             if self.dialogs.get(sid):
                 continue  # 原生弹框会阻塞对这个网页的查询；其它标签页仍可使用。
             if hasattr(d, "expire_drag"):
-                d.expire_drag(t.handle)
+                try:
+                    d.expire_drag(t.handle, background=True)
+                except BrowserError:
+                    pass  # 清理失败留待重试，不能阻塞其他页面或画面刷新。
             if sid in watched:
                 t.last_used = time.time()
                 try:
-                    d.cast(t.handle, lambda b, m, tab=t: self._frame(tab.sid, b, m, tab), self.sizes.get(sid))
+                    self._cast_panel(d, t)
                 except Exception:
                     pass
             else:
+                if t.cast_epoch is not None:
+                    with self.lock:
+                        t.frame_epoch += 1
+                        t.cast_epoch = t.first_frame_retry = None
                 try:
                     d.uncast(t.handle)
                 except Exception:
@@ -1737,17 +1856,20 @@ class BrowserManager:
             self._publish(sid, dict(info, open=True), note)
 
     def _publish(self, sid, info, note=""):
-        view = {"open": bool(info.get("open")), "url": info.get("url") or "", "title": info.get("title") or "",
-                "dialog": info.get("dialog")}
-        if info.get("frozen"):
-            view["frozen"] = True       # 网页卡住了：面板上提示用户点刷新
-        if view == self.views.get(sid) and not note:
-            return
-        self.views[sid] = view
-        try:
-            self.rt.emit(sid, "browser_view", dict(view, note=note) if note else view, store=False)
-        except Exception:
-            pass
+        with self.lock:
+            # 读标题期间可能刚好弹出确认框。只有实际待答复队列能决定弹框是否还在。
+            pending = self.dialogs.get(sid)
+            view = {"open": bool(info.get("open")), "url": info.get("url") or "", "title": info.get("title") or "",
+                    "dialog": pending[0]["info"] if pending and info.get("open") else None}
+            if info.get("frozen"):
+                view["frozen"] = True       # 网页卡住了：面板上提示用户点刷新
+            if view == self.views.get(sid) and not note:
+                return
+            self.views[sid] = view
+            try:
+                self.rt.emit(sid, "browser_view", dict(view, note=note) if note else view, store=False)
+            except Exception:
+                pass
 
     def _save_user_downloads(self, d, sid, dls):
         try:
@@ -1775,9 +1897,8 @@ class BrowserManager:
             return any(p["exclusive"] for p in self.dialogs.get(sid, ()))
 
     def _show_pending_dialog(self, sid):
-        pending = self.dialogs.get(sid)
-        info = pending[0]["info"] if pending else None
-        self._publish(sid, dict(self.views.get(sid) or {"open": True}, dialog=info))
+        # 同一会话可能刚打开新网页，上一份标题记录还停在已关闭状态。
+        self._publish(sid, dict(self.views.get(sid) or {}, open=sid in self.tabs))
 
     def _user_dialog(self, tab, page, info, user_action, dispatch, loop):
         sid = tab.get("owner")
@@ -1787,7 +1908,8 @@ class BrowserManager:
                 return False
             if self.tab(sid) is None:
                 return exclusive  # 页面正在关闭，无需替员工回答弹框。
-            p = {"info": info, "page": page, "dispatch": dispatch, "exclusive": exclusive, "sending": False}
+            p = {"info": dict(info, dialog_id=uuid4().hex), "page": page, "dispatch": dispatch,
+                 "exclusive": exclusive, "sending": False}
             self.dialogs.setdefault(sid, []).append(p)
             self.commands.notify_all()
             self._show_pending_dialog(sid)
@@ -1859,8 +1981,14 @@ class BrowserManager:
         最宽 1920；高按面板的比例。下一次推画面时生效。"""
         w = max(1024, min(1920, int(round(width))))
         h = max(600, min(2000, int(round(w * float(height) / max(1.0, float(width))))))
-        self.sizes[sid] = (w, h)
-        wk = self.worker
+        with self.lock, self.frame_cv:
+            if self.sizes.get(sid) != (w, h):
+                self.sizes[sid] = (w, h)
+                tab = self.tabs.get(sid)
+                if tab is not None:
+                    tab.frame_epoch += 1
+                self.frames.pop(sid, None)
+            wk = self.worker
         if wk is not None and not wk.stopped:
             wk.wake()
         return {"width": w, "height": h}
@@ -1914,11 +2042,13 @@ class BrowserManager:
             w.wake()
         return r
 
-    def answer_dialog(self, sid, accept, text=None):
+    def answer_dialog(self, sid, accept, text=None, *, dialog_id=None):
         """HTTP 线程只提交员工的选择，原生弹框在浏览器事件循环中作答。"""
         with self.lock:
             pending = self.dialogs.get(sid)
-            return bool(pending and self._send_dialog_answer(sid, pending[0], (bool(accept), text)))
+            if not pending or (dialog_id is not None and pending[0]["info"].get("dialog_id") != dialog_id):
+                return False
+            return self._send_dialog_answer(sid, pending[0], (bool(accept), text))
 
     def close_tab(self, sid):
         t = self.tab(sid)

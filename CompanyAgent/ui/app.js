@@ -257,6 +257,7 @@
     none: '无风险', read: '只读', create: '新建', overwrite: '覆盖', delete: '删除',
     exec: '执行代码', external: '对外', memory: '记忆', skill: '技能', web: '网页操作', submit: '提交',
     read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交', original: '改你原有的文件',
+    native_input: '操作当前桌面控件',
     write_outside: '存到文件夹外面'
   };
 
@@ -291,6 +292,7 @@
   var TOOLS = {
     list_dir: ['查看文件夹', function (a) { var p = str(a.path).trim(); return !p || p === '.' || p === './' ? '整个文件夹' : p; }],
     read_file: ['读取文件', pathOf],
+    create_folder: ['新建文件夹', pathOf],
     write_file: ['写入文件', pathOf, '覆盖文件', '新建文件'],
     edit_file: ['修改文件', pathOf],
     search_files: ['搜索文件', function (a) { return quoted(a.query) + (a.glob ? '（' + str(a.glob) + '）' : ''); }],
@@ -308,6 +310,10 @@
     kb_open: ['打开资料', function (a) { return /^\d+$/.test(str(a.ref)) ? '出处 [' + str(a.ref) + ']' : str(a.ref); }],
     kb_list: ['看资料库里有什么', function (a) { return [str(a.library), a.query ? quoted(a.query) : ''].filter(Boolean).join(' '); }],
     pptx_outline: ['看 PPT 的结构', pathOf],
+    document_render: ['预览文档版式', pathOf],
+    document_convert: ['转换文档格式', function (a) { return str(a.path) + ' → ' + str(a.output_path); }],
+    document_recalculate: ['重算工作簿公式', function (a) { return str(a.path) + ' → ' + str(a.output_path); }],
+    run_code: ['组合调用工具', function () { return '按步骤核实权限'; }],
     run_python: ['运行分析代码', function (a) { return clip(firstLine(a.code), 60); }],
     // 版本 29：web_fetch 只取文字、不开网页，叫"读网页"，和"在浏览器里打开"分开
     web_fetch: ['读网页', function (a) { return str(a.url) + (a.find ? '，找' + quoted(a.find) : (Number(a.part) > 1 ? '，第 ' + Number(a.part) + ' 段' : '')); }],
@@ -343,6 +349,8 @@
     browser_do: ['操作网页', function (a) { return [str(a.action), a.ref ? str(a.ref) : '', a.text ? quoted(a.text) : ''].filter(Boolean).join(' '); }],
     desktop_open: ['打开桌面程序', function (a) { return str(a.app); }],
     desktop_look: ['看桌面程序', function () { return ''; }],
+    desktop_word: ['操作 Word', function (a) { return str(a.path); }],
+    desktop_excel: ['操作 Excel', function (a) { return [str(a.path), str(a.sheet), str(a.address)].filter(Boolean).join(' '); }],
     desktop_do: ['操作桌面程序', function (a) { return [str(a.action), str(a.target), a.text ? quoted(a.text) : ''].filter(Boolean).join(' '); }]
   };
 
@@ -465,7 +473,13 @@
     paused: '已暂停', done: '已完成', failed: '出错', cancelled: '已取消'
   };
 
-  function statusText(s) { return STATUS_TEXT[s] || (s ? String(s) : '未开始'); }
+  function verificationText(meta) {
+    var gap = meta && (meta.fileGap ? 'file' : meta.goalGap ? 'goal' : meta.verification_gap);
+    return gap === 'file' ? '部分文件未核实' : gap === 'goal' ? '仍有待办或交付物未核实' : '';
+  }
+  function statusText(s, meta) {
+    return (s === 'done' && verificationText(meta)) || STATUS_TEXT[s] || (s ? String(s) : '未开始');
+  }
   function needsAttention(s) { return s === 'waiting_approval' || s === 'waiting_input' || s === 'paused'; }
   function isActive(s) { return s === 'running' || s === 'waiting_approval' || s === 'waiting_input'; }
 
@@ -474,10 +488,16 @@
    * 每个时间线条目有稳定的 key 和版本号 v，界面按 key 增量更新。
    */
 
+  function modelWaitText(v) {
+    if (!v || v.status !== 'running' || !v.reconnecting) return '';
+    return v.reconnecting === 'busy' ? '模型繁忙，重试中' : '模型重连中';
+  }
+
   function newView(session) {
     session = session || {};
     return {
       sid: session.id || null,
+      batchReading: false, fileGap: false, goalGap: false, planPending: false,
       queue: [],          // 排着还没处理的消息（docs/进度和排队.md）
       turn: null,         // 正在进行的这一轮：{t0 开始, active 已经做了多少秒, runSince 这一段从什么时候开始算（没在做是 null）}
       mode: str(session.mode).toLowerCase(),   // 对话属于哪个模式；老后端没有，是 ''
@@ -590,6 +610,7 @@
   function queueHead(n, status) {
     if (!n) return '';
     if (status === 'compacting') return '排着 ' + n + ' 条，上下文整理完就发';      // 版本 26
+    if (status === 'paused') return '已保留 ' + n + ' 条。点上方“继续”，原任务完成后按顺序处理';
     if (status === 'running') return '排着 ' + n + ' 条，这一轮做完后按顺序处理';
     if (status === 'waiting_approval') return '排着 ' + n + ' 条，等上面那一步批准或拒绝、这一轮做完后再处理';
     if (status === 'waiting_input') return '排着 ' + n + ' 条，你回答了上面的问题、这一轮做完后再处理';
@@ -613,7 +634,13 @@
     var it;
     switch (ev.type) {
       case 'user_message':
+        view.reconnecting = '';
         dropStream(view);
+        if (seq != null) view.turnSeq = Math.max(view.turnSeq || 0, seq);
+        view.batchReading = Array.isArray(p.files) && p.files.length > 1;
+        view.fileGap = false;
+        view.planPending = false;
+        view.goalGap = false;
         // 一句话开始新的一轮：记下这一轮用了多久（只算 Agent 在做的时间，等你批准、停下的时间不算）
         turnPause(view, ev.ts);
         view.turn = { t0: Number(ev.ts) || 0, active: 0, runSince: view.status === 'running' ? Number(ev.ts) || null : null };
@@ -630,6 +657,8 @@
         break;
 
       case 'assistant_delta': {
+        // 批量附件可能还在补读。未核验的草稿不闪现成已完成的答案或待用户确认的问题。
+        if (view.batchReading || view.planPending) break;
         // 片段没有序号。它带着"那次模型调用开始时账本写到第几条"（base）：如果这次调用的最终回答
         // 已经在视图里了（装载对话时先拿到了账本、缓冲里的片段后到），这些片段就是过时的，丢掉，
         // 否则同一段回答会显示两遍
@@ -646,7 +675,21 @@
         break;
       }
 
+      case 'run_continued':
+        if (p.reason === 'reconnect') view.reconnecting = '';
+        break;
+      case 'model_retry': {
+        view.reconnecting = p.reason === 'reconnect'
+          ? (p.http_status === 429 || p.http_status === 503 ? 'busy' : 'network') : '';
+        // 刚才的草稿不会落账。重试失败或断线时也不能把它留成一条等用户回答的问题。
+        var draft = findStream(view);
+        if (draft >= 0) view.items.splice(draft, 1);
+        if (seq != null) view.asstSeq = seq;
+        break;
+      }
+
       case 'assistant_message': {
+        view.reconnecting = '';
         var content = str(p.content);
         var idx = findStream(view);
         if (seq != null) view.asstSeq = seq;
@@ -669,6 +712,12 @@
         calls.forEach(function (tc) {
           if (!tc || typeof tc !== 'object') return;
           var t = toolItem(view, tc.id, tc.name, tc.arguments);
+          if (tc.name === 'spawn_agent' && Array.isArray(p.auto_groups) && p.auto_groups.length) {
+            t.groups = p.auto_groups.length;
+            t.itemList = p.auto_unit === 'items';
+            t.files = p.auto_groups.reduce(function (n, g) { return n + (Array.isArray(g) ? g.length : 0); }, 0);
+            t.parallel = Number(p.auto_parallel) || 0;
+          }
           if (tc.error) t.parseError = str(tc.error);
           touch(t);
         });
@@ -693,6 +742,8 @@
         it = findAction(view, p.action_id);
         if (it) {
           it.state = p.allow ? 'approved' : 'denied';
+          if (p.by === 'setting') { it.state = 'failed'; it.result = '工具已禁用，未执行。'; }
+          if (p.by === 'stale') { it.state = 'voided'; it.result = '组合已停止，原审批已失效。'; }
           touch(it);
         }
         break;
@@ -707,19 +758,23 @@
         break;
 
       case 'tool_progress':
-        // 一步做到哪了（只推送不落账）。现在只有同时派几个助手时有："3 个助手：1 个做完，2 个在查"（版本 26）
+        // 分组完成时进度会落账，重连可恢复。正在执行的组数随实时事件更新。
         if (!p.call_id) break;
         it = toolItem(view, p.call_id, null, null);
-        it.progress = str(p.text);
+        if (p.scan && it.groups && !it.itemList && STEP_LIVE[it.state]) addScanPages(it, p.scan);
+        if (typeof p.text === 'string') it.progress = p.text;
         touch(it);
         break;
 
       case 'tool_result':
         it = toolItem(view, p.call_id, p.tool, null);
         it.progress = '';
+        if (it.scanPages) delete it.scanPages;
         var text = str(p.content);
         if (p.ok) it.state = 'done';
-        else if (/^未执行/.test(text)) it.state = 'voided';
+        else if (p.code === 'unknown_result' || p.code === 'committed_unverified') it.state = 'unknown';
+        else if (p.code === 'approval_rejected') it.state = 'denied';
+        else if (p.code === 'stale' || p.code === 'approval_changed' || p.code === 'approval_mismatch' || /^未执行/.test(text)) it.state = 'voided';
         else if (/^用户拒绝/.test(text)) it.state = 'denied';
         else if (p.state === 'unknown' || /^此动作在执行中途程序中断/.test(text)) it.state = 'unknown';
         else it.state = 'failed';
@@ -752,6 +807,7 @@
 
       case 'todo':
         view.todo = Array.isArray(p.items) ? p.items : [];
+        view.planPending = view.todo.some(function (t) { return t && t.status !== 'done' && t.status !== 'completed'; });
         break;
 
       case 'question':
@@ -801,7 +857,12 @@
         break;
 
       case 'status':
+        view.reconnecting = '';
         view.status = p.status || view.status;
+        if (p.verification_gap === 'file') view.fileGap = true;
+        if (p.verification_gap === 'goal') view.goalGap = true;
+        if (seq != null && ['paused', 'cancelled', 'failed'].indexOf(view.status) >= 0) view.turnSeq = Math.max(view.turnSeq || 0, seq);
+        if (view.status !== 'running') view.autoCompactSince = null;
         view.reason = p.reason ? str(p.reason) : (view.status === 'paused' ? view.reason : '');
         if (view.status !== 'running') dropStream(view);
         if (view.status === 'running') turnResume(view, ev.ts); else turnPause(view, ev.ts);
@@ -821,7 +882,14 @@
             break;
           }
         }
-        view.items.push({ key: key, kind: 'note', tone: 'notice', text: str(p.text), v: 0 });
+        if (p.file_coverage) view.fileGap = true;
+        if (p.goal_incomplete) view.goalGap = true;
+        // 兼容旧版保存的暂停提示。历史记录只描述当时发生的事，当前能否继续由任务状态决定。
+        var noticeText = str(p.text);
+        if (/^程序重新启动过，这个任务已暂停。已完成的步骤都在下面，点继续接着做。$/.test(noticeText)) {
+          noticeText = '上次运行在程序退出时中断，已保留进度。';
+        }
+        view.items.push({ key: key, kind: 'note', tone: p.file_coverage || p.goal_incomplete ? 'coverage' : 'notice', text: noticeText, v: 0 });
         break;
 
       case 'loop_guard': {
@@ -854,12 +922,26 @@
         view.items.push({ key: key, kind: 'note', tone: 'error', text: str(p.text), v: 0 });
         break;
 
+      case 'summary_skipped':
+        view.autoCompactSince = null;
+        if (p.method === 'retained') view.items.push({ key: key, kind: 'summary_held',
+          text: '模型摘要和本地清单都没有缩短这段上下文，因此沿用原消息。已保存的任务进度不受影响。',
+          method: 'retained', stats: summaryStats(p), v: 0 });
+        break;
+
       case 'summary':
+        view.autoCompactSince = null;
         // manual：用户打 /compact 要求的（版本 26）；没有就是上下文快满时自动压的
-        view.items.push({ key: key, kind: 'summary', text: str(p.text), manual: !!p.manual, focus: str(p.focus), v: 0 });
+        view.items.push({ key: key, kind: 'summary', text: str(p.text), manual: !!p.manual, focus: str(p.focus),
+          method: str(p.method), reason: str(p.reason), attempts: Number(p.attempts) || 0,
+          stats: summaryStats(p), v: 0 });
         break;
 
       case 'compact':
+        if (p.automatic) {
+          view.autoCompactSince = p.state === 'started' ? (typeof ev.ts === 'number' ? ev.ts : Date.now() / 1000) : null;
+          break;
+        }
         // 手动整理（/整理、/compact）。queued（正在做事，排着）、started 只推送不落账；
         // done 收掉"正在整理"，把用时和腾出了多少记到刚才那条摘要上；failed 留一行出错；cancelled 是用户点了停止
         if (p.state === 'queued') view.compactQueued = true;
@@ -1010,6 +1092,10 @@
     (events || []).forEach(function (e) { reduceEvent(v, e); });
     v.queue = normalizeQueue(queue);
     if (session && session.status) v.status = session.status;
+    if (v.status === 'done' && session && session.meta) {
+      if (session.meta.verification_gap === 'file') v.fileGap = true;
+      if (session.meta.verification_gap === 'goal') v.goalGap = true;
+    }
     if (session && session.meta && session.meta.reason) v.reason = session.meta.reason;
     if (session && session.title) v.title = session.title;
     applyPending(v, pending);
@@ -1043,10 +1129,20 @@
       return res;
     }
     var p = ev.payload || {};
-    if (ev.type === 'status' && p.status && p.status !== s.status) {
+    if (typeof ev.seq === 'number' && (ev.type === 'user_message' ||
+        (ev.type === 'status' && ['paused', 'cancelled', 'failed'].indexOf(p.status) >= 0))) {
+      s.turn_seq = Math.max(s.turn_seq || 0, ev.seq);
+    }
+    if (ev.type === 'user_message' && s.meta && s.meta.archived && (!ev.ts || ev.ts >= s.updated)) {
+      delete s.meta.archived;  // 新消息会自动移回，断线后补发的历史消息不算
+      res.changed = true;
+    }
+    if (ev.type === 'status' && p.status && (p.status !== s.status || verificationText(s.meta) !== verificationText(p))) {
       s.status = p.status;
       if (!s.meta || typeof s.meta !== 'object') s.meta = {};
       s.meta.reason = p.reason || '';
+      if (p.status === 'done' && verificationText(p)) s.meta.verification_gap = p.verification_gap;
+      else delete s.meta.verification_gap;
       res.changed = true;
     }
     // 后台回顾记下的东西不算任务有新进展，免得它跳到列表顶上
@@ -1202,8 +1298,8 @@
    * arg：参数提示；argNeed 为真时必须写参数；pick 为真时不带参数就在菜单里列出可选项。
    */
   var SLASH_COMMANDS = [
-    { id: 'new', name: '新对话', alias: 'new', desc: '开一个新对话', py: 'xinduihua xdh', when: 'any' },
-    { id: 'resume', name: '找回任务', alias: 'resume', desc: '找回未完成的任务，打开后输入“继续”', py: 'zhaohuirenwu zhrw', when: 'any' },
+    { id: 'new', name: '新对话', alias: 'new', desc: '在当前工作区开始对话', py: 'xinduihua xdh', when: 'any' },
+    { id: 'resume', name: '找回任务', alias: 'resume', desc: '找回中断的任务，输入“继续”后恢复', py: 'zhaohuirenwu zhrw', when: 'any' },
     { id: 'stop', name: '停止', alias: 'stop', desc: '停下正在做的事', py: 'tingzhi tz', when: 'running' },
     { id: 'continue', name: '继续', alias: 'continue', desc: '接着做', py: 'jixu jx', when: 'stopped' },
     // 版本 26（照 Codex 的 /compact）：回车一次就执行；正在做事时也能用（下一步之前整理）
@@ -1218,14 +1314,15 @@
     { id: 'memory', name: '记忆', alias: 'memory', desc: '打开记忆页', py: 'jiyi jy', when: 'any' },
     { id: 'skills', name: '技能', alias: 'skills', desc: '打开技能页', py: 'jineng jn', when: 'any' },
     { id: 'save-skill', name: '存成技能', alias: 'save-skill', desc: '把这次的做法存成技能', py: 'cunchengjineng ccjn', when: 'session' },
-    { id: 'install-skill', name: '装技能', alias: 'install-skill', desc: '找技能、装技能：给仓库地址，或者输几个词来找', arg: '<仓库、网址、文件夹，或者几个词>', argNeed: true,
+    { id: 'install-skill', name: '装技能', alias: 'install-skill', desc: '通过地址或关键词查找并安装技能', arg: '<仓库、网址、文件夹，或者几个词>', argNeed: true,
       py: 'zhuangjineng zjn', when: 'any' },
     { id: 'restore', name: '恢复', alias: 'restore', desc: '把文件恢复成被改动或删除之前的样子', arg: '[文件名]', go: true, py: 'huifu hf', when: 'any' },
-    { id: 'file', name: '文件', alias: 'file', desc: '添加文件', py: 'wenjian wj', when: 'any' },
-    { id: 'folder', name: '文件夹', alias: 'folder', desc: '用一个文件夹工作', py: 'wenjianjia wjj', when: 'any' },
-    { id: 'mode', name: '批准', alias: 'mode', desc: '改批准方式', arg: '[每步都问|自动|全放行]', pick: true, py: 'pizhun pz', when: 'any' },
-    { id: 'theme', name: '主题', alias: 'theme', desc: '换主题', arg: '[主题名]', pick: true, py: 'zhuti zt', when: 'any' },
-    { id: 'model', name: '模型', alias: 'model', desc: '换模型：看每个模型服务上有哪些模型，挑一个用', arg: '[模型名]', go: true, py: 'moxing mx', when: 'any' },
+    { id: 'file', name: '上传附件', alias: 'file', desc: '从电脑选文件，上传副本到工作区', py: 'shangchuanfujian scfj', when: 'any' },
+    { id: 'folder', name: '打开文件夹', alias: 'folder', desc: '选择已有文件夹作为工作区', py: 'wenjianjia wjj', when: 'any' },
+    { id: 'templates', name: '模板', alias: 'templates', desc: '预览并填写提示词，不自动发送', arg: '[关键词]', go: true, py: 'muban mb', when: 'any' },
+    { id: 'mode', name: '批准', alias: 'mode', desc: '设置操作前何时需要确认', arg: '[每步都问|自动|全放行]', pick: true, py: 'pizhun pz', when: 'any' },
+    { id: 'theme', name: '主题', alias: 'theme', desc: '切换界面外观', arg: '[主题名]', pick: true, py: 'zhuti zt', when: 'any' },
+    { id: 'model', name: '模型', alias: 'model', desc: '查看可用模型，切换模型服务', arg: '[模型名]', go: true, py: 'moxing mx', when: 'any' },
     { id: 'status', name: '状态', alias: 'status', desc: '模型、内核、上下文和记忆用量', py: 'zhuangtai zt', when: 'any' },
     { id: 'schedule', name: '定时', alias: 'schedule', desc: '打开定时页', py: 'dingshi ds', when: 'any' },
     { id: 'kb', name: '资料', alias: 'kb', desc: '打开资料页', py: 'ziliao zl', when: 'any', space: [''] },
@@ -1277,7 +1374,7 @@
     SLASH_COMMANDS.forEach(function (c) {
       if (slashAvailable(c, ctx)) out.push(Object.assign({ group: 'cmd' }, c));
     });
-    var seen = {};
+    var seen = { '文件': 1, '文件夹': 1, approval: 1 };
     out.forEach(function (c) { seen[c.name.toLowerCase()] = 1; seen[c.alias.toLowerCase()] = 1; });
     (Array.isArray(skills) ? skills : []).forEach(function (s) {
       var n = s && str(s.name);
@@ -1291,15 +1388,25 @@
         if (!n || seen[n.toLowerCase()]) return;
         seen[n.toLowerCase()] = 1;
         out.push({ group: 'tpl', id: 'tpl', name: n, alias: '', desc: clip(t.prompt, 60), prompt: str(t.prompt), role: str(g.role), tpl: t,
-                   arg: tplParams(t).length ? '（填几个空）' : '' });
+                   arg: tplParams(t).length ? tplParams(t).length + ' 项填空' : '预览' });
       });
     });
     return out;
   }
 
   /** 按输入筛选：中文名、英文别名优先，说明里的字也算（只认连续出现）。同组的排在一起，组内按匹配程度排。 */
+  // 旧名称只做解析，不作为菜单项或帮助文字展示。/file 始终只打开上传选择器。
+  function slashAlias(q, list) {
+    if (q === '文件') return 'file';
+    if (q === '文件夹') return 'folder';
+    if (q === 'approval') return 'mode';
+    if (q === 'kb' && (list || []).some(function (c) { return c.id === 'library' && c.group === 'cmd'; })) return 'library';
+    return q;
+  }
+
   function filterSlash(list, query) {
     var q = str(query).toLowerCase().replace(/\s+/g, '');
+    q = slashAlias(q, list);
     var scored = (list || []).map(function (c, i) {
       if (!q) return { c: c, i: i, s: 1 };
       var n = c.name.toLowerCase(), a = str(c.alias).toLowerCase();
@@ -1330,7 +1437,7 @@
 
   /** 名字（中文名或别名，不分大小写）完全对上的指令；找不到返回 null。 */
   function findSlash(list, name) {
-    var n = str(name).toLowerCase();
+    var n = slashAlias(str(name).toLowerCase(), list);
     if (!n) return null;
     for (var i = 0; i < (list || []).length; i++) {
       var c = list[i];
@@ -1417,12 +1524,42 @@
     return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
   }
 
+  /** 只读取本地记录的数值，原始服务报错和未采用的草稿不进界面。 */
+  function summaryStats(p) {
+    var bits = [], usage = p.usage || {};
+    function valid(n) { return Number.isSafeInteger(n) && n > 0; }
+    var retained = p.method === 'retained';
+    if (valid(p.covered_messages)) bits.push((retained ? '检查了 ' : '整理了 ') + groupNum(p.covered_messages) + ' 条消息');
+    if (retained && valid(p.estimated_before)) bits.push('原消息估算 ' + groupNum(p.estimated_before) + ' token');
+    if (!retained && valid(p.estimated_before) && valid(p.estimated_after)) {
+      bits.push('这部分上下文估算 ' + groupNum(p.estimated_before) + ' → ' + groupNum(p.estimated_after) + ' token');
+    }
+    if (valid(p.attempts)) bits.push('请求 ' + groupNum(p.attempts) + ' 次');
+    if (valid(p.endpoints_used) && p.endpoints_used > 1) bits.push('使用 ' + groupNum(p.endpoints_used) + ' 个服务');
+    if (valid(p.elapsed_ms) && p.elapsed_ms >= 1000) bits.push('用时 ' + formatElapsed(Math.round(p.elapsed_ms / 1000)));
+    if (valid(usage.prompt_tokens)) bits.push('输入 ' + groupNum(usage.prompt_tokens) + ' token');
+    if (valid(usage.completion_tokens)) bits.push('输出 ' + groupNum(usage.completion_tokens) + ' token');
+    if (valid(p.output_limit)) bits.push('末次输出上限 ' + groupNum(p.output_limit) + ' token');
+    return bits.join(' · ');
+  }
+
   /** 摘要那一行的标题和后面的小字。手动整理：已整理上下文 · 用了 3 秒 · 12.4K → 1.8K；自动的照旧。 */
   function summaryHead(it) {
     it = it || {};
-    if (!it.manual) return { title: '上下文快满了，较早的过程已整理成摘要', meta: '',
+    var cause = { length: '达到输出上限', context: '输入超出窗口', empty: '模型返回空内容', tool_calls: '摘要夹带工具调用',
+      filtered: '模型未提供内容', missing_finish: '未收到结束标记', finish: '模型提前结束', timeout: '请求超时',
+      connection: '连接中断', busy: '模型服务繁忙', no_gain: '模型摘要没有缩短上下文' };
+    var why = Object.prototype.hasOwnProperty.call(cause, it.reason) ? cause[it.reason] : '摘要未能生成';
+    if (it.method === 'retained') return { title: '已保留原消息', meta: '整理后未节省空间',
+      tip: '本次整理未替换原消息。点开查看用量。' };
+    if (it.method === 'page_ledger') return { title: '已在本地整理逐页笔记', meta: '',
+      tip: '合并了连续翻页记录，保留了观察笔记和未核实项。点开查看。' };
+    if (it.method === 'local') return { title: '已用本地清单保留进度', meta: why,
+      tip: '本次模型摘要未采用。可以展开查看原要求、工具记录和待处理项。完整会话仍在本机。' };
+    var retried = it.method === 'model' && it.attempts > 1 ? why + '，重试后已整理' : '';
+    if (!it.manual) return { title: '上下文快满了，较早的过程已整理成摘要', meta: retried,
       tip: '模型一次能看的内容有限。快装满时，前面的步骤自动压成一段摘要；你的原话和最近几步原样留着。点开看摘要。' };
-    var bits = [];
+    var bits = retried ? [retried] : [];
     if (it.secs >= 1) bits.push('用了 ' + formatElapsed(it.secs));
     if (typeof it.before === 'number' && typeof it.after === 'number' && it.before > it.after) bits.push(kTokens(it.before) + ' → ' + kTokens(it.after));
     return { title: '已整理上下文', meta: bits.join(' · '),
@@ -1432,6 +1569,7 @@
   /** 对话区底部"正在整理"那一行的字。 */
   function compactLiveText(v) {
     v = v || {};
+    if (v.autoCompactSince != null) return '正在整理上下文，完成后自动接着做…';
     if (v.compacting) return '正在整理上下文，给后面腾地方…';
     if (v.compactQueued) return '收到。手上这一步做完就整理上下文';
     return '';
@@ -1456,7 +1594,7 @@
     opts = opts || {};
     if (!opts.enabled || opts.before === opts.status) return null;
     if (opts.visible && opts.here) return null;
-    var what = { done: '做完了', waiting_approval: '等你批准', waiting_input: '等你回答', failed: '出错了，停下了' }[opts.status];
+    var what = { done: verificationText(opts.meta) || '做完了', waiting_approval: '等你批准', waiting_input: '等你回答', failed: '出错了，停下了' }[opts.status];
     if (!what) return null;
     if (opts.status === 'done' && opts.before !== 'running') return null;      // 只在"正在做 → 做完"时说
     return { title: what, body: clip(opts.title || '对话', 60) };
@@ -1483,13 +1621,18 @@
     var model = str(st.model || info.model);
     // 新版后端：对话最近一次实际用的端点和模型，显示成"端点名 · 模型名"
     var epName = str(st.endpoint);
-    rows.push({ label: '模型', value: (epName && model ? epName + ' · ' + model : model || epName) || '未知' });
+    var actual = (epName && model ? epName + ' · ' + model : model || epName) || '未知';
+    if (st.last_route) {
+      rows.push({ label: '上次请求', value: actual });
+      if (windowText(st.last_route.window)) rows.push({ label: '上次窗口', value: windowText(st.last_route.window) });
+      rows.push({ label: '首选模型', value: str((endpointRows(info)[0] || {}).model || info.model) || '未知' });
+    } else rows.push({ label: '模型', value: actual });
     // 内核只写名字；过渡内核时下面一行小字指到设置页。给开发者看的原话（kernel_notice）只放在设置 → 高级
     var kn = st.kernel || info.kernel;
     rows.push(kn === 'langgraph' ? { label: '内核', value: 'LangGraph' }
       : { label: '内核', value: kernelLabel(kn), hint: kn === 'builtin' || !kn ? '详情见 设置 → 高级' : '' });
     if (st.context) rows.push({ label: '上下文', value: usedOf(st.context) || '未知', mono: true });
-    if (windowText(st.window)) rows.push({ label: '上下文大小', value: windowText(st.window) });
+    if (windowText(st.window)) rows.push({ label: st.last_route ? '默认窗口' : '上下文大小', value: windowText(st.window) });
     if (st.window && typeof st.window.max_output === 'number' && st.window.max_output > 0) {
       rows.push({ label: '一次最多写', value: groupNum(st.window.max_output), mono: true });
     }
@@ -1497,6 +1640,7 @@
     // 用量（版本 21）：问了模型几次、发出去和收回来各多少 token
     var us = st.usage && typeof st.usage === 'object' ? st.usage : null;
     if (us && us.session) rows.push({ label: '这个对话的用量', value: tokenUsageText(us.session), mono: true });
+    if (us && us.children && us.children.calls > 0) rows.push({ label: '子代理用量（另计）', value: tokenUsageText(us.children), mono: true });
     if (us && us.today) rows.push({ label: '今天全部对话', value: tokenUsageText(us.today), mono: true });
     var mem = st.memory && typeof st.memory === 'object' ? st.memory : (info.memory && typeof info.memory === 'object' ? info.memory : null);
     if (mem) {
@@ -1535,6 +1679,7 @@
       alive: m.alive === true ? true : m.alive === false ? false : null,
       tools: triState(m.tools), vision: triState(m.vision), pointing: pointing,
       context: posNum(m.context), context_detected: posNum(m.context_detected),
+      batch_images: posNum(m.batch_images), view_count: posNum(m.view_count),
       context_source: str(m.context_source), context_configured: posNum(m.context_configured),
       context_margin: typeof m.context_margin === 'number' && m.context_margin > 0 ? m.context_margin : 0,
       context_auto: m.context_auto !== false,
@@ -1564,6 +1709,7 @@
       var x = { id: str(f.id), name: str(f.name) || str(f.id), ok: f.ok !== false, unknown: !!f.unknown,
                 reason_kind: str(f.reason_kind), reason: f.ok === false ? str(f.reason) : '',
                 via: str(f.via), fallback: f.ok === false ? str(f.fallback) : '' };
+      if (f.by_ocr === true) x.by_ocr = true;
       if (byId[x.id]) return;
       byId[x.id] = x;
       features.push(x);
@@ -1655,7 +1801,9 @@
     }
     if (m.max_output) parts.push('一次最多写 ' + groupNum(m.max_output));
     parts.push('看图：' + (m.vision === true ? '能' : m.vision === false ? '不能' : '还没检测出来'));
-    return parts.join('；');
+    if (m.vision && m.batch_images) parts.push('每批最多 ' + m.batch_images + ' 张原图' +
+      (m.view_count ? '，单份文件每次最多 ' + m.view_count + ' 张' : ''));
+    return parts.join('  ·  ');
   }
 
   /** 新对话页要不要提醒"还没有添加模型"：不是演示模型，而且一个模型都没有。老后端不给 endpoints 时不提醒。 */
@@ -1768,6 +1916,11 @@
    * 返回 {verb, target, icon, where, hidden}；where 是"页面标题 · 域名"，展开后显示。 */
   function stepText(it) {
     it = it || {};
+    if (it.tool === 'spawn_agent' && it.groups) {
+      return { verb: it.itemList ? '分组分析' : '分组阅读',
+        target: it.files + (it.itemList ? ' 条记录，分成 ' : ' 份附件，分成 ') + it.groups + ' 组' +
+        (it.parallel ? '，同时最多读 ' + it.parallel + ' 组' : ''), icon: 'book', where: '', hidden: false };
+    }
     var d = displayOf(it.display);
     if (d) {
       return { verb: d.title, target: '', icon: d.kind === 'desktop' ? 'monitor' : d.kind === 'kb' ? 'book' : d.kind === 'tool_load' ? 'tools' : 'globe',
@@ -1777,13 +1930,30 @@
     return { verb: info.verb, target: info.target, icon: '', where: '', hidden: info.hidden };
   }
 
+  function fileApprovalNote(it) {
+    if (it.risk !== 'original' && it.risk !== 'overwrite') return '';
+    if (it.tool === 'move_file') return '批准后会移动或重命名，原路径将发生变化。拒绝会保留原位置。';
+    var effect = {
+      write_docx: '会重写整份 Word 文档，原有排版和未包含在新正文中的内容可能丢失。',
+      write_xlsx: '会替换整个 Excel 工作簿，未列出的工作表和公式不会保留。',
+      excel_diff: '会用对账结果替换整个输出工作簿。请核对输出路径。',
+      write_pptx: '会重写整份演示文稿。',
+      write_file: '会用新内容替换整个文件。',
+      edit_file: '会替换文件中指定的文字。',
+      restore_file: '会用旧版本替换当前文件。'
+    }[it.tool] || '会修改已有文件。';
+    return '批准后' + effect + '修改前会保留旧版本。' +
+      (it.risk === 'original' ? '本次批准仅生效一次。拒绝后原件不变，请通过成品卡确认是否已另存副本。' : '');
+  }
+
   /** 批准卡片上"以后都允许"那个按钮：browser_open、web_fetch → 这个网站；浏览器其他动作、桌面、删除、保存技能 → 不给。 */
   function alwaysOption(it) {
     it = it || {};
     var d = displayOf(it.display);
-    if (it.risk === 'delete' || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
+    if (['delete', 'original', 'native_input', 'own_submit'].indexOf(it.risk) >= 0 || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
     if (it.hook) return null;                         // 钩子要求先问的：设成"以后都允许"也照样会问，所以不给这个按钮
     if (it.risk === 'read_outside' || it.risk === 'write_outside') return null;      // 想以后都直接读、直接存：改成「全放行」（卡片上有说明）
+    if (it.tool === 'read_file' && it.risk === 'read') return { label: '以后允许工作区内读取', title: '仅跳过对工作区内读取文件的询问，可在设置里撤销。' };
     if (it.tool === 'browser_open' || it.tool === 'web_fetch') {
       var host = d && d.host ? d.host : '';
       if (!host) { var m = /^https?:\/\/([^\/?#:]+)/i.exec(str(parseArgs(it.args).url)); host = m ? m[1].toLowerCase() : ''; }
@@ -2225,6 +2395,25 @@
    *   还在做：since 是"从哪一刻起算"（秒，now - since 就是已经用的时间），界面每秒更新；secs 是 null。
    *   停下了：secs 是这一轮一共做了多少秒（没有计时数据时退回"第一步开始到最后一步结束"）。
    */
+  function addScanPages(it, s) {
+    if (!s || typeof s.path !== 'string' || !s.path || typeof s.version !== 'string' || !s.version ||
+        !Array.isArray(s.pages) || !Number.isSafeInteger(s.total) || s.total < 1) return;
+    var pages = s.pages.filter(function (n) { return Number.isSafeInteger(n) && n > 0 && n <= s.total; });
+    if (!pages.length) return;
+    var rows = it.scanPages || (it.scanPages = Object.create(null));
+    var r = rows[s.path];
+    if (!r || r.version !== s.version || r.total !== s.total) {
+      r = rows[s.path] = { version: s.version, total: s.total, seen: Object.create(null), count: 0, first: s.total, last: 0 };
+    }
+    pages.forEach(function (n) {
+      if (r.seen[n]) return;
+      r.seen[n] = 1;
+      r.count++;
+      r.first = Math.min(r.first, n);
+      r.last = Math.max(r.last, n);
+    });
+  }
+
   function foldSteps(steps, opts) {
     opts = opts || {};
     var list = (steps || []).filter(isStep);
@@ -2240,10 +2429,11 @@
     var text, note = '';
     if (running) {
       if (cur) {
-        var info = toolInfo(cur.tool, cur.args, cur.risk);
+        var info = cur.groups ? stepText(cur) : toolInfo(cur.tool, cur.args, cur.risk);
         text = '正在：' + info.verb + (info.target ? ' ' + info.target : '') + '…' + (cur.progress ? '（' + cur.progress + '）' : '');
       } else {
-        text = (n ? '做了 ' + n + ' 步，' : '') + (opts.writing ? '正在写回答…' : n ? '正在想下一步…' : '正在想…');
+        text = (n ? '做了 ' + n + ' 步，' : '') + (opts.writing ? '正在写回答…'
+          : opts.reconnecting ? '正在等模型恢复…' : n ? '正在想下一步…' : '正在想…');
       }
       if (failed) note = '有 ' + failed + ' 步出错';
     } else {
@@ -2264,7 +2454,16 @@
       });
       secs = t0 && t1 >= t0 ? t1 - t0 : null;
     }
-    return { text: text, note: note, running: running, failed: failed, looped: looped, count: n, waiting: waiting,
+    var records = cur && cur.scanPages;
+    var scans = records ? Object.keys(records).map(function (path) {
+      // 普通阅读与逐页笔记可以出现在同一份 PDF 中。只有从第 1 页连续记到这里才画进度条。
+      var r = records[path], prefix = r.count === r.last;
+      var label = '已存 ' + r.count + ' 页笔记';
+      if (prefix) label = '逐页笔记 ' + r.count + ' / ' + r.total + ' 页';
+      else if (r.last - r.first + 1 === r.count) label = '第 ' + r.first + (r.first === r.last ? '' : '–' + r.last) + ' 页笔记';
+      return { path: path, count: r.count, total: r.total, prefix: prefix, label: label };
+    }) : [];
+    return { text: text, note: note, running: running, failed: failed, looped: looped, count: n, waiting: waiting, scans: scans,
              current: running && cur ? cur.key : null, secs: secs, since: since };
   }
 
@@ -2283,7 +2482,7 @@
    * 这一轮做出来的文件收成文件卡片，放在这一轮最后。
    * 返回 [{type:'item', key, item} | {type:'steps', key, steps, fold} | {type:'files', key, files}]。
    */
-  function groupTimeline(items, status) {
+  function groupTimeline(items, status, reconnecting) {
     items = Array.isArray(items) ? items : [];
     var out = [], turn = null;
     function begin(key, info) {
@@ -2302,7 +2501,8 @@
       // 没有步骤的一轮：正在做、或者有计时，也显示这一行（"正在想… 3 秒" / "用了 6 秒"）
       if (!turn.group && (live || (turn.info && turn.info.active >= 1))) group();
       if (turn.group) {
-        turn.group.fold = foldSteps(turn.group.steps, { live: live, waiting: turn.waiting, waitText: turn.waitText, writing: turn.writing, turn: turn.info });
+        turn.group.fold = foldSteps(turn.group.steps, { live: live, waiting: turn.waiting, waitText: turn.waitText,
+          writing: turn.writing, reconnecting: live && reconnecting, turn: turn.info });
         // 停下了、没有步骤、也没有可说的：不占地方
         var f = turn.group.fold;
         if (!f.running && !f.count && !f.text && !(f.secs >= 1)) out.splice(out.indexOf(turn.group), 1);
@@ -2452,6 +2652,8 @@
   }
 
   var IMAGE_TYPE = /^image\/(png|jpe?g|gif|webp|bmp)$/i;
+  var MAX_IMAGES = 4, MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+  var MAX_FILES = 20;      // 和后端 check_files 一致
 
   /** 拖进来、粘贴进来、选出来的文件分两类：能给模型看的图片走原来的看图路径，其他的上传。 */
   function splitFiles(list) {
@@ -2461,6 +2663,24 @@
       if (IMAGE_TYPE.test(str(f.type))) r.images.push(f); else r.others.push(f);
     });
     return r;
+  }
+
+  /** 同一批扫描件保留原顺序和文件名。剪贴板图片不会因超限自动写进工作区。 */
+  function attachmentPlan(list, imageCount, fileCount, source) {
+    var parts = splitFiles(list);
+    var mixed = parts.others.length > 0 && parts.images.length > 0;
+    var bulk = imageCount + parts.images.length > MAX_IMAGES ||
+      parts.images.some(function (f) { return f.size > MAX_IMAGE_BYTES; }) || (mixed && source !== 'paste');
+    if (bulk) {
+      if (source === 'paste') return { error: '一次可直接贴 4 张图片，每张最多 5 MB。更多图片请用「上传附件」批量选择。' };
+      var selected = Array.prototype.filter.call(list, Boolean);
+      parts = { images: [], others: selected,
+        notice: selected.length + (mixed ? ' 份附件' : ' 张图片') + '按原顺序添加到工作区的「上传」文件夹，保留文件名。' };
+    }
+    if (fileCount + parts.others.length > MAX_FILES) {
+      return { error: '一次最多带 20 个文件，这一批未添加。文件多时可用「＋ → 添加已有文件夹」。' };
+    }
+    return parts;
   }
 
   /** 上传上限（字节）。后端在 /api/state 里给了 upload_max_mb 就用它，否则按 50 MB。 */
@@ -3120,7 +3340,19 @@
     return null;
   }
 
-  /** 选好文件后把 "#文件名" 从输入框里去掉。返回 {value, caret}。 */
+  /** @ 用本地工作区，# 继续限定知识库。只识别独立的 @，避免干扰邮箱地址。 */
+  function workspaceQuery(value, caret) {
+    var v = str(value).slice(0, caret), m = /(?:^|[^a-z0-9_.+\-@＠])[@＠]([^\n\r@＠]*)$/i.exec(v);
+    if (!m || /^\s/.test(m[1])) return null;
+    var q = m[1].replace(/\\/g, '/');
+    var tok = { start: v.length - m[1].length - 1, end: v.length, q: q, workspace: true };
+    if (q.length > 512 || /^(?:\/|[a-z]:)/i.test(q) || q.split('/').some(function (s, i, parts) {
+      return s === '..' || i < parts.length - 1 && (s.startsWith('.') || s.startsWith('~$'));
+    })) tok.blocked = true;
+    return tok;
+  }
+
+  /** 从草稿中去掉已经转换成引用的 @ 或 # 字段。返回 {value, caret}。 */
   function dropHashToken(value, tok) {
     var v = str(value);
     if (!tok) return { value: v, caret: v.length };
@@ -3216,17 +3448,24 @@
   }
 
   /** 填好的值放进 prompt。可选的空没填：连同它前面紧挨着的标点一起去掉。填进去的值是普通文字，不再解析里面的 {{}}。 */
-  function renderTpl(prompt, values) {
+  function renderTpl(prompt, values, preview, params) {
     values = values || {};
-    var s = str(prompt);
-    return s.replace(/([，,、；;：:。．.\s]*)\{\{\s*([^{}]*?)\s*\}\}/g, function (all, lead, inner) {
-      var p = parseTplSlot(inner);
-      if (!p) return all;
-      var v = values[p.name] == null ? '' : str(values[p.name]).trim();
-      if (v) return lead + v;
-      if (!p.required) return '';
-      return lead + all.slice(lead.length);
-    }).replace(/[ \t]{2,}/g, ' ');
+    var defs = Object.create(null), s = str(prompt), out = '', pos = 0;
+    (params || []).forEach(function (p) { defs[p.name] = p; });
+    // 和后端一致，只遍历原始模板。填进来的值可能包含连续空格或花括号。
+    s.replace(/\{\{\s*([^{}]*?)\s*\}\}/g, function (all, inner, start) {
+      var slot = parseTplSlot(inner);
+      if (!slot || (params && !defs[slot.name])) return all;
+      var p = defs[slot.name] || slot;
+      var v = Object.prototype.hasOwnProperty.call(values, p.name) ? str(values[p.name]).trim() : '';
+      out += s.slice(pos, start);
+      if (v || p['default']) out += v || p['default'];
+      else if (!p.required) out = out.trimEnd().replace(/[，,、；;：:。.！!？?]$/, '').trimEnd();
+      else out += preview ? '「' + p.name + '」' : all;
+      pos = start + all.length;
+      return all;
+    });
+    return out + s.slice(pos);
   }
 
   /** 必填没填的空（名字列表）。 */
@@ -3338,7 +3577,8 @@
   /* ---------- 工具组（第 3 节） ---------- */
 
   var TOOLSET_NAMES = { core: '常用工具', files: '整理文件', excel: '处理 Excel', analysis: '查询和比对表格', docs: '生成 Word 和 PPT', kb: '查公司资料库',
-    kb_add: '收录资料', memory: '记忆和历史', browser: '操作网页', desktop: '操作桌面程序', web: '联网搜索', code: '运行分析代码', auto: '定时任务和技能' };
+    kb_add: '收录资料', memory: '记忆和历史', browser: '操作网页', desktop: '操作桌面程序', web: '联网搜索', code: '代码和图表',
+    office_review: '文档复核', folders: '新建文件夹', auto: '定时任务和技能' };
 
   /** 组的中文名。list 是 GET /api/toolsets 的结果（有就用它的 name）；mcp:名字 → "外部系统：名字"。 */
   function toolsetName(id, list) {
@@ -3387,6 +3627,7 @@
   }
 
   var SETTING_KEY_TEXT = { endpoints: '模型服务', embedding: '向量模型', rerank: '重排模型', asr: '语音识别', web: '联网',
+    'desktop.enabled': 'Windows 桌面操作',
     browser: '操作网页', 'browser.allowed_domains': '允许打开的网站', 'browser.blocked_domains': '不许打开的网站', kb: '资料库检索',
     'kb.top_k': '每次检索取几条', 'kb.min_cover': '关键词检索的门槛', 'kb.min_sim': '语义检索的门槛', 'kb.cards': '文档摘要',
     tools: '工具', 'tools.lazy': '工具按需加载', 'tools.loop_guard': '重复调用检测', 'ui.theme': '主题', approval_mode: '批准方式',
@@ -3545,7 +3786,85 @@
     return b;
   }
 
+  // 轨迹只用同一轮的公开字段。摘要可用于排查，不包含路径、会话编号、输入和工具原文。
+  var TRACE_VERBS = {
+    user_message: '收到任务', steer: '补充要求', model: '模型返回', local: '本地处理', image_observation: '核对图片',
+    split: '自动分组', approval: '申请批准', decision: '审批决定', tool: '工具操作', artifact: '生成文件',
+    retry: '准备重试', run_continued: '继续运行', summary: '整理上下文', coverage: '文件有待核对',
+    incomplete: '交付仍有缺口', status: '任务状态', error: '运行出错', question: '等待员工处理',
+    answer: '收到答复', loop_guard: '拦截重复操作'
+  };
+  var TRACE_STATES = {
+    done: '已返回', failed: '失败', paused: '已暂停', running: '执行中', awaiting: '等待审批',
+    requested: '已申请', approved: '已批准', denied: '未获批准', voided: '已作废', skipped: '未压缩',
+    missing: '无回执', recorded: '结果已保存', unknown: '结果未知', cancelled: '已取消'
+  };
+  function traceState(r) {
+    if (!r.state) return '';
+    if (r.kind === 'status') return r.state === 'done' ? '本轮结束' : statusText(r.state);
+    if (r.kind === 'summary' && r.state === 'done') return '已保存';
+    if (r.kind === 'tool' && r.code === 'unknown_result') return '结果未知';
+    if (r.kind === 'tool' && r.code === 'committed_unverified') return '已写出，待核对';
+    if (r.kind === 'tool' && (r.code === 'timeout' || r.code === 'office_timeout')) return '超时';
+    return TRACE_STATES[r.state] || '';
+  }
+  function traceLabel(r) {
+    if (r.kind === 'user_message' && r.group) return '接收分工';
+    if (r.kind === 'tool' && r.tool === 'spawn_agent') return '分派工作';
+    if (r.kind === 'tool' && Object.prototype.hasOwnProperty.call(TOOLS, r.tool)) return TOOLS[r.tool][0];
+    return TRACE_VERBS[r.kind] || '事件';
+  }
+  function traceRows(rows, filter, query, group) {
+    var q = str(query).toLowerCase().trim();
+    return rows.filter(function (r) {
+      if (group && r.group !== group) return false;
+      if (filter === 'attention' && !r.attention) return false;
+      if (filter === 'approval' && r.kind !== 'approval' && r.kind !== 'decision') return false;
+      if (filter === 'tool' && r.kind !== 'tool') return false;
+      if (filter === 'model' && ['model','summary','retry','image_observation'].indexOf(r.kind) < 0) return false;
+      if (!q) return true;
+      return [r.tool, r.name, traceLabel(r), traceState(r), r.http || '', r.code || '',
+        r.batch ? '同批并发读取' : '', r.nested ? '组合调用' : '', r.group ? '第 ' + r.group + ' 组' : '主任务']
+        .join(' ').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  function traceNumbers(d) {
+    var e = d.events || [], f = d.files || [], g = d.groups || [];
+    return {
+      tools: e.filter(function (r) { return r.kind === 'tool'; }).length,
+      unknown: e.filter(function (r) { return r.kind === 'tool' && (r.state === 'unknown' || r.state === 'missing'); }).length,
+      retries: e.filter(function (r) { return r.kind === 'retry'; }).length,
+      summaries: e.filter(function (r) { return r.kind === 'summary' && r.state === 'done'; }).length,
+      alerts: e.filter(function (r) { return r.attention; }).length,
+      files: f.length, gaps: f.filter(function (r) { return r.gap; }).length,
+      groups: Math.max(d.planned_groups || 0, g.length),
+      finishedGroups: g.filter(function (r) { return r.status === 'done'; }).length
+    };
+  }
+  function traceAdvice(d) {
+    var n = traceNumbers(d), parts = [];
+    if (!d.current) parts.push('正在查看历史轮次。');
+    if (n.unknown) parts.push('有 ' + n.unknown + ' 次操作结果未知，请先核对现场，避免重复执行。');
+    if (d.current) {
+      if (d.status === 'waiting_input') parts.push('请回原任务卡回答问题或确认接管结果。');
+      if (d.pending) parts.push('还有 ' + d.pending + ' 项审批，请回原任务卡处理。');
+      if (d.status === 'paused') parts.push('当前已暂停，回到对话输入“继续”才能接着做。');
+      if (d.queue) parts.push('已保留 ' + d.queue + ' 条排队消息。');
+      if (d.status === 'running' && !n.unknown && !d.pending) parts.push('执行中，分组交回后才会计入主任务的读取记录。');
+    }
+    if (n.gaps && (!d.current || d.status !== 'running')) parts.push('有 ' + n.gaps + ' 项读取记录待核对。');
+    return parts.join('');
+  }
+  function traceDigest(d) {
+    var n = traceNumbers(d);
+    return ['CompanyAgent · 本轮排查摘要',
+      '工具记录 ' + n.tools + '，结果未知 ' + n.unknown + '，重试 ' + n.retries + '，保存摘要 ' + n.summaries,
+      '文件记录 ' + n.files + '，待核对 ' + n.gaps + '，已结束分组 ' + n.finishedGroups + '/' + n.groups,
+      '待审批 ' + (d.pending || 0) + '，排队 ' + (d.queue || 0) + '，需关注的事件 ' + n.alerts].join('\n');
+  }
+
   var Pure = {
+    traceRows: traceRows, traceAdvice: traceAdvice, traceDigest: traceDigest, traceNumbers: traceNumbers,
     escapeHtml: escapeHtml, unescapeHtml: unescapeHtml, safeUrl: safeUrl, stripThink: stripThink,
     splitFrames: splitFrames, webQueue: webQueue, bindWebPointer: bindWebPointer, openHumanCheck: openHumanCheck, humanCheckDone: humanCheckDone,
     sendHandoffAnswer: sendHandoffAnswer, pickedHandoff: pickedHandoff,
@@ -3554,8 +3873,8 @@
     normalizeHooks: normalizeHooks, hookCommandText: hookCommandText, parseHookCommand: parseHookCommand, hookWhenText: hookWhenText,
     hookLastText: hookLastText, hookTestText: hookTestText, hookNote: hookNote, hookRuleBody: hookRuleBody,
     renderInline: renderInline, renderMarkdown: renderMarkdown,
-    toolInfo: toolInfo, riskLabel: riskLabel, parseArgs: parseArgs, clip: clip,
-    statusText: statusText, needsAttention: needsAttention, isActive: isActive,
+    toolInfo: toolInfo, riskLabel: riskLabel, parseArgs: parseArgs, clip: clip, fileApprovalNote: fileApprovalNote,
+    statusText: statusText, modelWaitText: modelWaitText, needsAttention: needsAttention, isActive: isActive,
     newView: newView, reduceEvent: reduceEvent, applyPending: applyPending, buildView: buildView, attention: attention,
     applyListEvent: applyListEvent, groupTemplates: groupTemplates,
     formatTime: formatTime, relativeTime: relativeTime, groupSessions: groupSessions, listTime: listTime,
@@ -3572,7 +3891,8 @@
     isStep: isStep, foldSteps: foldSteps, groupTimeline: groupTimeline, normalizeFiles: normalizeFiles, attachState: attachState,
     sendMode: sendMode, defaultWorkspaceId: defaultWorkspaceId, startWorkspace: startWorkspace, folderList: folderList,
     pickSuggestions: pickSuggestions, isFileDrag: isFileDrag, uploadErrorText: uploadErrorText, uploadUrl: uploadUrl,
-    splitFiles: splitFiles, uploadLimit: uploadLimit, tooBigText: tooBigText, samePath: samePath, needsOnboard: needsOnboard,
+    splitFiles: splitFiles, attachmentPlan: attachmentPlan, uploadLimit: uploadLimit, tooBigText: tooBigText,
+    samePath: samePath, needsOnboard: needsOnboard,
     stepsSig: stepsSig, filesSig: filesSig,
     normalizeModes: normalizeModes, pickMode: pickMode, sessionMode: sessionMode, sessionsForMode: sessionsForMode,
     parseHash: parseHash, buildHash: buildHash, withMode: withMode, navItems: navItems,
@@ -3587,7 +3907,7 @@
     langText: langText, normCards: normCards, cardStatsText: cardStatsText, cardsReason: cardsReason, cardsBusy: cardsBusy, applyKbCards: applyKbCards, summaryByText: summaryByText,
     normDoc: normDoc, summaryLine: summaryLine, normCard: normCard, cardStateText: cardStateText, addTag: addTag, removeTag: removeTag,
     normLibTags: normLibTags, mergeTags: mergeTags, normScope: normScope, scopeEmpty: scopeEmpty, scopeBody: scopeBody, toggleIn: toggleIn,
-    scopeChips: scopeChips, scopeLabel: scopeLabel, hashQuery: hashQuery, dropHashToken: dropHashToken, searchDocs: searchDocs,
+    scopeChips: scopeChips, scopeLabel: scopeLabel, hashQuery: hashQuery, workspaceQuery: workspaceQuery, dropHashToken: dropHashToken, searchDocs: searchDocs,
     parseTplSlot: parseTplSlot, parseTplParams: parseTplParams, normTplParams: normTplParams, tplParams: tplParams, renderTpl: renderTpl,
     tplMissing: tplMissing, tplTypeText: tplTypeText, tplSourceText: tplSourceText, tplSlotProblems: tplSlotProblems, tplParamsText: tplParamsText,
     gapReasonText: gapReasonText, normGap: normGap, normGaps: normGaps, answerUseText: answerUseText, parseExpect: parseExpect,
@@ -3597,7 +3917,8 @@
     SLASH_COMMANDS: SLASH_COMMANDS, parseSlash: parseSlash, slashAvailable: slashAvailable, slashCommands: slashCommands,
     filterSlash: filterSlash, findSlash: findSlash, resolveSlash: resolveSlash, slashFill: slashFill, messageBody: messageBody,
     skillNoteText: skillNoteText, skillKind: skillKind, skillUsageText: skillUsageText, channelsSummary: channelsSummary, channelState: channelState,
-    matchMode: matchMode, matchTheme: matchTheme, compactText: compactText, kTokens: kTokens, summaryHead: summaryHead, compactLiveText: compactLiveText,
+    matchMode: matchMode, matchTheme: matchTheme, compactText: compactText, kTokens: kTokens, summaryHead: summaryHead,
+    summaryStats: summaryStats, compactLiveText: compactLiveText,
     groupNum: groupNum, statusRows: statusRows,
     normalizeCaps: normalizeCaps, capsFromError: capsFromError, featureGate: featureGate, modelRows: modelRows,
     contextHint: contextHint, windowText: windowText, modelFacts: modelFacts, needsModel: needsModel, sizeField: sizeField, contextFrom: contextFrom, modelChoices: modelChoices, endpointsToSave: endpointsToSave, modelPresets: modelPresets, isPrivateUrl: isPrivateUrl, newEndpoint: newEndpoint, SETTINGS_GROUPS: settingsGroups(), settingsSummary: settingsSummary,
@@ -3615,11 +3936,10 @@
    * ================================================================ */
 
   var MODES = [
-    { id: 'manual', label: '每步都问', desc: '每个动作都先问你。' },
-    { id: 'auto', label: '自动', desc: '当前文件夹里读文件、新建文件直接做；读文件夹以外的文件、往文件夹外面存、覆盖、删除、运行代码、对外发送先问你。' },
-    // 版本 34：原来写的是"除了删除，其他都直接做"，和实际不符（版本 30、33 又加了两样任何时候都问的）。照实写
-    { id: 'full', label: '全放行', desc: '这台电脑上的文件都能直接读（存密码、密钥的地方除外），做好的文件能存到桌面这些文件夹外面的地方，其他也都直接做。'
-      + '只有四样还先问你：删除、直接改你原有的文件、在你自己的 Chrome 里提交、存改技能。' }
+    { id: 'manual', label: '每步都问', desc: '主任务默认逐步确认，包括读取文件。已授权的工具和无风险操作可直接执行。' },
+    { id: 'auto', label: '自动', desc: '默认可在工作区读取、新建和做普通网页操作。读写工作区外文件、覆盖、执行代码或对外提交前先询问。' },
+    { id: 'full', label: '全放行', desc: '可直接读取工作区外普通文件、另存到允许的目录、执行代码和对外提交。'
+      + '删除、改原件、个人 Chrome 提交和 Windows 控件操作仍需确认。凭据目录仍受保护。' }
   ];
 
   var PAGES = {
@@ -3627,7 +3947,7 @@
     memory: { title: '记忆', sub: 'Agent 每次开始对话时会读这些内容。不对的可以改，不要的可以删。' },
     schedule: { title: '定时', sub: '到点自动新开一个对话去做。结果在对话列表里看。' },
     skills: { title: '技能', sub: '技能是做某类事的固定做法。遇到对应的事情，Agent 会先读说明再动手。' },
-    settings: { title: '设置', sub: '点一类进去改。右边写着现在的值。' }
+    settings: { title: '设置', sub: '管理外观、模型、权限和工作区。' }
   };
 
   var S = {
@@ -3639,6 +3959,7 @@
     sid: null,
     view: null,
     loading: false,
+    taskLoad: null,
     buffer: [],
     route: 'home',
     templates: [],
@@ -3651,7 +3972,7 @@
     open: {},          // 展开的步骤
     images: { home: [], composer: [] },
     files: { home: [], composer: [] },   // 输入框上方的附件 {name, size, state: uploading|done|error, path, error, file, ws}
-    composerSid: null,  // 对话页输入框里的附件属于哪个对话；换对话时清掉，免得串到别的对话里
+    draftKey: { home: '', composer: '' },
     defaultWs: null,    // 默认空间的编号；旧版后端没有时是 null
     rightOpen: false,   // 宽屏时右栏（计划与成品）是否打开，默认收起
     tplMore: false,     // 新对话页是否展开了全部示例
@@ -3659,6 +3980,7 @@
     noPicker: false,    // 这台机器弹不了选择窗口，直接用手工表单
     uploadMissing: false, // 后端没有上传接口
     busy: {},
+    stopping: Object.create(null),  // 每个会话单独等后端退出。切换对话时仍能停止别的任务。
     preview: null,
     dirty: {},
     rafPending: false,
@@ -3739,7 +4061,27 @@
 
   /* ---------------- 出错提示 ---------------- */
 
-  function toast(msg, kind, action) {
+  /** 顶部暂停条和底部队列都可换行。让通知跟随两者之间的可用区域。 */
+  function bindToastBounds() {
+    var host = $('toasts'), area = $('timeline-wrap');
+    if (!host || !area || typeof ResizeObserver === 'undefined') return;
+    var observer = new ResizeObserver(function () {
+      var rect = area.getBoundingClientRect();
+      if (!rect.width) {
+        host.style.removeProperty('--notice-top');
+        host.style.removeProperty('--notice-space');
+        host.classList.remove('short-stack');
+        return;
+      }
+      host.style.setProperty('--notice-top', Math.ceil(rect.top + 6) + 'px');
+      host.style.setProperty('--notice-space', Math.max(48, Math.floor(rect.height - 12)) + 'px');
+      host.classList.toggle('short-stack', rect.height < 210);
+    });
+    observer.observe(area);
+    if ($('task-banner')) observer.observe($('task-banner'));
+  }
+
+  function toast(msg, kind, action, owner) {
     var box = $('toasts');
     if (!box) return;
     var el = h('div', { class: 'toast toast-' + (kind || 'error'), role: kind === 'info' ? 'status' : 'alert' },
@@ -3750,6 +4092,7 @@
     }
     el.appendChild(h('button', { class: 'toast-x', type: 'button', 'aria-label': '关闭', text: '×', on: { click: function () { remove(); } } }));
     function remove() { if (el.parentNode) el.parentNode.removeChild(el); }
+    if (owner) owner.dismiss = remove;
     box.appendChild(el);
     while (box.children.length > 4) box.removeChild(box.firstChild);
     setTimeout(remove, kind === 'info' ? 5000 : 9000);
@@ -3782,8 +4125,12 @@
 
   /* ---------------- 接口 ---------------- */
 
-  function api(method, path, body) {
+  function api(method, path, body, signal, approvalAtSubmit) {
     var opt = { method: method, headers: { 'X-Token': S.token }, cache: 'no-store' };
+    if (signal) opt.signal = signal;
+    if (method === 'POST' && S.info.approval_mode && /^\/api\/(?:sessions|actions|settings)(?:\/|$)/.test(path)) {
+      opt.headers['X-Approval-Mode'] = approvalAtSubmit || S.info.approval_mode;
+    }
     if (body !== undefined) {
       opt.headers['Content-Type'] = 'application/json';
       opt.body = JSON.stringify(body);
@@ -3798,6 +4145,7 @@
           err.status = r.status;
           err.code = data && data.code ? str(data.code) : '';
           err.data = data;
+          if (err.code === 'approval_changed' || err.code === 'models_changed') refreshSettings();
           err.missing = msg === MISSING_API;   // 程序还是旧版本，没有这个接口
           throw err;
         }
@@ -3813,8 +4161,18 @@
     return null;
   }
 
-  function fileUrl(path, download) {
-    return apiUrl('/api/file', { workspace: S.wsId, path: path, download: download ? 1 : '', t: S.token });
+  function fileUrl(path, download, version) {
+    return apiUrl('/api/file', { workspace: S.wsId, path: path, version: version, download: download ? 1 : '', t: S.token });
+  }
+
+  function fileDownload(path, version, cls, body) {
+    var name = fileName(path), url = fileUrl(path, true, version);
+    return h('a', { class: cls, href: url, download: name, title: '下载 ' + name, 'aria-label': '下载 ' + name,
+      on: { click: function (e) {
+        if (!version) return;
+        e.preventDefault();
+        return fetchDownload(url, name);
+      } } }, body);
   }
 
   /* ---------------- 启动 ---------------- */
@@ -3927,29 +4285,26 @@
 
   function loadTemplates() {
     var m = S.mode;
-    if (S.tplBy[m]) { S.templates = S.tplBy[m]; renderTemplates(); return; }
-    api('GET', apiUrl('/api/templates', { mode: m })).then(function (list) {
+    if (S.tplBy[m]) { S.templates = S.tplBy[m]; renderTemplates(); return Promise.resolve(); }
+    S.templates = [];
+    renderTemplates();
+    return api('GET', apiUrl('/api/templates', { mode: m })).then(function (list) {
       // 老后端不认 mode，会把全部模板都给回来；按每项的 mode 再筛一遍（没写 mode 的算 CariAi）
       // 新后端（每项带 source）已经按模式筛好了，没写 mode 的两个模式都有，不再筛
       var arr = (Array.isArray(list) ? list : []).filter(function (t) { return !m || !t || t.source || (str(t.mode) || 'cariai') === m; });
       S.tplBy[m] = groupTemplates(arr);
-      if (S.mode === m) { S.templates = S.tplBy[m]; renderTemplates(); }
-    }, function () { S.templates = []; renderTemplates(); });
+      if (S.mode === m) { S.templates = S.tplBy[m]; renderTemplates(); refreshSlashCatalog(); }
+    }, function () { if (S.mode === m) { S.templates = []; renderTemplates(); } });
   }
 
   /** 切到一个空间（默认空间或某个文件夹），然后去 hash 指的页面（默认是新对话）。 */
   function setWorkspace(id, hash) {
     hash = hash || '#/new';
     if (!id || id === S.wsId) { go(hash); return; }
+    closeHash();
     S.wsId = id;
     try { localStorage.setItem('ca.ws', id); } catch (e) { /* 忽略 */ }
     S.sessions = [];
-    // 新对话页上已经传好的文件在原来的文件夹里，换了文件夹就用不了了
-    if (S.files.home.length) {
-      S.files.home = [];
-      renderFiles('home');
-      toast('换了文件夹，刚才添加的文件没有带过去。需要的话再添加一次。', 'info');
-    }
     resetSearch(true);
     renderWorkspace();
     renderTaskList();
@@ -4010,6 +4365,9 @@
   }
 
   function showView(name) {
+    // 切模式会先切换草稿，稍后才收到 hashchange。只关闭已经离开的输入框。
+    if (name !== 'home') closeComposerOverlays('home');
+    if (name !== 'task') closeComposerOverlays('composer');
     S.route = name;
     ['onboard', 'home', 'task', 'page'].forEach(function (v) { show($('view-' + v), v === name); });
     document.body.classList.toggle('no-right', name !== 'task');
@@ -4029,8 +4387,12 @@
   }
 
   function leaveTask() {
+    dismissResumeTip();
     SL.resumePick = null;
     S.sid = null;
+    S.taskLoad = null;
+    S.loading = false;
+    S.buffer = [];
     applyWeb();
     S.view = null;
     S.preview = null;
@@ -4172,7 +4534,8 @@
   function webConnect(sid) {
     webDisconnect();
     WEB.sid = sid;
-    webAttach(sid);
+    // 先确定排版，再请求首帧。否则用户看到的可能是上次关闭时不同宽高的页面。
+    WEB.attaching = true;
     WEB.sizeSent = '';
     webSize();
     webFetchState(sid);
@@ -4182,15 +4545,37 @@
   /** 告诉服务端面板画面区域有多大：网页按这个比例排版，画面正好铺满（宽至少 1024，再窄就缩小显示）。 */
   function webSize() {
     var stage = $('wp-stage');
-    if (!WEB.sid || !stage || !stage.clientWidth || !stage.clientHeight) return;
-    var key = WEB.sid + ':' + Math.round(stage.clientWidth / 8) + 'x' + Math.round(stage.clientHeight / 8);
-    if (key === WEB.sizeSent) return;
-    WEB.sizeSent = key;
-    api('POST', '/api/browser/size', { session_id: WEB.sid, width: stage.clientWidth, height: stage.clientHeight }).then(null, function () { WEB.sizeSent = ''; });
+    var sid = WEB.sid;
+    if (!sid || !stage || WEB.sizing) return;
+    var key = sid + ':' + Math.round(stage.clientWidth / 8) + 'x' + Math.round(stage.clientHeight / 8);
+    if (key !== WEB.sizeSent && stage.clientWidth >= 100 && stage.clientHeight >= 100) {
+      if (WEB.pointer) WEB.pointer.cancel();
+      var req = WEB.sizing = api('POST', '/api/browser/size', { session_id: sid, width: stage.clientWidth, height: stage.clientHeight });
+      req.then(function () {
+        if (WEB.sizing !== req) return;   // 中途关了面板或切换了任务
+        WEB.sizing = null;
+        WEB.sizeSent = key;
+        webSize();                       // 请求期间又改过大小，只补发最新的一次
+      }, function (err) {
+        if (WEB.sizing !== req) return;
+        if (err && err.status >= 400 && err.status < 500) {
+          WEB.sizing = null;
+          toast(err.message || '暂时无法调整网页，重新打开面板后再试。', 'warn');
+          return;
+        }
+        setTimeout(function () {
+          if (WEB.sizing === req) { WEB.sizing = null; webSize(); }
+        }, 1500);
+      });
+      return;
+    }
+    if (WEB.attaching) { WEB.attaching = false; webAttach(sid); }
   }
 
   function webDisconnect() {
     var sid = WEB.sid;
+    WEB.attaching = false;
+    WEB.sizing = null;
     if (WEB.pointer) WEB.pointer.cancel();
     // 已经松手的操作仍交给原标签页。中途关掉面板的，只释放已经发出的按下。
     var starts = new Set(), ends = new Set();
@@ -4209,13 +4594,16 @@
     WEB.busyNav = null;
     webDetach();
     var img = $('wp-img');
-    if (img) { img.onerror = null; img.src = BLANK_GIF; }     // 换掉 src，浏览器就会断开画面的连接
+    if (img) { img.hidden = true; img.onerror = null; img.src = BLANK_GIF; }     // 换掉 src，浏览器就会断开画面的连接
     WEB.sid = null;
   }
 
   function webFetchState(sid) {
+    var requestedAt = WEB.state;
     return api('GET', '/api/browser/state?session_id=' + encodeURIComponent(sid)).then(function (d) {
       d = d || {};
+      // 事件流已给出更新的网页或弹框时，不能用较早开始的查询覆盖它。
+      if (WEB.sid === sid && WEB.state !== requestedAt) return WEB.state;
       WEB.avail[sid] = d.available !== false;
       if (WEB.sid === sid) webSetState(d);
       if (S.sid === sid) renderWebToggle();
@@ -4325,6 +4713,10 @@
   function renderWebDialog(d) {
     var box = $('wp-dialog');
     if (!box) return;
+    var sid = WEB.sid;
+    var identity = d && d.dialog_id ? sid + '/' + d.dialog_id : '';
+    if (identity && identity === WEB.dialogIdentity) return;     // 保留焦点和员工正在填写的内容
+    WEB.dialogIdentity = identity;
     clear(box);
     box.hidden = !d;
     if (!d) return;
@@ -4334,13 +4726,16 @@
     box.appendChild(h('p', { class: 'wp-dialog-msg', text: str(d.message) }));
     var inp = d.type === 'prompt' ? h('input', { type: 'text', value: str(d['default']), 'aria-label': '要填的内容' }) : null;
     if (inp) box.appendChild(inp);
-    var sid = WEB.sid;
+    var sending = false;
     function answer(accept) {
-      if (WEB.sid !== sid) return;
-      var reply = api('POST', '/api/browser/dialog', { session_id: sid, accept: accept, text: inp ? inp.value : null })
+      if (WEB.sid !== sid || identity !== WEB.dialogIdentity || sending) return;
+      sending = true;
+      var reply = api('POST', '/api/browser/dialog', { session_id: sid, dialog_id: d.dialog_id, accept: accept, text: inp ? inp.value : null })
         .then(function (r) { if (!r || !r.ok) throw new Error('网页未收到这次弹框答复，请核对后重试。'); });
       return trackWebRequest(sid, reply.finally(function () {
-        if (WEB.sid === sid) return webFetchState(sid);
+        if (WEB.sid === sid && identity === WEB.dialogIdentity) return webFetchState(sid);
+      }).finally(function () {
+        sending = false;
       }));
     }
     var acts = h('div', { class: 'wp-dialog-acts' });
@@ -4458,6 +4853,7 @@
 
   function webPos(e) {
     var img = $('wp-img');
+    if (WEB.sizing || !img || img.hidden || !(img.naturalWidth > 1)) return null;
     var r = img.getBoundingClientRect();
     if (!r.width || !r.height) return null;
     var cl = function (v) { return Math.max(0, Math.min(1, v)); };
@@ -4561,6 +4957,10 @@
   function bindWeb() {
     var screen = $('wp-screen'), img = $('wp-img'), keys = $('wp-keys');
     if (!screen) return;
+    img.addEventListener('load', function () {
+      // 隐藏用于断开旧连接的 1×1 占位图，直到本次真正的画面已加载。
+      if (WEB.sid && img.src !== BLANK_GIF && img.naturalWidth > 1) img.hidden = false;
+    });
     [['wp-back', 'back', '后退'], ['wp-fwd', 'chevron', '前进'], ['wp-reload', 'reload', '刷新'], ['wp-close', 'x', '关闭']].forEach(function (b) {
       var el = $(b[0]);
       if (el && !el.firstChild) el.appendChild(icon(b[1], 16));
@@ -4670,6 +5070,7 @@
   /* ---------------- 左栏 ---------------- */
 
   function renderWorkspace() {
+    switchDraft('home', homeDraftKey());
     renderFolders();
     renderFolderTags();
   }
@@ -4678,6 +5079,26 @@
 
   /** 线条图标：16×16、线宽 1.5、圆头，颜色跟随文字。每个图标是几段 path。 */
   var ICONS = {
+    history: ['M2.25 6.5A5.8 5.8 0 1 1 3.2 11','M2 2.9v3.8h3.8M8 4.9v3.2l2 1.25'],
+    stopTask: ['M4.25 3.25h7.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1z'],
+    playTask: ['M4 3.1a.6.6 0 0 1 .9-.5l8 4.9a.6.6 0 0 1 0 1l-8 4.9a.6.6 0 0 1-.9-.5z'],
+    branch: ['M4 2.5v6c0 2.5 2 3.5 4.5 3.5h5M4 7.75c0-2.1 1.75-3.5 4-3.5h5.5','M11 2l2.5 2.25L11 6.5m0 3.25L13.5 12 11 14.25'],
+    editText: ['M3 10.75 11.5 2.25a.7.7 0 0 1 1 0l1.25 1.25a.7.7 0 0 1 0 1L5.25 13l-3 .75z','m9.75 4 2.25 2.25M8.5 13.5H14'],
+    trash: ['M2.5 4h11M6 4V2.25h4V4M4 4l.5 9.5h7L12 4M6.75 6.75v4m2.5-4v4'],
+    attach: ['m6.7 8.95 4.65-4.65a1.6 1.6 0 0 1 2.25 2.25l-6 6a3 3 0 0 1-4.25-4.25l6.3-6.25'],
+    template: ['M2.5 2.75h11v10.5h-11zM2.5 6.25h11m-7.5 0v7'],
+    contrast: ['M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 2v12M10 4v8M12 6v4'],
+    cube: ['M8 1.6 14 5v6L8 14.4 2 11V5zM2 5l6 3.3L14 5M8 8.3v6M5 3.3l6 3.35'],
+    library: ['M2.5 2.5v11m3-11v11m3-11v11M11 3l2.5 10.5'],
+    scope: ['M2.25 5V2.25H5M11 2.25h2.75V5M13.75 11v2.75H11M5 13.75H2.25V11','M8 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z'],
+    help: ['M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z','M6.2 6.25a1.85 1.85 0 1 1 2.55 1.7C8.2 8.2 8 8.6 8 9.2m0 2v.1'],
+    trace: ['M2 3.75h7m-4 4.25h9M2 12.25h5', 'M11 3.75h3M9.5 12.25H12'],
+    newChat: ['M3 10.75A5.8 5.8 0 1 1 5.15 13L2 14z','M8 5.5v5m-2.5-2.5h5'],
+    folderOpen: ['M2 11.5v-8h4.5l1.25 1.6H13v1.2', 'M2 12.8l1.9-5h10.3l-1.9 5H2z'],
+    folderNew: ['M8.75 4.5h-1.3L6 3H2v10h11V8.75', 'M12.5 2.3v4.4M10.3 4.5h4.4'],
+    shield: ['M8 1.8C6.5 3 4.8 3.5 2.8 3.9v3.6c0 3.2 2.7 5.6 5.2 6.7 2.5-1.1 5.2-3.5 5.2-6.7V3.9Q10 3.5 8 1.8Z','m5.8 7.8 1.6 1.6 3-3'],
+    expand: ['m4.25 6.4 3.75 3.5 3.75-3.5'],
+    mic: ['M6 4a2 2 0 0 1 4 0v3a2 2 0 0 1-4 0z', 'M3.5 7a4.5 4.5 0 0 0 9 0M8 11.5v2.75'],
     plus: ['M8 3.25v9.5M3.25 8h9.5'],
     search: ['M7 2.75a4.25 4.25 0 1 0 0 8.5 4.25 4.25 0 0 0 0-8.5z', 'M10.1 10.1l3.15 3.15'],
     sidebar: ['M2.75 3.25h10.5v9.5H2.75z', 'M6.25 3.25v9.5'],
@@ -4754,34 +5175,62 @@
     return !!w && (S.defaultWs == null || w.id !== S.defaultWs);
   }
 
-  /** 侧栏的"文件夹"小节和对话列表的标题。 */
+  /** 工作区树只加载当前模式下选中项目的对话，切换工作区时复用同一个列表和键盘事件。 */
   function renderFolders() {
-    var box = $('folder-list');
-    if (box) {
-      clear(box);
-      folderList(S.workspaces, S.defaultWs, S.wsId).forEach(function (f) {
-        // 默认空间存在时，再点一次当前文件夹就回到默认空间
-        var back = f.current && S.defaultWs != null;
-        box.appendChild(h('div', { class: 'folder-item' + (f.current ? ' is-current' : '') },
-          h('button', { class: 'folder-open', type: 'button', 'aria-current': f.current ? 'true' : null,
-            title: back ? '再点一次回到全部对话。位置：' + f.path : f.path,
-            on: { click: function () { setWorkspace(back ? S.defaultWs : f.id); } } },
-            icon(IC_FOLDER), h('span', { class: 'folder-name', text: f.name })),
-          h('button', { class: 'folder-more', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
-            'aria-label': '「' + f.name + '」的更多操作', title: '改名、移除',
-            on: { click: function (e) { openFolderMenu(e.currentTarget, f.id); } } }, '⋯')));
-      });
-      box.appendChild(h('button', { class: 'folder-add', type: 'button', disabled: S.picking, 'aria-busy': S.picking ? 'true' : null,
-        on: { click: function () { return connectFolder(); } } },
-        h('span', { class: 'folder-add-mark', 'aria-hidden': 'true', text: '+' }),
-        h('span', { text: S.picking ? '正在等你选择文件夹…' : '添加文件夹…' })));
+    var box = $('folder-list'), tasks = $('task-list'), add = $('folder-connect');
+    if (add) {
+      add.disabled = !!S.picking;
+      add.setAttribute('aria-busy', S.picking ? 'true' : 'false');
+      add.title = S.picking ? '正在等你选择文件夹…' : '添加已有文件夹';
     }
-    var w = ws(), here = inFolder() && S.defaultWs != null;
-    setText($('list-caption'), here ? '「' + w.name + '」里的对话' : '对话');
-    show($('list-all'), here);
-    // 不在文件夹里时，列表自己按时间分了组，上面不再写"对话"
-    var lc = $('list-caption');
-    if (lc && lc.parentNode) show(lc.parentNode, here);
+    if (!box || !tasks) return;
+    var previous = box.dataset.active, scroll = box.scrollTop;
+    var folders = folderList(S.workspaces, S.defaultWs, S.wsId);
+    var def = S.workspaces.find(function (w) { return w.id === S.defaultWs; });
+    if (def) folders.unshift({ id: def.id, name: def.name === '默认' ? '默认工作区' : def.name || '默认工作区', path: def.path, current: def.id === S.wsId });
+    clear(box);
+    folders.forEach(function (f) {
+      var current = f.current;
+      var row = h('div', { class: 'folder-item' + (current ? ' is-current' : '') },
+        h('button', { class: 'folder-open', type: 'button', 'aria-current': current ? 'true' : null,
+          title: f.path, on: { click: function () {
+            if (current) { tasks.hidden = !tasks.hidden; this.setAttribute('aria-expanded', String(!tasks.hidden)); slideNav(); }
+            else setWorkspace(f.id);
+          } }, 'aria-expanded': current && !tasks.hidden ? 'true' : 'false' },
+          icon(current ? 'folderOpen' : IC_FOLDER), h('span', { class: 'folder-name', text: f.name })),
+        h('button', { class: 'folder-more', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+          'aria-label': '「' + f.name + '」的更多操作', title: '文件夹操作',
+          on: { click: function (e) { openFolderMenu(e.currentTarget, f.id); } } }, '⋯'));
+      box.appendChild(row);
+      if (current) {
+        if (previous !== f.id) { tasks.hidden = false; row.firstChild.setAttribute('aria-expanded', 'true'); }
+        box.appendChild(tasks);
+      }
+    });
+    if (!box.contains(tasks)) box.appendChild(tasks);
+    box.dataset.active = S.wsId || '';
+    var active = box.querySelector('.is-current.folder-item');
+    box.scrollTop = scroll;
+    if (active && previous !== S.wsId && (active.offsetTop < scroll || active.offsetTop + 76 > scroll + box.clientHeight)) {
+      box.scrollTop = Math.max(0, active.offsetTop - 36);
+    }
+  }
+
+  function showWorkspaceSearch(open) {
+    var input = $('task-search');
+    $('search-toggle').setAttribute('aria-expanded', String(open));
+    show($('workspace-search'), open);
+    if (open) {
+      var row = document.querySelector('.folder-item.is-current .folder-open');
+      if (row) row.setAttribute('aria-expanded', 'true');
+      $('task-list').hidden = false;
+      input.focus();
+      input.select();
+    } else {
+      resetSearch(true);
+      renderTaskList();
+      $('search-toggle').focus();
+    }
   }
 
   /** 输入框上方的"在「某某」文件夹里"。在默认空间时什么都不显示。 */
@@ -4862,6 +5311,7 @@
     openPop('folder-menu', btn, function (m) {
       m.appendChild(h('div', { class: 'menu-caption mono', text: w.path }));
       m.appendChild(menuItem('在这里开新对话', '', function () { setWorkspace(w.id); }));
+      m.appendChild(menuItem('新建子文件夹', '建好后作为独立工作区打开', function () { openFolderDialog(true, w.path); }));
       m.appendChild(menuItem('改名…', '', function () { return renameFolder(w); }));
       m.appendChild(menuItem('说明和网络设置…', '告诉 Agent 这个文件夹里是什么', function () { setWorkspace(w.id, '#/settings/folder'); }));
       if (!w.is_default) {
@@ -4943,49 +5393,105 @@
     });
   }
 
-  var dialog = { returnFocus: null };
+  var dialog = { returnFocus: null, creating: false, saving: false, picking: false };
 
-  function openFolderDialog() {
+  function updateDestination() {
+    var parent = $('folder-path').value.trim(), name = $('folder-name').value.trim();
+    var sep = parent.indexOf('\\') >= 0 ? '\\' : '/';
+    setText($('folder-destination'), dialog.creating && parent && name
+      ? '将创建 ' + parent.replace(/[\\/]+$/, '') + sep + name
+      : '可粘贴电脑上的完整路径。');
+  }
+
+  function openFolderDialog(creating, parent) {
     var d = $('folder-dialog');
-    if (!d) return;
+    if (!d || dialog.saving || dialog.picking) return;
     closeMenus();
     if (d.hidden) dialog.returnFocus = document.activeElement;
-    var err = $('folder-error');
-    if (err) err.hidden = true;
+    dialog.creating = !!creating;
+    setText($('folder-dialog-title'), creating ? '新建文件夹' : '添加已有文件夹');
+    setText($('folder-explain'), creating ? '在本机创建一个空文件夹，并将它作为工作区打开。' : '连接这个文件夹，原有文件保留在原处。');
+    setText($('folder-submit'), creating ? '创建并打开' : '添加已有文件夹');
+    setText($('folder-path-label'), creating ? '上级文件夹' : '文件夹路径');
+    setText($('folder-name-label'), creating ? '文件夹名称' : '显示名称（可选）');
+    $('folder-name').placeholder = creating ? '例如 招聘项目' : '默认使用文件夹名称';
+    $('folder-name').required = !!creating;
+    $('folder-name').value = '';
+    $('folder-path').value = creating ? parent || (ws() || {}).path || '' : '';
+    $('folder-browse').hidden = !!S.noPicker;
+    $('folder-error').hidden = true;
+    updateDestination();
     d.hidden = false;
     syncScrim();
-    var path = $('folder-path');
-    if (path) setTimeout(function () { try { path.focus(); } catch (e) { /* 忽略 */ } }, 0);
+    $(creating ? 'folder-name' : 'folder-path').focus();
+  }
+
+  function browseFolderParent() {
+    if (dialog.picking || dialog.saving || S.picking) return;
+    dialog.picking = true;
+    $('folder-browse').disabled = $('folder-submit').disabled = true;
+    $('folder-error').hidden = true;
+    return api('POST', '/api/pick_folder', {}).then(function (d) {
+      if (!d || !d.supported) {
+        S.noPicker = true;
+        $('folder-browse').hidden = true;
+        $('folder-path').focus();
+        setText($('folder-destination'), '系统选择窗口不可用，请粘贴完整路径。');
+      } else if (d.path) {
+        $('folder-path').value = d.path;
+        updateDestination();
+      }
+    }, function (err) {
+      setText($('folder-error'), err.message || '请选择其他位置或直接粘贴路径。');
+      $('folder-error').hidden = false;
+    }).finally(function () {
+      dialog.picking = false;
+      $('folder-browse').disabled = $('folder-submit').disabled = false;
+    });
   }
 
   function closeFolderDialog() {
     var d = $('folder-dialog');
     if (!d || d.hidden) return false;
+    if (dialog.saving) return true;
     d.hidden = true;
     syncScrim();
     var back = dialog.returnFocus;
     dialog.returnFocus = null;
-    if (back && back.focus && document.contains(back)) { try { back.focus(); } catch (e) { /* 忽略 */ } }
+    if (back && back.focus && document.contains(back)) back.focus();
     return true;
   }
 
   function submitFolderForm(e) {
     if (e) e.preventDefault();
+    if (dialog.picking || dialog.saving) return;
     var name = $('folder-name'), path = $('folder-path'), err = $('folder-error'), btn = $('folder-submit');
-    var n = name ? name.value.trim() : '', p = path ? path.value.trim() : '';
-    if (!p) { if (err) { err.textContent = '请填写文件夹路径。'; err.hidden = false; } if (path) path.focus(); return; }
-    if (btn) btn.disabled = true;
-    return addFolder(n, p).then(function () {
-      if (btn) btn.disabled = false;
-      if (name) name.value = '';
-      if (path) path.value = '';
+    var n = name.value, p = path.value.trim();
+    if (!p || (dialog.creating && !n.trim())) {
+      err.textContent = !p ? '请填写文件夹路径。' : '请填写文件夹名称。';
+      err.hidden = false;
+      (!p ? path : name).focus();
+      return;
+    }
+    err.hidden = true;
+    dialog.saving = btn.disabled = $('folder-cancel').disabled = $('folder-browse').disabled = true;
+    var done = function () { dialog.saving = btn.disabled = $('folder-cancel').disabled = $('folder-browse').disabled = false; };
+    var request = dialog.creating ? api('POST', '/api/workspaces/create', { name: n, parent: p }).then(function (w) {
+      if (!w || !w.id) throw new Error('创建失败，请检查文件夹。');
+      S.workspaces.push(w);
+      setWorkspace(w.id);
+      toast('已创建「' + w.name + '」', 'info');
+    }) : addFolder(n.trim(), p);
+    return request.then(function () {
+      done();
       dialog.returnFocus = null;
       closeFolderDialog();
-      var input = $('home-input');
-      if (input && S.route === 'home') input.focus();
+      closeDrawers();
+      if (S.route === 'home') $('home-input').focus();
     }, function (ex) {
-      if (btn) btn.disabled = false;
-      if (err) { err.textContent = (ex && ex.message) || '没有连上。'; err.hidden = false; }
+      done();
+      err.textContent = (ex && ex.message) || '操作失败，请检查位置和权限。';
+      err.hidden = false;
     });
   }
 
@@ -5012,9 +5518,14 @@
     slideNav();          // 版本 25：选中的那一项的框滑过去
   }
 
+  function isArchived(s) {
+    return !!(s && s.meta && s.meta.archived && (s.status === 'done' || s.status === 'cancelled'));
+  }
+
   function drawTaskList() {
     var box = $('task-list');
     if (!box) return;
+    var prior = box.querySelector('.task-archive'), scope = S.wsId + '/' + S.mode;
     clear(box);
     if (!S.wsId) return;
     if (S.search.q) { renderSearchResults(box); return; }
@@ -5026,11 +5537,19 @@
         : S.mode === 'hspace' ? '还没有 ' + modeName('hspace') + ' 的对话。' : '还没有对话。' }));
       return;
     }
-    var now = Date.now();
-    groupSessions(list, now).forEach(function (g) {
+    var now = Date.now(), archived = list.filter(isArchived);
+    groupSessions(list.filter(function (s) { return !isArchived(s); }), now).forEach(function (g) {
       box.appendChild(h('div', { class: 'list-caption list-group', text: g.label }));
       g.items.forEach(function (s) { box.appendChild(taskItem(s, now)); });
     });
+    if (archived.length) {
+      var show = prior && prior.dataset.scope === scope ? prior.open :
+        archived.some(function (s) { return s.id === S.sid; });
+      box.appendChild(h('details', { class: 'task-archive', open: show, dataset: { scope: scope },
+        on: { toggle: slideNav } },
+        h('summary', { text: '已归档 · ' + archived.length }),
+        archived.map(function (s) { return taskItem(s, now); })));
+    }
   }
 
   /** 侧栏的一项：标题；右边平时是时间，等你处理、正在做、出错时换成一个小圆点（悬停看文字）。 */
@@ -5038,8 +5557,9 @@
     var st = s.status || 'idle';
     var cur = s.id === S.sid;
     var reason = s.meta && s.meta.reason ? s.meta.reason : '';
-    var stText = statusText(st) + (st === 'paused' && reason === '程序重启' ? '（中断）' : '');
-    var need = needsAttention(st), mark = need ? 'need' : isActive(st) ? 'running' : st === 'failed' ? 'failed' : '';
+    var stText = statusText(st, s.meta) + (st === 'paused' && reason === '程序重启' ? '（中断）' : '');
+    var need = needsAttention(st) || (st === 'done' && !!verificationText(s.meta));
+    var mark = need ? 'need' : isActive(st) ? 'running' : st === 'failed' ? 'failed' : '';
     var title = s.title || '未命名对话';
     return h('a', {
       class: 'task-item' + (need ? ' needs-you' : '') + (cur ? ' is-current' : ''),
@@ -5146,8 +5666,12 @@
     S.busy.exporting = true;
     toast('正在导出对话记录…', 'info');
     function done() { delete S.busy.exporting; }
-    // 和下载成品一样，令牌放在地址的 t 参数里；先取回来再存，出错时能给一句明白话，而不是下载一个错误页
-    return fetch(exportUrl(sid, S.token), { headers: { 'X-Token': S.token }, cache: 'no-store' }).then(function (r) {
+    return fetchDownload(exportUrl(sid, S.token), fallback).then(done, function (e) { done(); throw e; });
+  }
+
+  // 先检查响应，备份丢失或权限变化时显示原因，避免把错误页保存成办公文件。
+  function fetchDownload(url, fallback) {
+    return fetch(url, { headers: { 'X-Token': S.token }, cache: 'no-store' }).then(function (r) {
       if (!r.ok) {
         return r.text().then(function (t) {
           var d = null;
@@ -5159,23 +5683,337 @@
       return r.blob().then(function (b) { saveBlob(b, name); });
     }, function () {
       throw new Error('连不上 Agent 程序。它可能已经关闭，请重新运行启动脚本。');
-    }).then(done, function (e) { done(); throw e; });
+    });
   }
 
-  /** 对话标题旁的"⋯"：取消正在做的事、导出记录、删除。 */
+  function setArchived(sid, value) {
+    return api('PATCH', '/api/sessions/' + encodeURIComponent(sid), { archived: value }).then(function () {
+      toast(value ? '已归档，仍可搜索这段对话。' : '已移回对话列表。', 'info',
+        value ? { label: '撤销', run: function () { return setArchived(sid, false); } } : null);
+      return loadSessions();
+    });
+  }
+
+  /** 对话标题旁的"⋯"：取消正在做的事、导出记录、归档、删除。 */
   function openTaskMenu(btn) {
     var v = S.view;
     if (!v || !S.sid) return;
-    var st = v.status || 'idle';
+    var st = v.status || 'idle', sid = S.sid;
+    var session = S.sessions.find(function (s) { return s.id === sid; });
     openPop('task-menu', btn, function (m) {
       if (isActive(st) || st === 'paused') {
         m.appendChild(menuItem('取消对话里正在做的事', '已经做完的步骤和文件会保留', function () { return control('cancel'); }));
       }
       m.appendChild(menuItem(S.busy.exporting ? '正在导出…' : '导出对话记录', '存成一个 Markdown 文件', function () { return exportTask(); }));
       m.appendChild(menuItem(rightShown() ? '收起计划与成品' : '查看计划与成品', '', function () { toggleRight(); }));
+      m.appendChild(menuItem('执行轨迹', '查看各轮操作、读取记录与分工', function () { openTrace(); }));
       m.appendChild(h('div', { class: 'menu-sep', role: 'separator' }));
+      if (session && (st === 'done' || st === 'cancelled') && !v.queue.length) {
+        var archived = isArchived(session);
+        m.appendChild(menuItem(archived ? '移回对话列表' : '归档对话', archived ? '' : '保留记录，随时可以移回',
+          function () { return setArchived(sid, !archived); }));
+      }
       m.appendChild(menuItem('删除这个对话', '做出来的文件不会被删除', function () { return deleteTask(); }, true));
     });
+  }
+
+  // 执行轨迹按需从账本装载。打开时不会订阅工具内容、唤醒子代理或重放指令。
+  function openTrace() {
+    var sid = S.sid, previous = document.activeElement;
+    var dlg = $('trace-dialog');
+    if (!sid || !S.view || !dlg || dlg.open) return;
+    if (dlg.onclose) dlg.onclose(); // 上一次的 close 还没派发，先取消旧的刷新
+    var data, tab = 'events', focusSeq = 0, limit = 80, group = 0, timer, controller, version = 0, signature;
+    clear(dlg);
+    var button = function (label, symbol, fn, key) {
+      return h('button', { type: 'button', id: key, class: 'btn btn-icon btn-ghost', title: label, 'aria-label': label,
+        on: { click: fn } }, icon(symbol, 16));
+    };
+    function alive() { return dlg.open && S.sid === sid && S.route === 'task'; }
+    function close() { if (dlg.open) dlg.close(); }
+    var turn = h('select', { id: 'trace-turn', 'aria-label': '查看对话轮次', on: { change: function () {
+      group = 0; focusSeq = 0; limit = 80;
+      search.value = ''; filter.value = 'all';
+      load(Number(turn.value), false);
+    } } });
+    var hot = h('span', { class: 'trace-now' });
+    var refresh = button('刷新轨迹', 'reload', function () { load(Number(turn.value), false); }, 'trace-refresh');
+    var copy = button('复制排查摘要（不含文件名和正文）', 'copy', function () {
+      if (!data) return;
+      copyText(traceDigest(data)).then(function () { info.textContent = '已复制统计，不含文件名和正文'; },
+        function () { info.textContent = '未能访问剪贴板'; });
+    }, 'trace-copy');
+    var top = h('div', { class: 'trace-head' },
+      h('h2', { id: 'trace-title' }, icon('trace', 19), '执行轨迹'), turn, hot,
+      h('div', { class: 'trace-btns' }, refresh, copy, button('关闭执行轨迹', 'x', close, 'trace-close')));
+    var tabs = h('div', { class: 'trace-nav', role: 'group', 'aria-label': '查看范围' });
+    var stat = h('div', { class: 'trace-stats' });
+    var hint = h('div', { class: 'trace-hint', hidden: true });
+    var errorBox = h('div', { class: 'trace-error', role: 'alert', hidden: true });
+    var search = h('input', { type: 'search', id: 'trace-search', 'aria-label': '搜索轨迹', placeholder: '搜索文件、操作或状态',
+      autocomplete: 'off', on: { input: find } });
+    var filter = h('select', { id: 'trace-filter', 'aria-label': '筛选事件', on: { change: find } },
+      [['all','全部事件'],['attention','需关注'],['tool','工具操作'],['approval','审批'],['model','模型与摘要']].map(function (v) {
+        return h('option', { value: v[0], text: v[1] });
+      }));
+    var scope = h('button', { type: 'button', class: 'trace-scope', hidden: true, title: '清除分组筛选',
+      on: { click: function () { group = 0; find(); } } });
+    var bar = h('div', { class: 'trace-bar' }, tabs,
+      h('div', { class: 'trace-query' }, h('label', { class: 'trace-find' }, icon('search', 15), search), filter));
+    var list = h('div', { class: 'trace-list', tabindex: '0', 'aria-label': '轨迹条目', role: 'region' });
+    var aside = h('aside', { class: 'trace-inspect', 'aria-label': '节点详情' });
+    var main = h('div', { class: 'trace-body' }, list, aside);
+    var info = h('span', { role: 'status', text: '正在读取本地记录…' });
+    var foot = h('footer', { class: 'trace-foot' }, scope, info,
+      h('button', { type: 'button', class: 'btn btn-sm', text: '回到对话', on: { click: close } }));
+    var tabButtons = {};
+    [['events','时间线'],['files','文件'],['groups','分工']].forEach(function (pair) {
+      var id = pair[0], b = h('button', { class: 'trace-tab', type: 'button', id: 'trace-' + id, 'aria-pressed': String(tab === id),
+        on: { click: function () { switchTab(id); } } }, pair[1], h('span', { class: 'trace-badge' }));
+      tabButtons[id] = b; tabs.appendChild(b);
+    });
+    append(dlg, [top, stat, hint, bar, errorBox, main, foot]);
+    dlg.onclose = function () {
+      if (dlg.open) return;
+      clearTimeout(timer); version++;
+      if (controller) controller.abort();
+      dlg.onclick = dlg.onclose = null;
+      clear(dlg);
+      // 浏览器通常已经还原了焦点。close 延后派发，不能抢走用户刚开始输入的“继续”。
+      if (document.activeElement === document.body && previous && previous.isConnected && S.sid === sid) previous.focus();
+    };
+    dlg.onclick = function (e) {
+      if (e.target === dlg && !inside(dlg.getBoundingClientRect(), e)) close();
+    };
+    function inside(rect, e) {
+      return e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+    }
+    dlg.showModal();
+    load(0, false);
+
+    function find() {
+      if (!data) return;
+      limit = 80; focusSeq = 0; list.scrollTop = 0; renderList();
+    }
+    function switchTab(id, selectedGroup) {
+      if (!data) return;
+      tab = id; group = selectedGroup || 0;
+      Object.keys(tabButtons).forEach(function (key) { tabButtons[key].setAttribute('aria-pressed', String(key === tab)); });
+      search.value = ''; filter.value = 'all'; find();
+    }
+    function load(value, background) {
+      var n = ++version;
+      clearTimeout(timer);
+      if (controller) controller.abort();
+      controller = new AbortController();
+      if (!background) {
+        show(errorBox, false); turn.disabled = true; refresh.disabled = true;
+        info.textContent = '正在读取本地记录…';
+        if (data && value !== data.turn) {
+          clear(list); clear(aside); clear(stat); hot.textContent = ''; show(hint, false);
+          data = null; copy.disabled = true;
+        }
+      }
+      api('GET', '/api/sessions/' + encodeURIComponent(sid) + '/trace' + (value ? '?turn=' + value : ''), undefined, controller.signal)
+        .then(function (result) {
+          if (!alive() || n !== version) return;
+          show(errorBox, false);
+          var sig = JSON.stringify(result);
+          if (background && signature === sig) return;
+          var changed = !data || data.turn !== result.turn;
+          data = result; signature = sig;
+          if (changed) { focusSeq = 0; group = 0; limit = 80; list.scrollTop = 0; }
+          if (!background || turn.options.length !== data.turns.length) {
+            clear(turn);
+            data.turns.forEach(function (r, i) {
+              var label = '第 ' + (i+1) + ' 轮' + (r.attachments ? ' · ' + r.attachments + ' 份附件' : '') +
+                (i+1 === data.turns.length ? ' · 最新' : '');
+              turn.appendChild(h('option', { value: r.seq, text: label }));
+            });
+          }
+          turn.value = String(data.turn);
+          drawOverview(); renderList(background);
+        }, function () {
+          if (!alive() || n !== version) return;
+          errorBox.textContent = data ? '刷新失败，当前显示上一次读取的记录。' : '暂时无法读取这轮记录。请检查本机连接后刷新。';
+          show(errorBox, true);
+          info.textContent = '未能刷新记录';
+        }).finally(function () {
+          if (n !== version || !alive()) return;
+          refresh.disabled = false; turn.disabled = !turn.options.length; copy.disabled = !data;
+          if (data && data.current && (data.status === 'paused' || isActive(data.status))) {
+            timer = setTimeout(watch, 3200);
+          }
+        });
+    }
+    function watch() {
+      if (!alive() || !S.view) return;
+      if (!document.hidden && (data.status === 'running' || S.view.status !== data.status || S.view.queue.length !== data.queue)) {
+        load(data.turn, true);
+      } else timer = setTimeout(watch, 3200);
+    }
+    function drawOverview() {
+      var t = traceNumbers(data);
+      var state = data.status === 'done' ? '本轮结束' : (data.status ? statusText(data.status) : '历史记录');
+      hot.textContent = state;
+      hot.className = 'trace-now' + (data.status === 'running' ? ' running' : '');
+      var values = [['工具操作', groupNum(t.tools)], ['文件待核对', t.gaps + ' / ' + t.files],
+        ['保存摘要', t.summaries], ['重试', t.retries],
+        ['累计 token', groupNum(data.usage.prompt + data.usage.completion)]];
+      clear(stat);
+      values.forEach(function (x, i) {
+        stat.appendChild(h('div', { title: i === 4 ? '本轮主对话与各组的输入和输出 token 合计，不代表当前上下文占用' : null },
+          h('span', { text: x[0] }), h('strong', { text: x[1] })));
+      });
+      hint.textContent = traceAdvice(data); show(hint, !!hint.textContent);
+      hint.classList.toggle('caution', !!t.unknown);
+      [['events',data.events.length],['files',t.files],['groups',t.groups]].forEach(function (x) {
+        tabButtons[x[0]].querySelector('span').textContent = x[1];
+      });
+    }
+    function clock(ts) {
+      var stamp = new Date(ts * 1000);
+      function pad(k) { return k < 10 ? '0' + k : String(k); }
+      return [stamp.getHours(),stamp.getMinutes(),stamp.getSeconds()].map(pad).join(':');
+    }
+    function chip(text, tone) { return h('span', { class: 'trace-chip' + (tone ? ' ' + tone : ''), text: text }); }
+    function elapsed(ms) {
+      if (typeof ms !== 'number') return '';
+      return ms < 1000 ? ms + ' ms' : ms < 60000 ? (ms/1000).toFixed(1) + ' 秒' : formatElapsed(ms/1000);
+    }
+    function eventInfo(row) {
+      if (row.kind === 'artifact') return row.name + (row.version ? ' · v' + row.version : '');
+      if (row.kind === 'split') return row.count + ' 组' + (row.parallel ? ' · 最多同时 ' + row.parallel + ' 组' : '');
+      if (row.kind === 'retry') return row.http ? 'HTTP ' + row.http : '连接或请求重试';
+      if (row.name) return row.name;
+      if (row.prompt || row.completion) return groupNum(row.prompt + row.completion) + ' tokens';
+      return row.kind === 'tool' && Object.prototype.hasOwnProperty.call(TOOLS, row.tool) ? '' : (row.tool || '');
+    }
+    function pair(key, value) {
+      if (value === null || value === undefined || value === '') return;
+      aside.appendChild(h('div', { class: 'trace-pair' }, h('span', { text: key }), h('b', { text: value })));
+    }
+    function inspect(row) {
+      clear(aside);
+      aside.appendChild(h('h3', { text: traceLabel(row) }));
+      if (row.name) aside.appendChild(h('p', { class: 'trace-subject', text: row.name }));
+      pair('归属', row.group ? '第 ' + row.group + ' 组' : '主对话');
+      pair('时间', clock(row.ts));
+      pair('状态', traceState(row));
+      pair('工具', row.tool);
+      if (row.nested) pair('来源', '组合调用');
+      if (row.batch) pair('调度', '同批独立读取');
+      if (row.code) pair('错误码', row.code);
+      if (row.risk && row.risk !== 'none') pair('权限类别', riskLabel(row.risk));
+      pair('用时', elapsed(row.elapsed_ms));
+      pair('文件版本', row.version ? 'v' + row.version : '');
+      if (row.http) pair('服务响应', 'HTTP ' + row.http);
+      if (row.count) pair('分组数', row.count);
+      if (row.parallel) pair('并发上限', row.parallel);
+      if (row.prompt || row.completion) {
+        pair('输入 token', groupNum(row.prompt)); pair('输出 token', groupNum(row.completion));
+      }
+      if (row.inherited) pair('来源', '继承自原对话');
+      pair('记录序号', row.seq + (row.end_seq ? ' → ' + row.end_seq : ''));
+      var note = '';
+      if (row.state === 'unknown' || row.state === 'missing') note = '没有确认操作结果。请先检查文件或页面现状，避免重复写入或提交。';
+      else if (row.state === 'recorded') note = '本机已保存操作结果，等待对话接收回执。';
+      else if (row.kind === 'approval' && row.state === 'awaiting') note = '请在原对话的审批卡上核对内容。这里不能代为批准。';
+      else if (row.kind === 'summary') note = row.state === 'skipped' ? '这次没有保存摘要。请查看对话内的提示。' : '已保存上下文摘要。整理前的文件记录仍可在这里查看。';
+      else if (row.kind === 'tool' && row.state === 'done') note = '工具返回成功。请在“文件”中核对读取范围，重要数值仍需对照原件。';
+      else if (row.kind === 'retry') note = '客户端记录了一次重试。请看后续事件确认是否恢复。';
+      else if (row.attention) note = '请结合后续记录及原对话核对。这条记录可能已经处理。';
+      else note = '此处只显示已保存的运行信息。对话和文件正文保留在原位置。';
+      aside.appendChild(h('p', { class: 'trace-caption', text: note }));
+    }
+    function renderList(keep) {
+      var oldTop = list.scrollTop, oldFocus = keep && list.contains(document.activeElement) ? document.activeElement.dataset.point : '';
+      var n = traceNumbers(data), q = search.value.trim().toLowerCase(), items = [];
+      clear(list); clear(aside);
+      show(filter, tab === 'events'); show(scope, !!group);
+      scope.textContent = group ? '第 ' + group + ' 组 ×' : '';
+      main.setAttribute('data-tab', tab);
+      if (tab === 'events') {
+        items = traceRows(data.events, filter.value, q, group);
+        var row = items.find(function (r) { return r.seq === focusSeq; }) || items[0];
+        show(aside, !!row);
+        if (row) { focusSeq = row.seq; inspect(row); }
+        items.slice(0, limit).forEach(function (r) {
+          var btn = h('button', { type: 'button', class: 'trace-point' + (r.attention ? ' attention' : ''),
+            'aria-pressed': String(focusSeq === r.seq), dataset: { point: String(r.seq) },
+            on: { click: function () {
+              focusSeq = r.seq;
+              var current = list.querySelector('[aria-pressed="true"]');
+              if (current) current.setAttribute('aria-pressed','false');
+              btn.setAttribute('aria-pressed','true'); inspect(r);
+            } } }, h('time', { text: clock(r.ts) }), h('i', { 'aria-hidden': 'true' }),
+            h('span', { class: 'trace-event' }, h('strong', { text: traceLabel(r) }),
+              r.group ? h('span', { class: 'trace-tag', text: '第 ' + r.group + ' 组' }) : null,
+              h('small', { text: eventInfo(r) })),
+            h('span', { class: 'trace-state', text: traceState(r) || elapsed(r.elapsed_ms) }));
+          list.appendChild(btn);
+        });
+      } else if (tab === 'files') {
+        show(aside, false);
+        list.appendChild(h('p', { class: 'trace-caption', text: '按本轮已保存的回执查看。分组交回后计入主对话。收到内容不代表识读准确，抽查时也可能留有未读部分。' }));
+        items = data.files.filter(function (f) { return !q || [f.name,f.detail,f.gap ? '待核对' : '有记录'].join(' ').toLowerCase().indexOf(q) >= 0; });
+        items.slice(0, limit).forEach(function (f) {
+          var link = data.events.some(function (r) { return r.name === f.name; });
+          var details = [f.detail];
+          if (f.segments) details.push(groupNum(f.segments) + ' 段记录');
+          if (f.chars) details.push(groupNum(f.chars) + ' 个字符');
+          if (f.viewed) details.push('已返回页图 ' + f.viewed + ' / ' + f.pages);
+          else if (f.pages && f.detail.indexOf('全部') < 0) details.push('文档共 ' + f.pages + ' 页');
+          list.appendChild(h('div', { class: 'trace-file' }, icon('file',17),
+            h('div', { class: 'trace-file-copy' }, h('strong', { text: f.name }), h('small', { text: details.join(' · ') })),
+            chip(f.gap ? '待核对' : '有记录', f.gap ? 'warn' : ''),
+            link ? button('查找同名操作 ' + f.name, 'search', function () {
+              switchTab('events'); search.value = f.name; find();
+            }) : null));
+        });
+      } else {
+        show(aside, false);
+        if (n.groups) list.appendChild(h('p', { class: 'trace-caption',
+          text: '已结束 ' + n.finishedGroups + ' / ' + n.groups + ' 组' + (data.parallel ? '，并发上限 ' + data.parallel + ' 组' : '') +
+            '。点击分组查看执行轨迹。分组结束后还需要主对话汇总核对。' }));
+        items = data.groups.filter(function (g) {
+          return !q || ['第 ' + g.number + ' 组',statusText(g.status)].concat(g.files).join(' ').toLowerCase().indexOf(q) >= 0;
+        });
+        var grid = h('div', { class: 'trace-board' });
+        items.slice(0, limit).forEach(function (g) {
+          var names = g.files.join('、');
+          grid.appendChild(h('button', { type: 'button', class: 'trace-group', dataset: { point: String(g.number) },
+            on: { click: function () { switchTab('events', g.number); } } },
+            h('div', { class: 'trace-group-top' }, h('strong', { text: '第 ' + g.number + ' 组' }),
+              chip(g.status === 'done' ? '已结束' : statusText(g.status), g.status === 'running' ? 'active' :
+                (g.status === 'failed' || g.status === 'paused') ? 'warn' : '')),
+            h('p', { title: names, text: names || (g.items ? g.items + ' 条记录' : '独立分工') }),
+            h('div', { class: 'trace-group-end' }, g.tools + ' 次工具操作', g.alerts ? ' · ' + g.alerts + ' 条需关注' : '', icon('chevron',14))));
+        });
+        if (items.length) list.appendChild(grid);
+      }
+      if (!items.length) {
+        var message = q || group || (tab === 'events' && filter.value !== 'all') ? '没有匹配的记录' :
+          tab === 'groups' ? (n.groups ? '分组尚未开始' : '这一轮没有分组') :
+            tab === 'files' ? '这一轮没有读取记录' : '尚无执行记录';
+        list.appendChild(h('div', { class: 'trace-empty', text: message }));
+      }
+      if (items.length > limit) list.appendChild(h('button', { type: 'button', class: 'btn btn-ghost btn-sm trace-next',
+        text: '再显示 ' + Math.min(80, items.length-limit) + ' 项', on: { click: function () {
+          var last = limit; limit += 80; renderList(true);
+          var next = list.querySelectorAll('.trace-point,.trace-group,.trace-file')[last];
+          if (next) { next.tabIndex = -1; next.focus(); }
+        } } }));
+      info.textContent = (items.length > limit ? '显示 ' + limit + ' / ' : '显示 ') + items.length + ' 项' +
+        (n.alerts ? ' · 本轮 ' + n.alerts + ' 条需关注' : '') + (data.current && data.status === 'running' ? ' · 自动刷新中' : '');
+      if (keep) {
+        list.scrollTop = oldTop;
+        if (oldFocus) {
+          var previousRow = list.querySelector('[data-point="' + oldFocus + '"]');
+          if (previousRow) previousRow.focus({ preventScroll:true });
+        }
+      }
+    }
   }
 
   function saveBlob(blob, name) {
@@ -5203,11 +6041,12 @@
     if (typeof EventSource === 'undefined') { toast('这个浏览器不支持实时更新，请换用新版 Chrome 或 Edge。'); return; }
     var es;
     try {
-      // 第一次连接不带 since：服务端只推之后的实时事件；断线重连时带上最后的 seq，补发中间漏掉的
-      es = new EventSource(apiUrl('/api/events', { since: S.lastSeq > 0 ? S.lastSeq : '', t: S.token }));
+      // 空账本的游标是 0。省略它会漏掉取到启动快照后、事件流连上前提交的第一条记录。
+      es = new EventSource(apiUrl('/api/events', { since: S.lastSeq, t: S.token }));
     } catch (e) { scheduleReconnect(); return; }
     S.es = es;
     es.onopen = function () {
+      refreshSettings();
       if (S.esFails > 0) {
         if (S.esFails >= 2) toast('已重新连上。', 'info');
         // 断线期间可能漏了事件（尤其是还没收到过任何 seq 时），重新拉一次最稳妥
@@ -5250,6 +6089,7 @@
     if (!ev || typeof ev !== 'object') return;
     if (typeof ev.seq === 'number' && ev.seq > S.lastSeq) S.lastSeq = ev.seq;
     // 资料库的收录进度：不属于任何对话
+    if (ev.type === 'settings_changed') { refreshSettings(); return; }
     if (ev.type === 'kb_progress') { onKbProgress(ev.payload && typeof ev.payload === 'object' ? ev.payload : ev); return; }
     if (ev.type === 'kb_cards') { onKbCards(ev.payload && typeof ev.payload === 'object' ? ev.payload : ev); return; }
     var sid = ev.session_id || ev.sid;
@@ -5288,7 +6128,7 @@
 
   function systemNotify(sid, before, status) {
     var s = S.sessions.filter(function (x) { return x.id === sid; })[0];
-    var n = notifyFor({ enabled: notifyOn(), before: before, status: status, title: s && s.title,
+    var n = notifyFor({ enabled: notifyOn(), before: before, status: status, title: s && s.title, meta: s && s.meta,
       visible: !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus()), here: sid === S.sid });
     if (!n) return;
     try {
@@ -5321,26 +6161,30 @@
   /* ---------------- 任务 ---------------- */
 
   function openTask(sid) {
-    if (SL.resumePick && SL.resumePick.sid !== sid) SL.resumePick = null;
+    if (SL.resumePick && SL.resumePick.sid !== sid) {
+      dismissResumeTip();
+      SL.resumePick = null;
+    }
     if (S.sid !== sid) {
       S.rendered = {};
       S.open = {};
       S.preview = null;
       clear($('timeline'));
     }
-    // 输入框里还没发出去的附件属于上一个对话，不能带到这个对话里
-    if (S.composerSid !== sid) {
-      if (S.files.composer.length || S.images.composer.length) clearAttachments('composer');
-      S.composerSid = sid;
-    }
+    switchDraft('composer', 'session/' + sid);
     var switched = S.sid !== sid;
     S.sid = sid;
     showView('task');
-    if (switched) webOnTask(sid);
+    if (switched) { webOnTask(sid); autosize($('composer-input')); }
     if (!S.view || S.view.sid !== sid) {
       S.view = newView({ id: sid });
       var s = S.sessions.filter(function (x) { return x.id === sid; })[0];
-      if (s) { S.view.title = s.title || ''; S.view.status = s.status || 'idle'; }
+      if (s) {
+        S.view.title = s.title || '';
+        S.view.status = s.status || 'idle';
+        S.view.turnSeq = s.turn_seq;
+        if (s.stopping && s.status !== 'waiting_input' && !S.stopping[sid]) stopTask('composer', true).catch(report);
+      }
     }
     renderTask();
     if (S.prefill && S.prefill.sid === sid) {
@@ -5354,10 +6198,12 @@
   function reloadTask(scrollEnd) {
     var sid = S.sid;
     if (!sid) return Promise.resolve();
+    // 同一会话也会并发加载。停止确认触发的刷新完成后，早先的长历史不能重新显示“运行中”。
+    var ticket = S.taskLoad = {};
     S.loading = true;
     S.buffer = [];
     return api('GET', '/api/sessions/' + encodeURIComponent(sid)).then(function (d) {
-      if (S.sid !== sid) return;
+      if (S.sid !== sid || S.taskLoad !== ticket) return;
       d = d || {};
       var session = d.session || { id: sid };
       if (!session.id) session.id = sid;
@@ -5378,9 +6224,19 @@
         if (location.hash !== want && history.replaceState) history.replaceState(null, '', location.pathname + location.search + want);
       }
       var v = buildView(session, d.events, d.pending, d.artifacts, d.queue);
-      // "正在整理"的开始事件不落账，重新装载时从旧视图带过来（之后的 done / failed 会收掉它）
-      if (S.view && S.view.sid === sid && S.view.compacting) { v.compacting = true; v.compactSince = S.view.compactSince; }
-      if (S.view && S.view.sid === sid && S.view.compactQueued) v.compactQueued = true;
+      // 开始计时不落账。以后端进程的实时快照为准，再重放请求期间收到的更新。
+      if (d.compact_progress) {
+        var progress = d.compact_progress;
+        v.compactQueued = !!progress.queued;
+        v.compacting = typeof progress.manual_since === 'number';
+        v.compactSince = v.compacting ? progress.manual_since : null;
+        v.autoCompactSince = v.status === 'running' && typeof progress.auto_since === 'number' ? progress.auto_since : null;
+      } else if (S.view && S.view.sid === sid) {
+        v.compacting = S.view.compacting;
+        v.compactSince = S.view.compactSince;
+        v.compactQueued = S.view.compactQueued;
+        if (v.status === 'running') v.autoCompactSince = S.view.autoCompactSince;
+      }
       var buf = S.buffer;
       S.buffer = [];
       S.loading = false;
@@ -5392,17 +6248,32 @@
       S.bannerSig = null;
       clear($('timeline'));
       for (var i = 0; i < S.sessions.length; i++) {
-        if (S.sessions[i].id === sid) { S.sessions[i].status = v.status; if (v.title) S.sessions[i].title = v.title; }
+        if (S.sessions[i].id === sid) {
+          S.sessions[i].status = v.status;
+          S.sessions[i].turn_seq = v.turnSeq;
+          S.sessions[i].stopping = !!session.stopping && !openHumanCheck(v);
+          if (v.title) S.sessions[i].title = v.title;
+        }
       }
       renderTaskList();
       renderTask({ scrollEnd: scrollEnd !== false, focusAttention: true });
+      // 接管时旧线程也在退出。原卡已经生效，普通发言可以立即排队，不启动方块的停机等待。
+      if (session.stopping && !openHumanCheck(v) && !S.stopping[sid]) stopTask('composer', true).catch(report);
       showResumePick(v);
     }, function (e) {
+      if (S.sid !== sid || S.taskLoad !== ticket) return;
       S.loading = false;
-      if (S.sid !== sid) return;
       if (e && e.status === 404) { toast('这个对话已经不存在了。'); go('#/new'); return; }
       throw e;
     });
+  }
+
+  function dismissResumeTip() {
+    var pick = SL.resumePick;
+    if (pick && pick.dismiss) {
+      pick.dismiss();
+      pick.dismiss = null;
+    }
   }
 
   function showResumePick(v) {
@@ -5414,7 +6285,8 @@
       if (field) field.focus();
     }
     if (!pick.handoffSeq) {
-      toast(canResume(v.status, v.queue.length) ? '已找回任务，输入“继续”接着做。' : '任务状态已更新。', 'info');
+      if (canResume(v.status, v.queue.length)) toast('已找回任务，输入“继续”接着做。', 'info', null, pick);
+      else toast('任务状态已更新。', 'info');
       return;
     }
     var q = pickedHandoff(v, pick);
@@ -5440,14 +6312,18 @@
     if (!v) return;
     var st = v.status || 'idle';
 
+    if (!canResume(st, v.queue.length)) dismissResumeTip();
     setText($('task-title'), v.title || '新对话');
     var tag = $('task-status');
     if (tag) {
-      tag.className = 'status st-' + st + (needsAttention(st) ? ' is-need' : '');
+      var partial = st === 'done' && (v.fileGap || v.goalGap);
+      tag.className = 'status st-' + st + (needsAttention(st) ? ' is-need' : '') + (partial ? ' has-file-gap' : '');
       tag.textContent = openHumanCheck(v) ? handoffWords(openHumanCheck(v)).wait
-        : statusText(st) + (st === 'paused' && v.reason && v.reason !== '用户暂停' ? '：' + v.reason : '');
+        : partial ? verificationText(v)
+        : (st === 'running' && modelWaitText(v) || statusText(st)) +
+          (st === 'paused' && v.reason && v.reason !== '用户暂停' ? '：' + v.reason : '');
       // 顶部栏只在运行中、等你处理、出错时挂状态；做完了、没开始就不占地方
-      tag.hidden = !(isActive(st) || needsAttention(st) || st === 'failed');
+      tag.hidden = !(partial || isActive(st) || needsAttention(st) || st === 'failed');
     }
     var hasWork = !!(v.todo && v.todo.length) || Object.keys(v.artifacts || {}).length > 0;
     var hasSrc = Object.keys(v.hits || {}).length > 0;
@@ -5455,7 +6331,8 @@
     var rt = $('btn-right-toggle');
     if (rt) {
       var rtName = hasSrc ? (hasWork ? '来源与成品' : '来源') : '计划与成品';
-      rt.textContent = rtName;
+      setText(rt.querySelector('span') || rt, rtName);
+      rt.setAttribute('aria-label', rtName);
       rt.hidden = !(hasRight || rightShown());
       rt.setAttribute('aria-expanded', rightShown() ? 'true' : 'false');
       rt.title = rightShown() ? '收起右边的' + rtName : hasSrc ? '在右边看回答引用的原文' : '在右边看计划和做出来的文件';
@@ -5480,12 +6357,12 @@
 
     var input = $('composer-input');
     if (input) {
-      // 短一点：窄窗口里也要放得下后面那句"输入 / 看指令"
+      input.classList.toggle('busy-hint', isActive(st));
       input.placeholder = (openHumanCheck(v) ? '新消息会排队，交还请点原任务卡'
         : st === 'waiting_input' ? '直接回答，或点上面的选项'
         : isActive(st) ? busyHint(S.busyInput)
         : st === 'done' ? '还要做什么？接着说'
-        : '接着说点什么') + '。输入 / 看指令';
+        : '接着说点什么') + '。@ 引用工作区文件，/ 查看指令';
     }
     renderQueue(v);
     renderHandoffBar(v);
@@ -5509,9 +6386,11 @@
     if (!box) return;
     var q = (v && v.queue) || [];
     var exclusive = !!openHumanCheck(v);
+    var stopping = !!S.stopping[v.sid];
     // 正在整理上下文时排着的：不是"上一轮没做完"，整理完会自己发（版本 26）
     var qst = v.compacting && !isActive(v.status || 'idle') ? 'compacting' : v.status;
-    var sig = v.sid + '|' + qst + '|' + exclusive + '|' + q.map(function (x) { return x.id + (x.steer ? '*' : ''); }).join(',') + '|' + Object.keys(S.busy).filter(function (k) { return /^q-/.test(k); }).join(',');
+    var turn = v.turnSeq || undefined;
+    var sig = v.sid + '|' + turn + '|' + qst + '|' + exclusive + '|' + stopping + '|' + q.map(function (x) { return x.id + (x.steer ? '*' : ''); }).join(',') + '|' + Object.keys(S.busy).filter(function (k) { return /^q-/.test(k); }).join(',');
     if (box.getAttribute('data-sig') === sig) return;
     box.setAttribute('data-sig', sig);
     clear(box);
@@ -5520,7 +6399,7 @@
     var sid = v.sid, held = queueHeld(q.length, qst);
     function call(method, path, key) {
       S.busy[key] = true; markDirty('task');
-      return api(method, '/api/sessions/' + encodeURIComponent(sid) + path).then(function (r) {
+      return api(method, '/api/sessions/' + encodeURIComponent(sid) + path, method === 'POST' ? { turn_seq: turn } : undefined).then(function (r) {
         delete S.busy[key];
         if (S.view && S.sid === sid && r && Array.isArray(r.items)) S.view.queue = normalizeQueue(r.items);
         markDirty('task');
@@ -5537,9 +6416,12 @@
     }
     var head = h('div', { class: 'queue-head' }, h('span', { class: 'queue-title', text: exclusive ?
       '排着 ' + q.length + ' 条，交还网页并完成当前工作后依次处理' : queueHead(q.length, qst) }));
-    if (held) {
-      head.appendChild(h('button', { class: 'btn btn-sm btn-primary', type: 'button', text: '接着发', disabled: !!S.busy['q-send'],
-        title: '从最早的一条开始，一条一条交给 Agent', on: { click: function () { return call('POST', '/queue/send', 'q-send'); } } }));
+    if (held && !stopping) {
+      var paused = qst === 'paused';
+      head.appendChild(h('button', { class: paused ? 'btn btn-sm' : 'btn btn-sm btn-primary', type: 'button',
+        text: paused ? '先发队首' : '接着发', disabled: !!S.busy['q-send'],
+        title: paused ? '跳过原任务，直接处理最早排队的消息' : '从最早的一条开始按序处理',
+        on: { click: function () { return call('POST', '/queue/send', 'q-send'); } } }));
     }
     if (q.length > 1 || held) {
       head.appendChild(h('button', { class: 'btn btn-sm btn-ghost', type: 'button', text: '都不发了', disabled: !!S.busy['q-clear'],
@@ -5557,13 +6439,13 @@
         !exclusive && x.steer ? h('span', { class: 'queue-extra queue-steer', text: '插话：它做完手上这一步就看到' }) : null,
         h('span', { class: 'queue-acts' },
           // 插话：不打断，等它做完手上这一步就递进去（只有文字的才行）；已经是插话的可以改回排队
-          held || exclusive || !x.canSteer || !isActive(v.status) ? null : h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: x.steer ? '改回排队' : '插一句', disabled: busy,
+          held || exclusive || stopping || !x.canSteer || !isActive(v.status) ? null : h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: x.steer ? '改回排队' : '插一句', disabled: busy,
             title: x.steer ? '还是等这一轮做完再处理' : '不打断它：等它做完手上这一步，就把这句话告诉它',
-            on: { click: function () { return api('POST', '/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(x.id) + '/steer', { on: !x.steer }).then(function (r) {
+            on: { click: function () { return api('POST', '/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(x.id) + '/steer', { on: !x.steer, turn_seq: turn }).then(function (r) {
               if (S.view && S.sid === sid && r && Array.isArray(r.items)) S.view.queue = normalizeQueue(r.items);
               markDirty('task');
             }); } } }),
-          held || exclusive ? null : h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '现在就说', disabled: busy,
+          held || exclusive || stopping ? null : h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '现在就说', disabled: busy,
             title: '不等了：打断正在做的这一轮，马上按这一条来', on: { click: function () { return call('POST', '/queue/' + encodeURIComponent(x.id) + '/now', 'q-' + x.id); } } }),
           plain ? h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '撤回', disabled: busy,
             title: '拿回输入框里接着改', on: { click: function () {
@@ -5583,7 +6465,8 @@
   function renderBanner(v) {
     var b = $('task-banner');
     if (!b) return;
-    var sig = v.sid + '|' + v.status + '|' + v.reason;
+    var stopping = !!S.stopping[v.sid] && !openHumanCheck(v);
+    var sig = v.sid + '|' + v.status + '|' + v.reason + '|' + stopping;
     if (sig === S.bannerSig) return;
     S.bannerSig = sig;
     clear(b);
@@ -5591,7 +6474,9 @@
     var st = v.status;
     var msg = '', act = null, loud = false;
     // "正在整理"不再放在顶上这一条里：在对话区底部、"正在想…"的那个位置（版本 26）
-    if (st === 'paused') {
+    if (stopping) {
+      msg = '正在停止，等待当前操作退出。已完成的步骤和排队消息会保留。';
+    } else if (st === 'paused') {
       loud = true;
       if (v.reason === '程序重启') msg = '上次运行被中断。已完成的步骤都在下面，点继续接着做。';
       else if (v.reason === '用户暂停' || !v.reason) msg = '已暂停。点继续接着做，也可以先补充要求再继续。';
@@ -5617,11 +6502,14 @@
     if (op === 'cancel' && !window.confirm('取消这个对话里正在做的事？已经做完的步骤和文件会保留。')) return;
     var seq0 = viewSeq(sid), pick = SL.resumePick;
     return api('POST', '/api/sessions/' + encodeURIComponent(sid) + '/control', { op: op }).then(function () {
-      if (pick && pick.sid === sid && SL.resumePick === pick) SL.resumePick = null;
+      if (pick && pick.sid === sid && SL.resumePick === pick) {
+        dismissResumeTip();
+        SL.resumePick = null;
+      }
       // 另一窗口可能已经恢复并完成任务，重复确认时服务端不会产生状态事件。
       if (op === 'resume' && S.sid === sid && !S.loading && viewSeq(sid) === seq0) {
         return reloadTask(false).then(function () {
-          if (pick && S.sid === sid && S.view) toast('任务当前状态：' + statusText(S.view.status), 'info');
+          if (pick && S.sid === sid && S.view) toast('任务当前状态：' + statusText(S.view.status, S.view), 'info');
         }, report);
       }
     });
@@ -5659,11 +6547,12 @@
     var keep = {};
     var prev = null;
     // 一轮里的步骤收成一行，成品收成文件卡片；批准、提问卡片照常单独显示
-    var entries = groupTimeline(v.items, v.status);
+    var entries = groupTimeline(v.items, v.status, v.reconnecting);
     var liveText = compactLiveText(v);
     if (liveText) {
-      var lk = 'compact-live-' + (v.compacting ? 's' : 'q');
-      entries.push({ type: 'item', key: lk, item: { key: lk, kind: 'compact-live', text: liveText, since: v.compacting ? v.compactSince : null, v: 0 } });
+      var lk = 'compact-live-' + (v.autoCompactSince != null ? 'auto' : v.compacting ? 's' : 'q');
+      var since = v.autoCompactSince != null ? v.autoCompactSince : v.compacting ? v.compactSince : null;
+      entries.push({ type: 'item', key: lk, item: { key: lk, kind: 'compact-live', text: liveText, since: since, v: 0 } });
     }
     entries.forEach(function (entry) {
       var key = entry.key;
@@ -5749,6 +6638,20 @@
     box.appendChild(h('button', { class: 'steps-line', type: 'button', 'data-fk': 'g', 'aria-expanded': open ? 'true' : 'false',
       title: open ? '收起' : '展开看每一步',
       on: { click: function () { S.open[entry.key] = !S.open[entry.key]; rerender(); } } }, kids));
+    if (f.scans && f.scans.length) {
+      var list = h('div', { class: 'scan-progress', role: 'group', 'aria-label': '逐页笔记' });
+      f.scans.forEach(function (r) {
+        var name = fileName(r.path);
+        list.appendChild(h('div', { class: 'scan-row', title: '原件共 ' + r.total + ' 页。这里只统计已保存的逐页笔记，最终核对结果见答复。' },
+          h('span', { class: 'scan-name', text: name, title: r.path }),
+          h('span', { class: 'scan-count', text: r.label }),
+          r.prefix ? h('progress', { class: 'scan-meter', max: r.total, value: r.count, 'aria-label': name + ' 已有连续笔记的页数' }) : null));
+      });
+      if (f.scans.some(function (r) { return !r.prefix; })) {
+        list.appendChild(h('div', { class: 'scan-count', text: '这里只显示逐页笔记，常规阅读的页数不计入。' }));
+      }
+      box.appendChild(list);
+    }
     if (open) {
       var body = h('div', { class: 'steps-body' });
       entry.steps.forEach(function (it) { body.appendChild(renderStep(it)); });
@@ -5770,8 +6673,8 @@
             h('span', { class: 'fc-name', text: name }),
             h('span', { class: 'fc-meta' },
               h('span', { class: 'mono', text: f.path }),
-              f.version > 1 ? h('span', { class: 'ver mono', text: 'v' + f.version }) : null))),
-        h('a', { class: 'fc-dl', href: fileUrl(f.path, true), download: name, title: '下载 ' + name, 'aria-label': '下载 ' + name }, icon('download', 16))));
+              f.version ? h('span', { class: 'ver mono', text: 'v' + f.version }) : null))),
+        fileDownload(f.path, f.version, 'fc-dl', icon('download', 16))));
     });
     return box;
   }
@@ -5789,13 +6692,14 @@
       case 'tool': return it.state === 'awaiting' ? renderApproval(it, v) : renderStep(it);
       case 'question': return renderQuestion(it, v);
       case 'artifact': return renderArtifactLine(it);
+      case 'summary_held':
       case 'summary': return renderSummary(it);
       case 'compact-live': return renderCompactLive(it);
       case 'memory': return renderMemoryNote(it);
       case 'skill': return renderSkillNote(it);
       case 'suggest': return renderSuggest(it);
-      case 'note': return h('div', { class: 'note note-' + (it.tone || 'notice'), role: it.tone === 'error' ? 'alert' : null },
-        h('span', { class: 'note-mark', 'aria-hidden': 'true' }, icon(it.tone === 'error' ? 'alert' : it.tone === 'memory' ? 'memory' : 'info', 12)),
+      case 'note': return h('div', { class: 'note note-' + (it.tone || 'notice'), role: it.tone === 'error' ? 'alert' : it.tone === 'coverage' ? 'status' : null },
+        h('span', { class: 'note-mark', 'aria-hidden': 'true' }, icon(it.tone === 'error' || it.tone === 'coverage' ? 'alert' : it.tone === 'memory' ? 'memory' : 'info', 12)),
         h('span', { class: 'note-text', text: it.text }));
       default: return h('div', { hidden: true });
     }
@@ -5824,7 +6728,8 @@
           on: { click: function () { return openPreview(f.path); } } },
           h('span', { class: 'att-icon', 'aria-hidden': 'true' }, icon(IC_FILE, 14)),
           h('span', { class: 'att-text' }, h('span', { class: 'att-name', text: f.name }),
-            f.size != null ? h('span', { class: 'att-meta', text: formatSize(f.size) }) : null)));
+            h('span', { class: 'att-meta', text: [f.path.indexOf('/') >= 0 ? f.path.slice(0, f.path.lastIndexOf('/')) : '工作区',
+              f.size != null ? formatSize(f.size) : ''].filter(Boolean).join(' · ') }))));
       });
       meta.appendChild(fr);
     }
@@ -6082,6 +6987,8 @@
       // 版本 30：用你自己的 Chrome 时，提交用的是你登录着的账号；任何批准方式下都问，没有"以后都允许"
       own_submit: '会用你在 Chrome 里登录着的账号提交，提交以后可能撤不回来。先到 Chrome 里「助手」那组标签页看一眼填的内容。',
       external: it.tool === 'browser_open' ? '这个网站不在允许的名单里。' : '会访问公司外部的网络或系统。',
+      native_input: '将操作当前桌面窗口。请确认程序、控件和内容，尤其是提交、删除和保存。',
+      original: '会直接修改你的原文件。仅批准这一次，修改前会保留旧版本。',
       exec: '会操作这台电脑上的程序。'
     }[it.risk];
     if (note) card.appendChild(h('p', { class: 'approve-note', text: note }));
@@ -6165,8 +7072,8 @@
     } else if (info.target) card.appendChild(h('p', { class: 'approve-target', text: info.target }));
     var note = isSkill ? '' : {
       'delete': '文件会先移到文件夹里的回收目录（.agent/trash），需要时可以找回。',
-      overwrite: '会改动已有的文件。改之前会自动留一份旧版本。',
-      original: '这是你原有的文件，不是助手做出来的。同意：直接改它（改之前留一份旧版本）。不同意：原文件不动，助手把改好的另存成新文件。',
+      overwrite: fileApprovalNote(it),
+      original: fileApprovalNote(it),
       exec: '会在这台电脑上运行一段代码，最长 2 分钟。',
       external: '会访问公司外部的网络或系统。',
       read_outside: '要读的文件不在当前文件夹里，只读不改。想以后都直接读，把批准方式改成「全放行」。',
@@ -6395,6 +7302,11 @@
     var hd = summaryHead(it);
     var d = h('details', { class: 'summary-block' + (it.manual ? ' is-manual' : '') },
       h('summary', { title: hd.tip }, h('span', { text: hd.title }), hd.meta ? h('span', { class: 'sum-meta', text: hd.meta }) : null));
+    if (it.stats) {
+      var stats = h('div', { class: 'sum-stats' });
+      it.stats.split(' · ').forEach(function (label) { stats.appendChild(h('span', { text: label })); });
+      d.appendChild(stats);
+    }
     var md = h('div', { class: 'md' });
     setMarkdown(md, it.text);
     d.appendChild(md);
@@ -6632,7 +7544,7 @@
               h('span', { class: 'art-path mono', text: p })),
             h('span', { class: 'art-side' },
               h('span', { class: 'ver mono', text: 'v' + last.version }),
-              h('a', { class: 'art-dl', href: fileUrl(p, true), download: fileName(p), title: '下载 ' + fileName(p), text: '下载' }))));
+              fileDownload(p, last.version, 'art-dl', '下载'))));
         });
         arts.appendChild(ul);
       }
@@ -6666,6 +7578,8 @@
     if (!window.confirm('删除这个对话的记录？做出来的文件不会被删除。')) return;
     var sid = S.sid;
     return api('DELETE', '/api/sessions/' + encodeURIComponent(sid)).then(function () {
+      drafts.delete('session/' + sid);
+      if (S.draftKey.composer === 'session/' + sid) clearComposer('composer');
       S.sessions = S.sessions.filter(function (x) { return x.id !== sid; });
       go('#/new');
       toast('对话已删除。', 'info');
@@ -6673,59 +7587,272 @@
   }
 
   function openPreview(path, version) {
-    S.preview = { path: path, version: version, loading: true, data: null, error: '' };
-    // 窄屏时右栏是抽屉，打开它；宽屏时右栏默认收起，这次临时打开（不记成习惯）
+    S.preview = { path: path, version: version, sheet: 0, raw: false, ws: S.wsId };
     if (!isWide()) { document.body.classList.add('show-right'); syncScrim(); }
     else if (!S.rightOpen) { S.rightOpen = true; applyRight(); }
-    renderPreview();
+    var reading = loadPreview(S.preview, /\.(pdf|tiff?|bmp|png|jpe?g|gif|webp)$/i.test(path) ? 1 : null);
     if (S.view) renderTask();
-    var want = S.preview;
-    return api('GET', apiUrl('/api/preview', { workspace: S.wsId, path: path })).then(function (d) {
-      if (S.preview !== want) return;
-      want.loading = false;
-      want.data = d || {};
-      renderPreview();
+    return reading;
+  }
+
+  function loadPreview(p, page, recognize, focus) {
+    if (S.preview !== p || S.wsId !== p.ws) return;
+    var ticket = p.ticket = {};
+    p.loading = true;
+    p.recognize = !!recognize;
+    p.error = '';
+    renderPreview();
+    return api('GET', apiUrl('/api/preview', { workspace: p.ws, path: p.path, version: p.version,
+      page: page, recognize: recognize ? 1 : null })).then(function (d) {
+      if (S.preview !== p || p.ticket !== ticket) return;
+      p.loading = false;
+      p.data = d || {};
+      renderPreview(focus);
     }, function (e) {
-      if (S.preview !== want) return;
-      want.loading = false;
-      want.error = (e && e.message) || '预览失败';
+      if (S.preview !== p || p.ticket !== ticket) return;
+      p.loading = false;
+      p.error = (e && e.message) || '预览失败';
       renderPreview();
     });
   }
 
   function closePreview() {
     S.preview = null;
+    clear($('rp-preview'));
     S.rightSig = null;
     renderRight();
   }
 
-  var KIND_TEXT = { xlsx: 'Excel 表格', docx: 'Word 文档', pptx: 'PPT', pdf: 'PDF', text: '文本', md: 'Markdown', csv: 'CSV 表格' };
+  var KIND_TEXT = { xlsx: 'Excel 表格', xlsm: 'Excel 表格', docx: 'Word 文档', pptx: 'PPT', pdf: 'PDF',
+    image: '图片', text: '文本', md: 'Markdown', csv: 'CSV 表格', unsupported: '暂不支持预览', error: '预览失败' };
 
-  function renderPreview() {
-    var pv = $('rp-preview');
-    if (!pv || !S.preview) return;
+  function previewGrid(rows, name) {
+    var widths = rows.reduce(function (max, row) { return Math.max(max, (row.cells || row).length); }, 0);
+    var labels = name ? h('tr', {}, h('th', { 'aria-label': '行号' })) : null;
+    if (labels) {
+      for (var i = 0; i < widths; i++) labels.appendChild(h('th', { scope: 'col', text: String.fromCharCode(65 + i) }));
+    }
+    var body = h('tbody');
+    rows.forEach(function (row) {
+      var tr = h('tr'), cells = row.cells || row;
+      if (name) tr.appendChild(h('th', { scope: 'row', text: row.number }));
+      for (var j = 0; j < (name ? widths : cells.length); j++) tr.appendChild(h('td', { text: cells[j] }));
+      body.appendChild(tr);
+    });
+    return h('div', { class: 'pv-grid', tabindex: '0', role: 'region', 'aria-label': name || '文档表格' },
+      h('table', {}, labels ? h('thead', {}, labels) : null, body));
+  }
+
+  function previewOffice(pv, p, d) {
+    if (d.blocks) {
+      var doc = h('article', { class: 'pv-text pv-doc' });
+      d.blocks.forEach(function (b) {
+        if (b.table) doc.appendChild(previewGrid(b.table));
+        else doc.appendChild(h(b.level ? 'h' + Math.min(6, b.level + 1) : 'p', { text: b.text }));
+      });
+      pv.appendChild(doc);
+      return;
+    }
+    var current = d.sheets[p.sheet];
+    var tabs = h('div', { class: 'pv-sheets', role: 'group', 'aria-label': '工作表' });
+    d.sheets.forEach(function (s, i) {
+      tabs.appendChild(h('button', { type: 'button', class: 'trace-tab', 'aria-pressed': String(i === p.sheet),
+        title: s.name, text: s.name, on: { click: function () {
+          p.sheet = i;
+          renderPreview('.pv-sheets [aria-pressed="true"]');
+        } } }));
+    });
+    pv.appendChild(tabs);
+    if (current.limited) pv.appendChild(h('p', { class: 'muted small', text: '表格仅预览前 100 行、20 列以内的部分内容，可切换原始文本或下载。' }));
+    if (current.rows.length) pv.appendChild(h('div', { class: 'pv-text pv-sheet' }, previewGrid(current.rows, current.name)));
+    else pv.appendChild(h('p', { class: 'muted small', text: current.limited ? '当前范围内没有可显示的行。' : '空工作表' }));
+  }
+
+  function previewPages(pv, p, d) {
+    var input = h('input', { class: 'pv-page', type: 'text', inputmode: 'numeric', 'aria-label': '跳转到页，输入后回车',
+      value: d.page, maxlength: '7', on: { blur: function () { input.value = d.page; }, keydown: function (e) {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var n = Number(input.value.trim());
+        if (!Number.isInteger(n) || n < 1 || n > d.pages || !/^\d+$/.test(input.value.trim())) {
+          input.value = d.page;
+          input.select();
+          toast('请输入 1 至 ' + d.pages + ' 之间的页码。', 'info');
+        } else return loadPreview(p, n, false, '.pv-page');
+      } } });
+    function nav(step, title) {
+      var n = d.page + step, direction = step < 0 ? 'prev' : 'next';
+      return h('button', { class: 'btn btn-icon btn-ghost pv-' + direction, type: 'button', title: title,
+        'aria-label': title, disabled: n < 1 || n > d.pages,
+        on: { click: function () { return loadPreview(p, n, false, n === 1 || n === d.pages ? '.pv-page' : '.pv-' + direction); } }
+      }, icon('back', 16));
+    }
+    pv.appendChild(h('div', { class: 'pv-turn' }, nav(-1, '上一页'), input,
+      h('span', { text: '/ ' + d.pages + ' 页' }), nav(1, '下一页')));
+  }
+
+  function renderPreview(focus) {
+    var pane = $('rp-preview'), dialog = $('preview-dialog');
+    if (!pane || !S.preview) return;
     show($('rp-lists'), false);
-    show(pv, true);
-    clear(pv);
+    show(pane, true);
+    clear(pane);
     var p = S.preview;
-    if (p.kind === 'part') { renderPartPreview(pv, p); return; }
-    pv.appendChild(h('div', { class: 'pv-head' },
-      h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '返回', on: { click: closePreview } }),
-      h('a', { class: 'btn btn-sm', href: fileUrl(p.path, true), download: fileName(p.path), text: '下载' })));
+    if (p.kind === 'part') { renderPartPreview(pane, p); return; }
+    var large = dialog.open, pv = large ? clear(dialog) : pane;
+    var d = p.data || {}, office = !!((d.blocks && d.blocks.length) || (d.sheets && d.sheets.length));
+    function expand() {
+      dialog.onclose = function () {
+        if (dialog.open) return;
+        clear(dialog);
+        dialog.onclose = null;
+        if (S.preview === p) renderPreview(document.activeElement === document.body ? '.pv-expand' : null);
+      };
+      dialog.showModal();
+      renderPreview('.pv-collapse');
+    }
+    var head = h('div', { class: 'pv-head' },
+      h('button', { class: 'btn btn-ghost btn-sm pv-collapse', type: 'button', text: large ? '收起预览' : '返回',
+        on: { click: large ? function () { dialog.close(); } : closePreview } }),
+      !large && !p.error ? h('button', { class: 'btn btn-ghost btn-sm pv-expand', type: 'button',
+        'aria-label': '放大预览', title: '放大预览', on: { click: expand } }, icon('M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4', 15), '放大') : null,
+      !p.error ? fileDownload(p.path, p.version, 'btn btn-sm', '下载') : null);
+    pv.appendChild(head);
     pv.appendChild(h('div', { class: 'pv-title' },
       h('span', { class: 'pv-name', text: fileName(p.path) }),
       p.version ? h('span', { class: 'ver mono', text: 'v' + p.version }) : null));
-    pv.appendChild(h('div', { class: 'pv-path mono', text: p.path }));
-    if (p.loading) { pv.appendChild(h('p', { class: 'muted', text: '正在读取…' })); return; }
+    if (p.path !== fileName(p.path)) pv.appendChild(h('div', { class: 'pv-path mono', text: p.path }));
+    (large ? dialog : $('rightpane')).scrollTop = 0;
+    if (p.loading) { pv.appendChild(h('p', { class: 'muted', role: 'status', text: p.recognize ? '正在本机识别…' : '正在读取…' })); return; }
     if (p.error) { pv.appendChild(h('p', { class: 'form-error', text: p.error })); return; }
-    var d = p.data || {};
-    var kind = d.kind ? (KIND_TEXT[d.kind] || d.kind) : '';
-    if (kind) pv.appendChild(h('p', { class: 'muted small', text: '类型：' + kind + (d.truncated ? '。内容较长，只显示前一部分，完整内容请下载查看。' : '') }));
-    var text = str(d.text);
-    pv.appendChild(text ? h('pre', { class: 'pv-text', text: text }) : h('p', { class: 'muted', text: '这个文件没有可以显示的文字。可以下载后用对应的软件打开。' }));
+    var kind = KIND_TEXT[d.kind] || d.kind;
+    var actions = h('div', { class: 'pv-actions' }, h('span', { class: 'muted small', text: kind || '文件' }));
+    pv.appendChild(actions);
+    if (d.kind === 'pdf' && d.pages) actions.appendChild(h('button', { type: 'button', class: 'btn btn-ghost btn-sm pv-pdf',
+      text: d.page ? '文字摘录' : '返回原页', on: { click: function () {
+        if (d.page) p.returnPage = d.page;
+        return loadPreview(p, d.page ? null : p.returnPage || 1, false, '.pv-pdf');
+      } } }));
+    if (office) actions.appendChild(h('button', { type: 'button', class: 'btn btn-ghost btn-sm pv-raw',
+      text: p.raw ? (d.blocks ? '文档视图' : '表格视图') : '原始文本',
+      on: { click: function () { p.raw = !p.raw; renderPreview('.pv-raw'); } } }));
+    if (d.page) {
+      if (d.pages > 1) previewPages(pv, p, d);
+      if (d.image) pv.appendChild(h('img', { class: 'pv-scan', src: d.image, alt: '第 ' + d.page + ' 页' }));
+    }
+    if (d.can_recognize) {
+      var label = d.page ? '识别此页文字' : '识别图片文字';
+      actions.appendChild(h('button', { class: 'btn btn-ghost btn-sm pv-ocr', type: 'button',
+        text: p.recognize ? '仅看原文' : label, title: p.recognize ? '重新加载原文' : '在本机识别，不修改文件',
+        on: { click: function () { return loadPreview(p, d.page, !p.recognize, '.pv-ocr'); } } }));
+    }
+    if (d.truncated) pv.appendChild(h('p', { class: 'muted small', text: '这里只显示部分内容，完整内容请下载查看。' }));
+    if (d.note) pv.appendChild(h('p', { class: 'muted small', text: d.note }));
+    if (office && !p.raw) previewOffice(pv, p, d);
+    else if (d.text) pv.appendChild(h('pre', { class: 'pv-text', text: str(d.text) }));
+    else if (!d.image) pv.appendChild(h('p', { class: 'muted', text: '没有可显示的文字。可下载原件查看。' }));
+    if (focus) {
+      var target = pv.querySelector(focus);
+      if (target) target.focus();
+    }
   }
 
   /* ---------------- 输入框 ---------------- */
+
+  // 草稿只驻留当前页面内存。新建页按项目和模式隔离，已有对话按会话隔离。
+  var drafts = new Map();
+  function homeDraftKey() { return 'home/' + S.wsId + '/' + S.mode; }
+
+  function readDraft(which) {
+    var input = composerFor(which).input;
+    return { text: input ? input.value : '', images: S.images[which].slice(), files: S.files[which].slice(), deep: !!S.deep[which],
+      literal: SL.off[which], pending: HP.pending[which], escaped: HP.off[which] };
+  }
+
+  function saveDraft(key, draft) {
+    if (!key || !(draft.text || draft.files.length || draft.images.length || draft.deep)) return;
+    drafts.set(key, draft);
+    var bytes = 0;
+    drafts.forEach(function (d) { d.images.forEach(function (img) { bytes += img.size || 0; }); });
+    // 单个草稿图片上限 20 MB。隐藏的草稿最多 12 份、图片合计最多 32 MB。
+    while (drafts.size > 12 || bytes > 32 * 1024 * 1024) {
+      var oldest = drafts.keys().next().value;
+      drafts.get(oldest).images.forEach(function (img) { bytes -= img.size || 0; });
+      drafts.delete(oldest);
+      toast('临时草稿空间已满，已清除最早的草稿。', 'info');
+    }
+  }
+
+  function closeComposerOverlays(which) {
+    if (S.tplForm[which]) closeTplForm(which);
+    if (SL.which === which) closeSlash();
+    if (SL.card === which) closeSlashCard(false);
+    if (HP.which === which) closeHash();
+  }
+
+  function switchDraft(which, key) {
+    var old = S.draftKey[which];
+    if (old === key) return;
+    closeComposerOverlays(which);
+    S.draftKey[which] = key;
+    if (!old) return;
+    var saved = drafts.get(key);
+    drafts.delete(key);
+    saveDraft(old, readDraft(which));
+    restoreDraft(which, saved);
+  }
+
+  function restoreDraft(which, saved) {
+    var input = composerFor(which).input;
+    if (input) input.value = saved ? saved.text : '';
+    SL.off[which] = !!(saved && saved.literal);
+    HP.pending[which] = saved && saved.pending;
+    HP.off[which] = saved && saved.escaped;
+    S.images[which] = saved ? saved.images : [];
+    S.files[which] = saved ? saved.files : [];
+    S.deep[which] = !!(saved && saved.deep);
+    renderThumbs(which);
+    renderFiles(which);
+    if (which === 'composer') {
+      autosize(input);
+      renderRecoveredDrafts();
+    }
+  }
+
+  // 未确认送达的内容仍是本页草稿，不能当成服务端队列重新执行。
+  var recoveredId = 0;
+  function keepForReview(key, draft) {
+    draft.recoverFor = key;
+    saveDraft('recover/' + (++recoveredId), draft);
+  }
+
+  function renderRecoveredDrafts() {
+    var box = $('composer-recover'), key = S.draftKey.composer;
+    if (!box) return;
+    var entries = Array.from(drafts.entries()).filter(function (entry) { return entry[1].recoverFor === key; });
+    clear(box);
+    box.hidden = !entries.length;
+    if (!entries.length) return;
+    var next = entries[0];
+    var label = entries.length + ' 条草稿待核对。请先查看对话和队列，取回后不会自动发送。';
+    box.appendChild(h('div', { class: 'queue-head' }, h('span', { class: 'queue-title', text: label }),
+      h('button', { class: 'btn btn-sm', type: 'button', text: '取回草稿', title: '保留当前输入，取回最早一条',
+        on: { click: function () {
+          if (key !== S.draftKey.composer || !drafts.has(next[0])) { renderRecoveredDrafts(); return; }
+          closeComposerOverlays('composer');
+          drafts.delete(next[0]);
+          keepForReview(key, readDraft('composer'));
+          restoreDraft('composer', next[1]);
+          renderDeep();
+          $('composer-input').focus();
+        } } })));
+  }
+
+  function hasUpload(which, slot) {
+    if (S.files[which].indexOf(slot) >= 0) return true;
+    return Array.from(drafts.values()).some(function (d) { return d.files.indexOf(slot) >= 0; });
+  }
 
   function composerFor(which) {
     return which === 'home'
@@ -6756,12 +7883,26 @@
         return send(which);
       }
     }));
-    c.input.addEventListener('input', function () { if (which !== 'home') autosize(c.input); updateSendBtn(which); slashUpdate(which); hashUpdate(which); });
+    // Esc 可把本句当普通文字；全选再输入是新草稿，不能把下一条 / 指令发给模型。
+    var replaceLiteral = false;
+    c.input.addEventListener('beforeinput', function (e) {
+      replaceLiteral = SL.off[which] && /^insert/.test(e.inputType) && c.input.value.length > 0 &&
+        c.input.selectionStart === 0 && c.input.selectionEnd === c.input.value.length;
+    });
+    c.input.addEventListener('input', function () {
+      if (SL.card === which) closeSlashCard(false);
+      if (replaceLiteral) SL.off[which] = false;
+      replaceLiteral = false;
+      if (which !== 'home') autosize(c.input);
+      updateSendBtn(which);
+      slashUpdate(which);
+      hashUpdate(which);
+    });
     // 输入法组字结束时 input 事件可能已经过去了，补一次
     c.input.addEventListener('compositionend', function () { slashUpdate(which); hashUpdate(which); });
     // 光标左右移动、点到别处：# 菜单跟着开关
     c.input.addEventListener('keyup', function (e) { if (/^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) hashUpdate(which); });
-    c.input.addEventListener('click', function () { if (HP.which === which || hashQuery(c.input.value, c.input.selectionStart)) hashUpdate(which); });
+    c.input.addEventListener('click', function () { if (HP.which === which || hashQuery(c.input.value, c.input.selectionStart) || workspaceQuery(c.input.value, c.input.selectionStart)) hashUpdate(which); });
     c.input.addEventListener('blur', function () {
       setTimeout(function () {
         if (SL.which === which && document.activeElement !== c.input) closeSlash();
@@ -6776,10 +7917,14 @@
         if (items[i].kind === 'file') { var f = items[i].getAsFile(); if (f) files.push(f); }
       }
       if (!files.length && cd && cd.files && cd.files.length) files = Array.prototype.slice.call(cd.files);
-      if (files.length) { e.preventDefault(); addFiles(which, files); }
+      if (files.length) { e.preventDefault(); addFiles(which, files, 'paste'); }
     }));
     if (c.send) c.send.addEventListener('click', guard(function () { return send(which); }));
+    if (which === 'composer') $('composer-stop').addEventListener('click', guard(function () {
+      if (sendMode(composerStatus(which), false) === 'stop') return stopTask(which);
+    }));
     if (c.plus) c.plus.addEventListener('click', guard(function (e) { openPlusMenu(which, e.currentTarget); }));
+    on(which + '-at', 'click', function () { beginReference(which); });
   }
 
   /** 输入框所在的对话现在是什么状态。新对话页永远是 idle。 */
@@ -6799,20 +7944,28 @@
   function updateSendBtn(which) {
     var c = composerFor(which);
     if (!c.send) return;
-    var mode = sendMode(composerStatus(which), hasContent(which));
+    var status = composerStatus(which);
+    var mode = sendMode(status, hasContent(which));
     var att = attachState(S.files[which]);
-    var busy = !!S.busy['send-' + which];
+    var stopping = which === 'composer' && S.stopping[S.sid] && !openHumanCheck(S.view);
+    var busy = !!S.busy['send-' + which] || stopping;
     var stop = mode === 'stop';
     c.send.classList.toggle('is-stop', stop);
-    var label = stop ? '停止' : '发送';
-    var tip = stop ? '停下来（之后再发一句话或点「继续」接着做）'
+    // 有草稿或附件时保留方块，不能为了停止而先清空或发出手头的内容。
+    if (which === 'composer') {
+      var extra = $('composer-stop');
+      extra.hidden = stop || sendMode(status, false) !== 'stop';
+      extra.disabled = !!stopping;
+      extra.setAttribute('aria-label', stopping ? '正在停止' : '停止');
+      extra.title = stopping ? '等待当前操作退出' : '停止并保留草稿（Esc）';
+    }
+    var label = stop ? (stopping ? '正在停止' : '停止') : '发送';
+    var tip = stopping ? '等待当前操作退出' : stop ? '停止（输入框里按 Esc 也可以）。点「继续」接着做。'
       : att.uploading ? '文件还在上传，传完才能发送' : '发送（回车）';
     c.send.setAttribute('aria-label', label);
     c.send.title = tip;
-    c.send.disabled = busy || (!stop && att.uploading > 0);
+    c.send.disabled = !!busy || (!stop && att.uploading > 0);
   }
-
-  var MAX_IMAGES = 4, MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
   function addImages(which, files) {
     var list = S.images[which];
@@ -6823,11 +7976,16 @@
       if (!/^image\/(png|jpe?g|gif|webp|bmp)$/.test(f.type)) { toast('只能添加 PNG、JPG、GIF、WebP 图片。'); return; }
       if (f.size > MAX_IMAGE_BYTES) { toast('图片「' + f.name + '」超过 5 MB，换一张小一点的。'); return; }
       if (list.length >= MAX_IMAGES) { toast('一次最多带 ' + MAX_IMAGES + ' 张图片。'); return; }
-      var slot = { name: f.name, url: '' };
+      var slot = { name: f.name, url: '', size: f.size };
       list.push(slot);
       var r = new FileReader();
       r.onload = function () { slot.url = String(r.result || ''); renderThumbs(which); };
-      r.onerror = function () { S.images[which] = S.images[which].filter(function (x) { return x !== slot; }); toast('读不了这张图片。'); renderThumbs(which); };
+      r.onerror = function () {
+        function remove(x) { return x !== slot; }
+        drafts.forEach(function (d) { d.images = d.images.filter(remove); });
+        S.images[which] = S.images[which].filter(remove);
+        toast('读不了这张图片。'); renderThumbs(which);
+      };
       r.readAsDataURL(f);
     });
     renderThumbs(which);
@@ -6848,35 +8006,56 @@
     updateSendBtn(which);
   }
 
-  var MAX_FILES = 20;      // 后端一条消息最多收 20 个附件
   var fileSeq = 0;
+  var uploadQueue = [], uploadingNow = 0;
 
-  /** 添加文件（菜单、拖入、粘贴都走这里）：图片走看图的路径，其他上传到当前空间的"上传"文件夹。 */
-  function addFiles(which, list) {
-    var parts = splitFiles(list);
+  function pumpUploads() {
+    while (uploadQueue.length && uploadingNow < 3) {
+      var next = uploadQueue.shift();
+      if (!hasUpload(next.which, next.slot)) continue;
+      uploadingNow++;
+      uploadOne(next.which, next.slot).then(finishUpload, finishUpload);
+    }
+  }
+
+  function finishUpload() {
+    uploadingNow--;
+    pumpUploads();
+  }
+
+  function queueUpload(which, slot) {
+    slot.state = 'uploading';
+    slot.error = '';
+    uploadQueue.push({ which: which, slot: slot });
+    pumpUploads();
+  }
+
+  /** 菜单、拖入、粘贴都先检查整批，避免只发出一部分。 */
+  function addFiles(which, list, source) {
+    var parts = attachmentPlan(list, S.images[which].length, S.files[which].length, source);
+    if (parts.error) { toast(parts.error); return; }
+    if (parts.others.length && S.uploadMissing) { toast(UPLOAD_MISSING); return; }
+    if (parts.others.length && !S.wsId) { toast('先添加一个文件夹。'); return; }
+    var limit = uploadLimit(S.info);
+    var tooBig = parts.others.find(function (f) { return f.size > limit; });
+    if (tooBig) { toast(tooBigText(tooBig.name, limit) + '这一批未添加。'); return; }
+    if (parts.notice) toast(parts.notice, 'info');
     if (parts.images.length) addImages(which, parts.images);
     if (!parts.others.length) return;
-    if (S.uploadMissing) { toast(UPLOAD_MISSING); return; }
-    if (!S.wsId) { toast('先添加一个文件夹。'); return; }
-    var limit = uploadLimit(S.info);
     parts.others.forEach(function (f) {
-      if (S.files[which].length >= MAX_FILES) { toast('一次最多带 ' + MAX_FILES + ' 个文件。'); return; }
       if (!f.size && f.type === '' && !/\.[^.\/]+$/.test(f.name || '')) {
-        toast('「' + (f.name || '这个') + '」像是一个文件夹。要处理整个文件夹，用"+"里的"用一个文件夹工作"。');
+        toast('「' + (f.name || '这个') + '」像是一个文件夹。要处理整个文件夹，请点「＋ → 添加已有文件夹」。');
         return;
       }
-      if (f.size > limit) { toast(tooBigText(f.name, limit)); return; }
       var slot = { id: ++fileSeq, name: str(f.name) || '文件', size: f.size, state: 'uploading', path: '', error: '', file: f, ws: S.wsId };
       S.files[which].push(slot);
-      uploadOne(which, slot);
+      queueUpload(which, slot);
     });
     renderFiles(which);
   }
 
   function uploadOne(which, slot) {
-    slot.state = 'uploading';
-    slot.error = '';
-    var alive = function () { return S.files[which].indexOf(slot) >= 0; };
+    var alive = function () { return hasUpload(which, slot); };
     return fetch(uploadUrl(slot.ws, slot.name), {
       method: 'POST', cache: 'no-store', body: slot.file,
       headers: { 'X-Token': S.token, 'Content-Type': 'application/octet-stream' }
@@ -6924,9 +8103,21 @@
       clear(box);
       var list = S.files[which];
       box.hidden = !list.length;
+      if (list.length > 1) {
+        var progress = attachState(list);
+        var label = progress.paths.length === list.length ? '已添加 ' + list.length + ' 份文件' :
+          '已添加 ' + progress.paths.length + ' / ' + list.length + ' 份文件';
+        if (progress.uploading) label += ' · ' + progress.uploading + ' 份上传中';
+        if (progress.failed) label += ' · ' + progress.failed + ' 份失败，请重试或移除';
+        box.appendChild(h('div', { class: 'att-summary' + (progress.failed ? ' att-failed' : ''), role: 'status', text: label }));
+      }
       list.forEach(function (f) {
         var meta = f.state === 'uploading' ? '正在上传…' : f.state === 'error' ? '没传上去' : (f.size != null ? formatSize(f.size) : '');
-        var chip = h('div', { class: 'att is-' + f.state, title: f.state === 'error' ? f.error : (f.path || f.name),
+        if (f.state === 'done') {
+          var directory = f.path && f.path.indexOf('/') >= 0 ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+          meta = [f.reference ? '@ 引用' : '已上传', f.reference && directory, meta].filter(Boolean).join(' · ');
+        }
+        var chip = h('div', { class: 'att is-' + f.state + (f.reference ? ' is-reference' : ''), title: f.state === 'error' ? f.error : (f.path || f.name),
           role: f.state === 'error' ? 'alert' : null },
           h('span', { class: 'att-icon', 'aria-hidden': 'true' }, f.state === 'uploading' ? h('span', { class: 'att-spin' }) : icon(IC_FILE, 14)),
           h('span', { class: 'att-text' },
@@ -6934,7 +8125,7 @@
             h('span', { class: 'att-meta' + (f.state === 'error' ? ' att-err' : ''), text: f.state === 'error' ? f.error : meta })));
         if (f.state === 'error' && f.file && !S.uploadMissing) {
           chip.appendChild(h('button', { class: 'att-retry', type: 'button', text: '重试', 'aria-label': '重新上传「' + f.name + '」',
-            on: { click: function () { uploadOne(which, f); renderFiles(which); } } }));
+            on: { click: function () { queueUpload(which, f); renderFiles(which); } } }));
         }
         chip.appendChild(h('button', { class: 'att-x', type: 'button', 'aria-label': '去掉「' + f.name + '」', title: '去掉', text: '×',
           on: { click: function () { removeFile(which, f); } } }));
@@ -6959,12 +8150,23 @@
     f.click();
   }
 
-  /** 输入框左下的"+"：添加文件、添加图片、用一个文件夹工作。 */
+  function beginReference(which) {
+    var input = composerFor(which).input;
+    if (!input || !S.wsId) { toast('请先选择工作区。'); return; }
+    if (parseSlash(input.value)) { toast('请先完成指令，再用 @ 引用文件。', 'info'); input.focus(); return; }
+    var caret = input.selectionEnd, before = input.value.slice(0, caret);
+    input.focus();
+    HP.off[which] = null;
+    if (!workspaceQuery(input.value, caret)) input.setRangeText(/[a-z0-9_.+-]$/i.test(before) ? ' @' : '@', caret, caret, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  /** 上传会复制文件。@ 只引用工作区现有文件。 */
   function openPlusMenu(which, btn) {
     openPop('plus-menu', btn, function (m) {
-      m.appendChild(menuItem('添加文件', '表格、文档、PDF 都可以', function () { pickFiles(which); }));
+      m.appendChild(menuItem('上传附件', '从电脑选择，保存副本到「上传」目录，最多 20 份', function () { pickFiles(which); }));
       var img = gate('image_input');
-      var imgItem = menuItem('添加图片', img.ok ? (img.by_ocr ? '截图、照片，本机先认出里面的字' : '截图、照片，让它看图')
+      var imgItem = menuItem('添加图片', img.ok ? (img.by_ocr ? '本机认字' : '直接看图') + '，超过 4 张或单张大于 5 MB 时按文件保存'
         : gateText(img, '看图片附件'), function () { pickImages(which); });
       if (!img.ok) {
         imgItem.disabled = true;
@@ -6973,22 +8175,31 @@
       }
       m.appendChild(imgItem);
       m.appendChild(h('div', { class: 'menu-sep', role: 'separator' }));
-      m.appendChild(menuItem('用一个文件夹工作…', which === 'composer' ? '在那个文件夹里开一个新对话' : '让它读写你电脑上的一个文件夹',
+      m.appendChild(menuItem('新建文件夹', '在本机创建并打开新项目', function () { openFolderDialog(true); }));
+      m.appendChild(menuItem('添加已有文件夹', which === 'composer' ? '在那个文件夹里开一个新对话' : '让它读写你电脑上的一个文件夹',
         function () { return connectFolder(); }));
       m.appendChild(h('div', { class: 'menu-sep', role: 'separator' }));
+      m.appendChild(menuItem('提示词模板', '搜索、填空、编辑，只放进草稿', function () { return browseTemplates(which); }));
       m.appendChild(menuItem('指令…', '新对话、整理、记住、换主题等', function () { openSlashFromButton(which); }));
     });
   }
 
   /** 往一个已有任务里发一条消息。输入框发送和"存成技能"按钮都走这里。 */
-  function postMessage(sid, body) {
+  function postMessage(sid, body, approvalAtSubmit) {
     var seq0 = viewSeq(sid), pick = SL.resumePick;
-    return api('POST', '/api/sessions/' + encodeURIComponent(sid) + '/message', body).then(function (r) {
-      if (pick && pick.sid === sid && SL.resumePick === pick) SL.resumePick = null;
+    return api('POST', '/api/sessions/' + encodeURIComponent(sid) + '/message', Object.assign({}, body, { with_turn: true }), null, approvalAtSubmit).then(function (r) {
+      if (pick && pick.sid === sid && SL.resumePick === pick) {
+        dismissResumeTip();
+        SL.resumePick = null;
+      }
       // 这一轮还没做完：这句话排着了（docs/进度和排队.md），输入框上面那一栏会显示
       if (r && r.queued) {
         if (S.view && S.sid === sid && Array.isArray(r.queue)) { S.view.queue = normalizeQueue(r.queue); markDirty('task'); }
         return;
+      }
+      // 进度流可能晚于发言回执。方块首次亮起就要指向新一轮，迟到的回执也不能覆盖更新的轮次。
+      if (r && typeof r.turn_seq === 'number' && S.view && S.sid === sid) {
+        S.view.turnSeq = Math.max(S.view.turnSeq || 0, r.turn_seq);
       }
       // 先乐观地显示"运行中"；但如果请求返回前事件已经到了（模型很快时会这样），以事件为准，
       // 否则会把已经做完的对话一直显示成"运行中"
@@ -7004,12 +8215,21 @@
   /** 发送。opts = {text, skill}：技能指令用，text 代替输入框里的文字。 */
   function send(which, opts) {
     var c = composerFor(which);
-    if (!c.input || S.busy['send-' + which]) return;
+    if (!c.input || S.busy['send-' + which] || (which === 'composer' && S.stopping[S.sid] && !openHumanCheck(S.view))) return;
     var status = composerStatus(which);
     // 正在做事、输入框空着：这个按钮是"停止"
     if (sendMode(status, hasContent(which)) === 'stop') return stopTask(which);
     if (V.state !== 'idle' && V.which === which) {
       toast(V.state === 'transcribing' ? '正在识别语音，识别完再发送。' : '正在录音。先点麦克风按钮结束录音，看一眼文字再发送。', 'info');
+      return;
+    }
+    // 点发送时浏览器会先触发失焦并关掉列表，按原草稿判断是否还有待选择的引用。
+    var pending = HP.pending[which];
+    if (pending && pending.value === c.input.value) {
+      c.input.focus();
+      c.input.setSelectionRange(pending.end, pending.end);
+      if (HP.which !== which) hashUpdate(which);
+      toast('请先选中要引用的文件，或按 Esc 将 @ 保留为普通文字。', 'info');
       return;
     }
     // 输入框里是指令：执行它（技能指令会带着 opts 回到这里）；不是任何指令就照常发出去
@@ -7076,10 +8296,10 @@
     // 深入研究：开关开着或者 /深入，只对这一条有效
     var deep = S.mode === 'hspace' && (opts.deep || S.deep[which]);
     body = withDepth(body, deep);
-    var p;
+    var p, sentKey = S.draftKey[which], snap = readDraft(which);
     if (which === 'home' || !S.sid) {
       var wsId = S.wsId;
-      var extra = { workspace_id: wsId };
+      var extra = { workspace_id: wsId, with_turn: true };
       // 新建对话时带上模式和（Hspace 里）选中的资料库；老后端不带
       if (S.modes.length) {
         extra.mode = S.mode;
@@ -7090,32 +8310,38 @@
         if (!s || !s.id) throw new Error('对话没有建起来，请再试一次。');
         if (!s.title) s.title = clip(text || (files.length ? fileName(files[0]) : '') || (skill ? '技能：' + skill : ''), 20);
         if (S.modes.length && !s.mode) s.mode = extra.mode;
-        if (S.wsId === wsId && !S.sessions.some(function (x) { return x.id === s.id; })) S.sessions.unshift(s);
+        if (S.draftKey[which] === sentKey && !S.sessions.some(function (x) { return x.id === s.id; })) S.sessions.unshift(s);
         return s;
       }).then(function (s) {
-        clearComposer(which);
-        go('#/task/' + encodeURIComponent(s.id));
+        // 请求在途时可能已经换了项目、模式或开始写新草稿。只清除确实发出的那一份。
+        var active = S.draftKey[which] === sentKey;
+        var current = active ? readDraft(which) : drafts.get(sentKey);
+        function same(a, b) { return a.length === b.length && a.every(function (item, i) { return item === b[i]; }); }
+        if (current && current.text === snap.text && same(current.images, snap.images) && same(current.files, snap.files)) {
+          if (active) clearComposer(which); else drafts.delete(sentKey);
+        }
+        if (active && S.route === 'home') go('#/task/' + encodeURIComponent(s.id));
       });
     } else {
       // 已有的对话：输入框马上清空，可以接着打下一句（上一句还在路上时回车也不会丢）；
       // 几句连着发时一句一句按顺序送出去；没发成就把这句话和附件放回输入框
       var sid = S.sid;
-      var snap = { text: c.input.value, images: S.images[which].slice(), files: S.files[which].slice(), deep: !!S.deep[which] };
       clearComposer(which);
       delete S.busy['send-' + which];
       if (deep) { S.deep[which] = false; renderDeep(); }
       updateSendBtn(which);
-      var prev = S.sendChain || Promise.resolve();
-      p = prev.then(function () { return postMessage(sid, body); });
+      // 网络串行时，下一条也必须绑定点击发送时显示的批准方式。
+      var prev = S.sendChain || Promise.resolve(), approvalAtSubmit = S.info.approval_mode;
+      p = prev.then(function () { return postMessage(sid, body, approvalAtSubmit); });
       S.sendChain = p.then(null, function () { /* 这一句的错在下面报；不拦后面的 */ });
       return p.then(null, function (e) {
-        if (S.sid === sid && !c.input.value.trim() && !S.images[which].length && !S.files[which].length) {
-          c.input.value = snap.text;
-          if (which !== 'home') autosize(c.input);
-          S.images[which] = snap.images; S.files[which] = snap.files;
-          renderThumbs(which); renderFiles(which);
-          if (snap.deep) { S.deep[which] = true; renderDeep(); }
-          updateSendBtn(which);
+        if (S.draftKey[which] !== sentKey && !drafts.has(sentKey)) saveDraft(sentKey, snap);
+        else if (S.draftKey[which] === sentKey && !hasContent(which)) {
+          restoreDraft(which, snap);
+          renderDeep();
+        } else {
+          keepForReview(sentKey, snap);
+          renderRecoveredDrafts();
         }
         if (e && e.status === 400 && images.length) loadCaps();
         throw e;
@@ -7123,7 +8349,7 @@
     }
     return p.then(function () {
       delete S.busy['send-' + which];
-      if (deep) { S.deep[which] = false; renderDeep(); }
+      if (deep && S.draftKey[which] === sentKey) { S.deep[which] = false; renderDeep(); }
       updateSendBtn(which);
     }, function (e) {
       delete S.busy['send-' + which];
@@ -7134,24 +8360,82 @@
     });
   }
 
+  function resetComposerMenus(which) {
+    SL.off[which] = false;
+    if (HP.which === which) closeHash();
+    HP.pending[which] = HP.off[which] = null;
+  }
+
   function clearComposer(which) {
     var c = composerFor(which);
+    resetComposerMenus(which);
     if (c.input) { c.input.value = ''; if (which !== 'home') autosize(c.input); }
     clearAttachments(which);
   }
 
-  /** 发送按钮变成"停止"时：等同于原来的"暂停"。停下后再发一句话或点"继续"接着做。 */
-  function stopTask(which) {
-    if (!S.sid) return;
-    S.busy['send-' + which] = true;
-    updateSendBtn(which);
-    return Promise.resolve(control('pause')).then(function () {
-      delete S.busy['send-' + which];
+  /** HTTP 收到暂停不等于操作已经退场。只查本次会话的状态，事件流掉线时也能确认。 */
+  function stopTask(which, observeOnly) {
+    var sid = S.sid;
+    if (!sid || S.stopping[sid]) return;
+    var path = '/api/sessions/' + encodeURIComponent(sid);
+    var body = { op: 'pause', turn_seq: S.view && S.view.turnSeq || undefined };
+    S.stopping[sid] = true;
+    function refresh() {
+      if (sid !== S.sid || !S.view) return;
+      renderBanner(S.view);
+      renderQueue(S.view);
       updateSendBtn(which);
-    }, function (e) {
-      delete S.busy['send-' + which];
-      updateSendBtn(which);
-      throw e;
+    }
+    function request(method, suffix, body) {
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var timer = ctl && setTimeout(function () { ctl.abort(); }, 8000);
+      return api(method, path + suffix, body, ctl && ctl.signal).finally(function () {
+        if (timer) clearTimeout(timer);
+      });
+    }
+    function confirm(state, delay) {
+      if (S.sid !== sid || !S.view) return;
+      if (state && state.stopping) {
+        return new Promise(function (resolve) { setTimeout(resolve, delay); }).then(function () {
+          if (S.sid === sid) return request('GET', '/status?control=1').then(function (s) {
+            return confirm(s, Math.min(1200, delay * 2));
+          });
+        });
+      }
+      if (!state || !state.status || S.loading || S.view.compacting || S.view.status !== state.status) {
+        return reloadTask(false);
+      }
+    }
+    function reconcile(error) {
+      // 网络中断可能发生在服务端受理之前，也可能只丢了回执。先查询，最多重发一次同轮暂停。
+      if (sid !== S.sid || !S.view || (error.status && error.status < 500)) throw error;
+      return request('GET', '/status?control=1').then(function (state) {
+        if (sid !== S.sid || !S.view) return;
+        if (!state || !state.status) throw error;
+        if (state.stopping || sendMode(state.status, false) !== 'stop') return state;
+        if (!body.turn_seq || !state.turn_seq) throw error;
+        if (state.turn_seq !== body.turn_seq || S.view.turnSeq !== body.turn_seq) {
+          toast('当前轮次已变化，未重复发送停止。', 'info');
+          return reloadTask(false).then(function () { return state; });
+        }
+        return request('POST', '/control', body);
+      });
+    }
+    refresh();
+    // 刷新页面或重新打开任务时只等已受理的操作退出，绝不再发一次暂停。
+    var ack = observeOnly ? Promise.resolve({ stopping: true }) : request('POST', '/control', body).catch(reconcile);
+    return ack.then(function (state) {
+      return confirm(state, 120);
+    }).catch(function (e) {
+      if (sid === S.sid && e && e.status === 409) {
+        toast(e.message, 'info');
+        return reloadTask(false);
+      }
+      if (sid === S.sid) throw new Error('未能确认是否已停止，请核实当前状态。' + e.message);
+    }).finally(function () {
+      delete S.stopping[sid];
+      S.sessions.forEach(function (s) { if (s.id === sid) delete s.stopping; });
+      refresh();
     });
   }
 
@@ -7163,6 +8447,9 @@
 
   var SL = {
     which: null,        // 菜单开在哪个输入框上：home / composer；关着是 null
+    parent: null,       // 通过列表进入的子菜单，保留返回前的查询、光标和位置
+    query: null,
+    list: null,
     rows: [],           // 显示的行 {type: cmd|opt|info, cmd, label, desc, run, current}
     sel: -1,            // 选中的行（只在可选的行之间移动）
     spaced: false,      // 在写参数了
@@ -7185,7 +8472,13 @@
     return slashCommands(slashCtx(which), SL.skills, S.templates);
   }
 
-  /** 技能列表一分钟内用缓存；回来后菜单还开着就重画。 */
+  // 技能和模板只影响命令列表。保留已打开的选项节点，避免异步重绘吞掉鼠标松开。
+  function refreshSlashCatalog() {
+    if (!SL.which || (SL.spaced && SL.rows[0] && SL.rows[0].cmd && SL.rows[0].cmd.pick)) return;
+    slashUpdate(SL.which);
+  }
+
+  /** 技能列表一分钟内用缓存；回来后刷新命令列表。 */
   function loadSlashSkills() {
     if (SL.skillsLoading || (SL.skills && Date.now() - SL.skillsAt < 60000)) return;
     SL.skillsLoading = true;
@@ -7193,7 +8486,7 @@
       SL.skills = normalizeSkills(d);
       SL.skillsAt = Date.now();
       SL.skillsLoading = false;
-      if (SL.which) slashUpdate(SL.which);
+      refreshSlashCatalog();
     }, function () { SL.skillsLoading = false; SL.skills = SL.skills || []; SL.skillsAt = Date.now(); });
   }
 
@@ -7201,8 +8494,9 @@
   function slashOptions(cmd, which) {
     if (cmd.id === 'mode') {
       var cur = S.info.approval_mode || 'auto';
+      if (S.info.approval_locked) return [{ type: 'info', label: '公司统一设置为「' + modeOf(cur).label + '」，此处无法更改。' }];
       return MODES.map(function (m) {
-        return { type: 'opt', label: m.label, desc: m.desc, current: m.id === cur, keys: m.id + ' ' + m.label,
+        return { type: 'opt', symbol: { manual: 'lock', auto: 'shield', full: 'skill' }[m.id], label: m.label, desc: m.desc, current: m.id === cur, keys: m.id + ' ' + m.label,
           run: function () { return setMode(m.id); } };
       });
     }
@@ -7213,12 +8507,18 @@
       try { pref = str(T.pref()); } catch (e) { pref = ''; }
       var list = [{ id: 'auto', name: '跟随系统', desc: '浅色系统用素白，深色系统用墨夜' }].concat(T.list || []);
       return list.map(function (t) {
-        return { type: 'opt', label: str(t.name) || str(t.id), desc: t.desc || (t.id === 'auto' ? '' : (t.dark ? '深色' : '浅色')),
+        return { type: 'opt', symbol: t.id === 'auto' ? 'monitor' : t.dark ? 'contrast' : 'spark', label: str(t.name) || str(t.id), desc: t.desc || (t.id === 'auto' ? '' : (t.dark ? '深色' : '浅色')),
           current: str(t.id) === (pref || 'auto'), keys: str(t.id) + ' ' + str(t.name),
           run: function () { return setTheme(str(t.id), true); } };
       });
     }
     return [];
+  }
+
+  // 路径照常作为消息。像指令的拼写错误不应把内容意外发给模型。
+  function unknownCommand(p) { return !!p && /^[\w\u3400-\u9fff-]+$/.test(p.name); }
+  function unknownHint(p) {
+    return unknownCommand(p) ? '当前没有此指令。按 Esc 可保留为普通文字，再回车发送。' : '回车会当普通消息发送';
   }
 
   /** 输入框内容变了：决定菜单开不开、显示什么。 */
@@ -7229,24 +8529,33 @@
     if (!p) { SL.off[which] = false; if (SL.which === which) closeSlash(); return; }
     if (SL.off[which]) return;
     if (document.activeElement !== input) return;
+    // 文件候选先关闭，避免它清理刚设置的指令无障碍状态。
+    if (HP.which === which) closeHash();
+    if (SL.card === which) closeSlashCard(false);
     loadSlashSkills();
     var list = slashList(which);
     var rows = [];
     if (!p.spaced) {
-      filterSlash(list, p.name).forEach(function (c) { rows.push({ type: 'cmd', cmd: c }); });
+      var matches = filterSlash(list, p.name);
+      if (!p.name) {
+        var rank = function (c) { var i = SLASH_FIRST.indexOf(c.id); return i < 0 ? SLASH_FIRST.length : i; };
+        matches.sort(function (a, b) { return rank(a) - rank(b); });
+      }
+      matches.forEach(function (c) { rows.push({ type: 'cmd', cmd: c }); });
       if (!rows.length) {
         var b = findSlash(SLASH_COMMANDS, p.name);
-        rows.push({ type: 'info', label: b ? '现在用不了 /' + b.name + '：' + availText(b, slashCtx(which)) : '没有这个指令，回车会当普通消息发送' });
+        rows.push({ type: 'info', label: b ? '现在用不了 /' + b.name + '：' + availText(b, slashCtx(which)) : unknownHint(p) });
       }
     } else {
       var cmd = findSlash(list, p.name);
       if (!cmd) {
         var b2 = findSlash(SLASH_COMMANDS, p.name);
-        rows.push({ type: 'info', label: b2 ? '现在用不了 /' + b2.name + '：' + availText(b2, slashCtx(which)) : '没有这个指令，回车会当普通消息发送' });
+        rows.push({ type: 'info', label: b2 ? '现在用不了 /' + b2.name + '：' + availText(b2, slashCtx(which)) : unknownHint(p) });
       } else if (cmd.pick) {
         var opts = slashOptions(cmd, which);
         var q = p.arg.toLowerCase();
-        var shown = q ? opts.filter(function (o) { return o.type === 'opt' && matchScore(q, o.keys) > 0; }) : opts;
+        // 输入参数只筛选可选项。公司锁定等说明始终可见，避免把有效参数显示成不存在。
+        var shown = q ? opts.filter(function (o) { return o.type === 'info' || matchScore(q, o.keys) > 0; }) : opts;
         rows.push({ type: 'cmd', cmd: cmd, head: true });
         if (shown.length) rows = rows.concat(shown);
         else rows.push({ type: 'info', label: '没有叫「' + p.arg + '」的' + (cmd.id === 'theme' ? '主题' : '批准方式') });
@@ -7254,19 +8563,26 @@
         rows.push({ type: 'cmd', cmd: cmd, head: true });
       }
     }
+    // 技能、模板或另一个窗口的设置异步返回时，保留当前高亮的身份，不能按旧下标选错。
+    var same = SL.which === which && SL.query === input.value;
+    // 原本停在当前选项时跟随另一窗口的更新。否则直接回车会把旧设置写回去。
+    var followCurrent = !p.arg && SL.rows[SL.sel] && SL.rows[SL.sel].current;
+    var key = same && !followCurrent ? slashKeyOf(SL.rows[SL.sel]) : '';
+    var scroll = same && SL.list ? SL.list.scrollTop : 0;
+    if (SL.parent && (!p.spaced || !rows[0] || !rows[0].cmd || SL.parent.id !== rows[0].cmd.id)) SL.parent = null;
     SL.spaced = p.spaced;
+    SL.query = input.value;
     SL.rows = rows;
-    var first = -1;
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].type === 'opt' || (rows[i].type === 'cmd' && !rows[i].head)) { first = i; break; }
-    }
-    // 写参数时：可选项里优先选当前生效的那个之外的第一项；没有可选项时不选（回车走发送）
-    SL.sel = first;
+    SL.sel = key ? rows.findIndex(function (r) { return slashKeyOf(r) === key; }) : -1;
+    if (SL.sel < 0 && !p.arg) SL.sel = rows.findIndex(function (r) { return r.current; });
+    if (SL.sel < 0) SL.sel = rows.findIndex(slashSelectable);
     SL.which = which;
     drawSlash();
+    if (scroll && SL.list) { SL.list.scrollTop = scroll; selectSlash(SL.sel, true); }
   }
 
   function availText(c, ctx) {
+    if (c.space && ctx && c.space.indexOf(ctx.mode) < 0) return c.space.length === 1 && c.space[0] === 'hspace' ? '请先切换到 Hspace' : '这个模式下不可用';
     if (c.when === 'idle-or-new') return '正在做事时用不了，先 /停止';
     if (c.when !== 'any' && !(ctx && ctx.session)) return '先打开一个对话';
     if (c.when === 'running') return '只在正在做事时能用';
@@ -7277,76 +8593,200 @@
 
   function slashRowId(i) { return 'slash-opt-' + i; }
 
+  // 仅改变空查询下的显示顺序。命令、可用条件、别名和搜索仍使用同一份注册表。
+  var SLASH_FIRST = ['new', 'resume', 'stop', 'continue', 'model', 'mode', 'templates', 'theme', 'compact', 'status'];
+  var SLASH_ICONS = {
+    'new': 'newChat', resume: 'history', stop: 'stopTask', 'continue': 'playTask', compact: 'summary',
+    retry: 'reload', fork: 'branch', rename: 'editText', 'export': 'download', 'delete': 'trash',
+    search: 'search', remember: 'memory', memory: 'memory', skills: 'skill', 'save-skill': 'skill',
+    'install-skill': 'download', restore: 'undo', file: 'attach', folder: 'folderOpen', templates: 'template',
+    mode: 'shield', theme: 'contrast', model: 'cube', status: 'trace', schedule: 'clock',
+    kb: 'book', library: 'library', scope: 'scope', deep: 'globe', settings: 'settings', help: 'help',
+    skill: 'skill', tpl: 'template'
+  };
+
+  function slashSelectable(r) { return r && (r.type === 'opt' || (r.type === 'cmd' && !r.head)); }
+  function slashKeyOf(r) {
+    if (!slashSelectable(r)) return '';
+    return r.cmd ? r.cmd.group + '/' + r.cmd.name : 'opt/' + r.keys;
+  }
+
+  // 不重建整棵列表，避免长技能列表在连续按键时闪动、滚动归零或误触悬停。
+  function selectSlash(i, reveal) {
+    if (!SL.which || !slashSelectable(SL.rows[i])) return;
+    var old = $(slashRowId(SL.sel)), el = $(slashRowId(i));
+    if (!el) return;
+    if (old && old !== el) { old.classList.remove('is-sel'); old.setAttribute('aria-selected', 'false'); }
+    SL.sel = i;
+    el.classList.add('is-sel');
+    el.setAttribute('aria-selected', 'true');
+    slashInput(SL.which).setAttribute('aria-activedescendant', el.id);
+    if (reveal) {
+      var list = el.parentNode;
+      var top = el.getBoundingClientRect().top - list.getBoundingClientRect().top;
+      if (top < 0) list.scrollTop += Math.floor(top);
+      else if (top + el.offsetHeight > list.clientHeight) list.scrollTop += Math.ceil(top + el.offsetHeight - list.clientHeight);
+    }
+  }
+
+  function slashBack(which) {
+    var parent = SL.parent;
+    SL.parent = null;
+    var query = parseSlash(slashInput(which).value);
+    setInput(which, parent ? parent.text : '/' + (query ? query.name : ''));
+    slashUpdate(which);
+    if (!parent) return;
+    var i = SL.rows.findIndex(function (r) { return slashKeyOf(r) === parent.key; });
+    var list = SL.list;
+    if (list) list.scrollTop = parent.scroll;
+    if (i >= 0) selectSlash(i, true);
+    slashInput(which).setSelectionRange(parent.start, parent.end);
+  }
+
   function drawSlash() {
     var menu = $('slash-menu');
     var which = SL.which;
     var input = which ? slashInput(which) : null;
     if (!menu || !input) return;
     clear(menu);
+    var head = SL.rows[0] && SL.rows[0].head ? SL.rows[0].cmd : null;
+    var picker = head && head.pick;
+    menu.classList.toggle('is-picker', !!picker);
+    menu.classList.toggle('is-approval', !!picker && head.id === 'mode');
+    menu.setAttribute('aria-label', picker ? head.name + '选项' : '指令');
+    if (picker) {
+      menu.appendChild(h('div', { class: 'slash-back', role: 'option', 'aria-selected': 'false',
+        'aria-label': '返回指令列表', title: '返回指令列表', on: {
+          mousedown: function (e) { e.preventDefault(); },
+          click: function () { slashBack(which); }
+        } }, icon('back', 16), h('span', { text: head.name }), h('span', { class: 'slash-back-tip', text: '返回指令' })));
+    }
+    var list = SL.list = h('div', { id: 'slash-list', role: 'presentation' });
     var lastGroup = null;
-    var GROUP = { cmd: '指令', skill: '技能', tpl: '模板' };
+    var GROUP = { skill: '技能', tpl: '提示词模板 · 先预览，不自动发送' };
     SL.rows.forEach(function (r, i) {
-      if (r.type === 'cmd' && !r.head && !SL.spaced && r.cmd.group !== lastGroup) {
+      if (picker && r.head) return;
+      if (r.type === 'cmd' && !r.head && r.cmd.group !== lastGroup) {
         lastGroup = r.cmd.group;
-        menu.appendChild(h('div', { class: 'slash-group', role: 'presentation', text: GROUP[lastGroup] || '' }));
+        if (GROUP[lastGroup]) list.appendChild(h('div', { class: 'slash-group', role: 'presentation', text: GROUP[lastGroup] }));
       }
-      menu.appendChild(slashRow(r, i));
+      list.appendChild(slashRow(r, i));
     });
-    if (SL.spaced && SL.rows[0] && SL.rows[0].head && !SL.rows[0].cmd.pick) {
-      var c0 = SL.rows[0].cmd;
+    menu.appendChild(list);
+    if (head && !picker) {
       menu.appendChild(h('div', { class: 'slash-foot', role: 'presentation',
-        text: c0.group === 'skill' ? '写上要求（也可以不写），回车发送' : c0.argNeed ? '写好' + c0.arg.replace(/[<>]/g, '') + '后回车' : '回车执行' }));
-    } else {
-      menu.appendChild(h('div', { class: 'slash-foot', role: 'presentation', text: '上下键选择，回车或 Tab 确认，Esc 关闭' }));
+        text: head.group === 'skill' ? '写上要求（也可以不写），回车发送' : head.argNeed ? '写好' + head.arg.replace(/[<>]/g, '') + '后回车' : '回车执行' }));
     }
     menu.hidden = false;
+    input.setAttribute('aria-controls', menu.id);
     input.setAttribute('aria-expanded', 'true');
-    if (SL.sel >= 0) input.setAttribute('aria-activedescendant', slashRowId(SL.sel));
-    else input.removeAttribute('aria-activedescendant');
+    input.removeAttribute('aria-activedescendant');
     placeSlash(menu, which);
-    var cur = SL.sel >= 0 ? $(slashRowId(SL.sel)) : null;
-    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
   }
 
   function slashRow(r, i) {
-    var sel = i === SL.sel;
-    var selectable = r.type === 'opt' || (r.type === 'cmd' && !r.head);
-    var attrs = { class: 'slash-item slash-' + r.type + (r.head ? ' is-head' : '') + (sel ? ' is-sel' : '') + (r.current ? ' is-current' : ''),
-      id: slashRowId(i), role: 'option', 'aria-selected': sel ? 'true' : 'false' };
+    var selectable = slashSelectable(r);
+    var attrs = { class: 'slash-item slash-' + r.type + (r.head ? ' is-head' : '') + (r.current ? ' is-current' : ''),
+      id: slashRowId(i), role: 'option', 'aria-selected': 'false' };
     if (!selectable) attrs['aria-disabled'] = 'true';
+    if (r.current) attrs['aria-current'] = 'true';
+    if (r.cmd) {
+      attrs.dataset = { command: r.cmd.id };
+      attrs.title = '/' + r.cmd.name + (r.cmd.arg ? ' ' + r.cmd.arg : '') + ' · ' + r.cmd.desc;
+      if (r.cmd.pick) {
+        attrs['aria-keyshortcuts'] = 'ArrowRight Enter';
+        attrs['aria-label'] = r.cmd.name + '，' + r.cmd.desc + '，按右方向键展开';
+      }
+    }
     attrs.on = {
       mousedown: function (e) { e.preventDefault(); },
-      click: function () { if (selectable) { SL.sel = i; return slashConfirm(SL.which, false); } },
-      mousemove: function () { if (selectable && SL.sel !== i) { SL.sel = i; drawSlash(); } }
+      click: function () {
+        if (selectable && SL.which && SL.rows[i] === r) { selectSlash(i, false); return slashConfirm(SL.which, false); }
+      },
+      mousemove: function () { if (selectable && SL.sel !== i && SL.rows[i] === r) selectSlash(i, false); }
     };
     var el = h('div', attrs);
-    if (r.type === 'info') { el.appendChild(h('span', { class: 'slash-desc', text: r.label })); return el; }
+    if (r.type === 'info') {
+      el.appendChild(icon('info', 17));
+      el.appendChild(h('span', { class: 'slash-desc', text: r.label }));
+      return el;
+    }
     if (r.type === 'opt') {
-      el.appendChild(h('span', { class: 'slash-name' }, h('span', { text: r.label }),
-        r.current ? h('span', { class: 'slash-alias', text: '当前' }) : null));
-      if (r.desc) el.appendChild(h('span', { class: 'slash-desc', text: r.desc }));
+      el.appendChild(icon(r.symbol || 'contrast', 18));
+      el.appendChild(h('span', { class: 'slash-name', text: r.label }));
+      el.appendChild(h('span', { class: 'slash-desc', text: r.desc }));
+      if (r.current) el.appendChild(h('span', { class: 'slash-check', title: '当前', 'aria-label': '当前' }, icon('check', 16)));
       return el;
     }
     var c = r.cmd;
+    el.appendChild(icon(SLASH_ICONS[c.id] || 'command', 18));
     el.appendChild(h('span', { class: 'slash-name' },
-      h('span', { class: 'slash-cmd', text: c.group === 'tpl' ? c.name : '/' + c.name }),
+      h('span', { class: 'slash-cmd', text: c.group === 'tpl' ? c.name : '/' + c.name })));
+    el.appendChild(h('span', { class: 'slash-desc', text: r.head && c.arg ? c.arg : c.desc }));
+    el.appendChild(h('span', { class: 'slash-tail' },
       c.alias ? h('span', { class: 'slash-alias', text: '/' + c.alias }) : null,
-      c.arg ? h('span', { class: 'slash-arg', text: c.arg }) : null));
-    el.appendChild(h('span', { class: 'slash-desc', text: c.desc }));
+      c.pick ? h('span', { class: 'slash-next', 'aria-hidden': 'true' }, icon('chevron', 14)) : null));
     return el;
   }
 
-  /** 菜单贴着输入框：上面放得下放上面，否则放下面；宽度和输入框一样，窄窗口下不超出。 */
+
+  /** 指令列表优先贴着输入框上方。卡片和文件引用继续使用各自原有的宽度与避让规则。 */
   function placeSlash(el, which) {
     var input = slashInput(which);
     var box = input && input.closest ? input.closest('.composer') || input : input;
     if (!box) return;
     var r = box.getBoundingClientRect();
     var vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
-    var w = Math.min(Math.max(r.width, 280), vw - 16);
+    var palette = el.id === 'slash-menu';
+    var w = Math.min(Math.max(r.width, 280), vw - 16, palette ? 566 : vw);
     el.style.width = w + 'px';
     el.style.left = Math.max(8, Math.min(r.left, vw - w - 8)) + 'px';
     var above = r.top - 8 - 6, below = vh - r.bottom - 8 - 6;
+    if (palette) {
+      var list = SL.list, picker = el.classList.contains('is-picker');
+      el.classList.toggle('is-narrow', w < 462);
+      // 附件占满窄窗时，菜单可临时盖在附件上方。输入光标、发送按钮与附件列表均不移位。
+      var anchor = r.top, margin = 8;
+      var files = composerFor(which).files;
+      if (files && !files.hidden && files.querySelector('.att-summary')) {
+        var notices = $('toasts');
+        var editTop = input.getBoundingClientRect().top;
+        if (notices && notices.childElementCount) {
+          var note = notices.getBoundingClientRect(), left = el.getBoundingClientRect().left;
+          if (note.left < left + w && note.right > left && editTop - note.bottom >= 190) {
+            margin = Math.max(margin, Math.ceil(note.bottom) + 6);
+          }
+        }
+        above = anchor - 8 - margin;
+        if (Math.max(above, below) < (picker ? 374 : 210) && editTop - 8 - margin > Math.max(above, below)) {
+          anchor = editTop;
+          above = anchor - 8 - margin;
+        }
+      }
+      var up = above >= 142 || above >= below;
+      // 批准说明会随窗口换行。优先在上方完整展示，放不下才利用下方的额外空间。
+      if (picker && list && below > above) {
+        el.style.maxHeight = '374px';
+        var needed = el.offsetHeight + list.scrollHeight - list.clientHeight;
+        up = Math.floor(above) >= Math.min(374, needed);
+      }
+      var height = Math.max(1, Math.min(374, Math.floor(up ? above : below)));
+      el.style.maxHeight = height + 'px';
+      // 初次打开时显示整数行，避免在最后一项的字中间截断。
+      if (list && (!SL.spaced || picker) && list.scrollHeight > list.clientHeight) {
+        var children = list.children;
+        var used = 0;
+        for (var i = 0; i < children.length; i++) {
+          var end = children[i].offsetTop + children[i].offsetHeight - list.offsetTop;
+          if (end > list.clientHeight) break;
+          if (children[i].classList.contains('slash-item')) used = end;
+        }
+        if (used) el.style.maxHeight = (height - list.clientHeight + used) + 'px';
+      }
+      el.style.top = Math.max(8, Math.min(vh - el.offsetHeight - 8, up ? anchor - 8 - el.offsetHeight : r.bottom + 8)) + 'px';
+      selectSlash(SL.sel, true);
+      return;
+    }
     var room = Math.max(above, below);
     el.style.maxHeight = Math.max(120, Math.min(room, 420)) + 'px';
     var mh = el.offsetHeight;
@@ -7358,6 +8798,22 @@
     var menu = $('slash-menu');
     var which = SL.which;
     SL.which = null;
+    SL.parent = null;
+    SL.query = null;
+    SL.list = null;
+    var prior = SL.prior;
+    if (prior && prior.which === which) {
+      SL.prior = null;
+      var field = slashInput(which);
+      if (field && prior.key === S.draftKey[which]) {
+        var extra = field.value && !parseSlash(field.value) ? '\n' + field.value : '';
+        field.value = prior.text + extra;
+        if (!extra) field.setSelectionRange(prior.start, prior.end);
+        SL.off[which] = false;
+        if (which !== 'home') autosize(field);
+        updateSendBtn(which);
+      }
+    }
     SL.rows = [];
     SL.sel = -1;
     if (menu && !menu.hidden) { menu.hidden = true; clear(menu); }
@@ -7370,24 +8826,40 @@
     if (e.isComposing || e.keyCode === 229) return false;     // 输入法正在组字：回车、Tab、上下键都归输入法
     if (SL.card === which && e.key === 'Escape') { closeSlashCard(true); e.preventDefault(); e.stopPropagation(); return true; }
     if (SL.which !== which) return false;
-    var k = e.key;
+    var k = e.key, input = slashInput(which);
+    var atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.selectionStart;
+    var plain = !(e.ctrlKey || e.metaKey || e.altKey || e.shiftKey);
+    var row = SL.rows[SL.sel];
     if (k === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      if (SL.parent) { slashBack(which); return true; }
       SL.off[which] = true;
       closeSlash();
       return true;
     }
-    if (k === 'ArrowDown' || k === 'ArrowUp') {
+    if (plain && atEnd && k === 'ArrowRight' && row && row.cmd && row.cmd.pick && !row.head) {
+      e.preventDefault();
+      slashConfirm(which, false);
+      return true;
+    }
+    var head = SL.rows[0];
+    if (plain && atEnd && k === 'ArrowLeft' && head && head.head && head.cmd.pick && !parseSlash(input.value).arg) {
+      e.preventDefault();
+      slashBack(which);
+      return true;
+    }
+    var edge = (k === 'Home' || k === 'End') && (!SL.spaced || SL.rows.some(function (r) { return r.type === 'opt'; }));
+    if (plain && (k === 'ArrowDown' || k === 'ArrowUp' || edge)) {
       var idx = [];
-      SL.rows.forEach(function (r, i) { if (r.type === 'opt' || (r.type === 'cmd' && !r.head)) idx.push(i); });
+      SL.rows.forEach(function (r, i) { if (slashSelectable(r)) idx.push(i); });
       if (!idx.length) return false;
       e.preventDefault();
       var at = idx.indexOf(SL.sel);
-      if (at < 0) at = k === 'ArrowDown' ? 0 : idx.length - 1;
+      if (edge) at = k === 'Home' ? 0 : idx.length - 1;
+      else if (at < 0) at = k === 'ArrowDown' ? 0 : idx.length - 1;
       else at = (at + (k === 'ArrowDown' ? 1 : idx.length - 1)) % idx.length;
-      SL.sel = idx[at];
-      drawSlash();
+      selectSlash(idx[at], true);
       return true;
     }
     if ((k === 'Enter' && !e.shiftKey) || (k === 'Tab' && !e.shiftKey)) {
@@ -7409,6 +8881,11 @@
     var input = slashInput(which);
     if (!r || !input) return;
     if (r.type === 'opt') {
+      if (byTab && SL.rows[0] && SL.rows[0].cmd) {
+        setInput(which, '/' + SL.rows[0].cmd.name + ' ' + r.label);
+        slashUpdate(which);
+        return;
+      }
       setInput(which, '');
       closeSlash();
       return r.run();
@@ -7416,6 +8893,10 @@
     if (r.type !== 'cmd') return;
     var c = r.cmd;
     var fill = slashFill(c);
+    if (c.pick) {
+      SL.parent = { id: c.id, text: input.value, key: slashKeyOf(r), scroll: SL.list.scrollTop,
+        start: input.selectionStart, end: input.selectionEnd };
+    }
     if (fill == null) {
       // 不带参数的指令：Tab 只补全名字，回车立即执行
       if (byTab) { setInput(which, '/' + c.name); slashUpdate(which); return; }
@@ -7431,6 +8912,7 @@
   function setInput(which, text) {
     var input = slashInput(which);
     if (!input) return;
+    resetComposerMenus(which);
     input.value = text;
     try { input.focus(); input.setSelectionRange(text.length, text.length); } catch (e) { /* 忽略 */ }
     if (which !== 'home') autosize(input);
@@ -7442,7 +8924,16 @@
     var input = slashInput(which);
     if (!input || SL.off[which]) return false;
     var r = resolveSlash(input.value, slashList(which));
-    if (!r || r.kind === 'unknown') return false;
+    if (!r) return false;
+    if (r.kind === 'unknown') {
+      var parsed = parseSlash(input.value);
+      if (!unknownCommand(parsed)) return false;
+      input.focus();
+      slashUpdate(which);
+      if (SL.sel < 0) toast(unknownHint(parsed), 'info');
+      else toast('请先选中指令，或按 Esc 保留为普通文字。', 'info');
+      return true;
+    }
     if (r.kind === 'unavailable') { toast('现在用不了 /' + r.cmd.name + '：' + availText(r.cmd, slashCtx(which)) + '。', 'info'); return true; }
     if (r.kind === 'need-arg') {
       toast('/' + r.cmd.name + ' 后面要写' + r.cmd.arg.replace(/[<>]/g, '') + '。', 'info');
@@ -7473,8 +8964,10 @@
     if (!input) return;
     SL.off[which] = false;
     var v = input.value;
-    if (!parseSlash(v)) setInput(which, v.trim() ? '/' : '/');
-    else setInput(which, v);
+    if (!parseSlash(v)) {
+      if (v) SL.prior = { which: which, key: S.draftKey[which], text: v, start: input.selectionStart, end: input.selectionEnd };
+      setInput(which, '/');
+    } else setInput(which, v);
     slashUpdate(which);
   }
 
@@ -7514,6 +9007,7 @@
         if (!S.sid) return;
         return postMessage(S.sid, { text: '把这次的做法存成技能' });
       case 'file': return pickFiles(which);
+      case 'templates': return browseTemplates(which, { q: str(arg).trim() });
       case 'folder': return connectFolder();
       case 'mode': {
         var m = matchMode(MODES, arg);
@@ -7536,10 +9030,22 @@
     }
   }
 
-  function findResumable(which) {
+  // 用当前卡片的占位元素绑定异步响应。按 Esc、编辑草稿、换页或打开另一张卡后，旧响应失效。
+  function pendingSlashCard(which, title, note) {
     var route = location.hash;
+    var placeholder = h('p', { class: 'muted small', role: 'status', text: note });
+    openSlashCard(which, title, placeholder);
+    return function () {
+      if (!placeholder.isConnected) return false;
+      closeSlashCard(false);
+      return location.hash === route;
+    };
+  }
+
+  function findResumable(which) {
+    var current = pendingSlashCard(which, '找回任务', '正在查找可以继续的任务…');
     return api('GET', '/api/sessions?recoverable=1').then(function (tasks) {
-      if (location.hash !== route) return;
+      if (!current()) return;
       function select(task) {
         closeSlashCard(false);
         SL.resumePick = { sid: task.id, focus: true, handoffSeq: task.handoff_seq || null };
@@ -7551,7 +9057,7 @@
       tasks.forEach(function (task) {
         var folder = S.workspaces.find(function (w) { return w.id === task.workspace_id; });
         var mode = findModeById(S.modes, sessionMode(task));
-        var detail = [folder && folder.name, mode && mode.name, task.handoff_seq ? '等你处理网页' : statusText(task.status), formatTime(task.updated)];
+        var detail = [folder && folder.name, mode && mode.name, task.handoff_seq ? '等你处理网页' : statusText(task.status, task.meta), formatTime(task.updated)];
         if (task.queue_count) detail.push(task.queue_count + ' 条排队');
         list.appendChild(h('button', { class: 'menu-item', type: 'button', on: { click: function () { select(task); } } },
           h('span', { class: 'mi-label', text: task.title || '未命名对话' }),
@@ -7559,7 +9065,7 @@
       });
       openSlashCard(which, '选择要继续的任务', list);
       list.querySelector('button').focus();
-    });
+    }, function (e) { if (current()) throw e; });
   }
 
   /** /范围：不带参数时弹出勾选菜单；带资料库名（或"全部"）时直接设好。对话里改的是这个对话，新对话页改的是下一个对话。 */
@@ -7692,6 +9198,27 @@
 
   /* ---------- 小卡片：/状态、/帮助。就地浮在输入框上方，不写进对话记录 ---------- */
 
+  // 列表展开成 /模型、/resume 或帮助卡片后仍可用方向键选择。Enter 由原生按钮执行。
+  function moveSlashCard(e) {
+    if (!SL.card || SL.which || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+        e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false;
+    var card = $('slash-card'), input = slashInput(SL.card);
+    var fromInput = e.target === input;
+    if (!card || card.hidden || !(fromInput ? !input.value : card.contains(e.target))) return false;
+    var key = e.key;
+    if (key !== 'ArrowDown' && key !== 'ArrowUp' && !(key === 'Tab' && fromInput)) return false;
+    var items = Array.from(card.querySelectorAll('button:enabled')).filter(function (b) {
+      return !b.closest('.slash-card-head') && b.getClientRects().length;
+    });
+    if (!items.length) return false;
+    var i = items.indexOf(e.target);
+    var next = key === 'ArrowUp' ? (i <= 0 ? items.length - 1 : i - 1) : (i + 1) % items.length;
+    e.preventDefault();
+    items[next].focus();
+    return true;
+  }
+
+
   function openSlashCard(which, title, body) {
     var card = $('slash-card');
     if (!card) return;
@@ -7705,12 +9232,18 @@
     card.hidden = false;
     SL.card = which;
     placeSlash(card, which);
+    if (SL.cardObserver) SL.cardObserver.disconnect();
+    if (typeof ResizeObserver === 'function') {
+      SL.cardObserver = new ResizeObserver(function () { if (SL.card && !card.hidden) placeSlash(card, SL.card); });
+      SL.cardObserver.observe(card);
+    }
   }
 
   function closeSlashCard(focusBack) {
     var card = $('slash-card');
     if (!card || card.hidden) return false;
     var which = SL.card;
+    if (SL.cardObserver) { SL.cardObserver.disconnect(); SL.cardObserver = null; }
     card.hidden = true;
     clear(card);
     SL.card = null;
@@ -7719,6 +9252,7 @@
   }
 
   function showStatus(which) {
+    var current = pendingSlashCard(which, '状态', '正在读取当前状态…');
     var sid = which === 'composer' ? S.sid : null;
     var model = '';
     (S.info.endpoints || []).some(function (e) { if (e && e.model) { model = str(e.model); return true; } return false; });
@@ -7734,9 +9268,14 @@
     var infoP = api('GET', '/api/state').then(null, function () { return S.info; });
     var capsP = loadCaps().then(null, function () { return S.caps; });
     return Promise.all([stP, infoP, capsP]).then(function (res) {
+      if (!current()) return;
       var st = res[0] || {}, info = Object.assign({}, res[1] || {});
       if (!info.model) info.model = model;
-      if (!sid) { delete st.context; delete st.steps; }
+      if (!sid) {
+        delete st.context; delete st.steps;
+        st.window = info.window;
+        info.model = (endpointRows(info)[0] || {}).model || info.model;
+      }
       var rows = statusRows(st, info, function (id) { return modeOf(id).label; }, S.mode);
       var body = h('dl', { class: 'slash-stat' });
       rows.forEach(function (r) {
@@ -7761,10 +9300,11 @@
         });
         wrap.appendChild(fdl);
       }
+      if (st.last_route) wrap.appendChild(h('p', { class: 'slash-card-note', text: '上次请求记录实际选择的服务和请求模型 ID。上下文用量和输出预留按当前默认服务估算，下一次看图或切换服务时可能变化。' }));
       if (st.missingStatus) wrap.appendChild(h('p', { class: 'slash-card-note', text: '这个对话的上下文和步数需要更新后端才能看到。' }));
       else if (!sid) wrap.appendChild(h('p', { class: 'slash-card-note', text: '打开一个对话后再看，会多出上下文和步数。' }));
       openSlashCard(which, '状态', wrap);
-    });
+    }, function (e) { if (current()) throw e; });
   }
 
   /** /模型：现在配了哪几个模型，哪个排在前面（优先用）；点一个把它排到最前。带名字时直接换。 */
@@ -7816,7 +9356,9 @@
       var o = {}, orig = e._orig && typeof e._orig === 'object' ? e._orig : {};
       Object.keys(orig).forEach(function (k) { if (k.charAt(0) !== '_') o[k] = orig[k]; });
       var model = str(e.model).trim();
-      if (str(orig.model) && str(orig.model) !== model) { delete o.context_window; delete o.max_output; delete o.caps; }
+      var changed = !!(str(orig.model) && str(orig.model) !== model) ||
+        !!(orig.base_url && str(orig.base_url).replace(/\/+$/, '') !== str(e.base_url).trim().replace(/\/+$/, ''));
+      if (changed) { delete o.context_window; delete o.max_output; delete o.max_images; delete o.image_tokens; delete o.thinking_request; delete o.caps; }
       o.name = str(e.name).trim() || str(e.base_url).trim();
       o.base_url = str(e.base_url).trim();
       o.model = model;
@@ -7824,7 +9366,6 @@
       o.internal = e.internal !== false;
       // 版本 34：上下文大小、一次最多写、看图，卡片上能填。空着（自动）就不带这一项。
       // 换了模型而这几项没动过：那是给原来那个模型填的，不带过去（上面已经删了）
-      var changed = str(orig.model) && str(orig.model) !== model;
       function size(key, min, max) {
         if (e[key] === undefined) return;
         var was = orig[key] ? String(orig[key]) : '';
@@ -7834,6 +9375,12 @@
       }
       size('context_window', 4096, 10000000);
       size('max_output', 256, 1000000);
+      size('max_images', 1, 2147483647);
+      size('image_tokens', 1, 2147483647);
+      if (e.thinking_request && !(changed && e.thinking_request === orig.thinking_request)) {
+        if (e.thinking_request === 'auto') delete o.thinking_request; else o.thinking_request = e.thinking_request;
+      }
+      if (typeof e.context_from_name === 'boolean') o.context_from_name = e.context_from_name;
       if (e.vision !== undefined) {
         var wasV = orig.caps && orig.caps.vision === true ? 'yes' : orig.caps && orig.caps.vision === false ? 'no' : 'auto';
         if (!(changed && e.vision === wasV)) {
@@ -7860,6 +9407,7 @@
       total += ids.length;
       return { index: typeof x.index === 'number' ? x.index : k, name: str(x.name) || str(x.base_url) || '模型服务 ' + (k + 1),
         addr: str(x.base_url), alive: x.alive === true ? true : x.alive === false ? false : null, note: str(x.note),
+        expected: { name: str(x.name), base_url: str(x.base_url), model: cur },
         items: ids.map(function (id) { return { id: id, current: k === 0 && id === cur, set: id === cur }; }) };
     });
     return { locked: !!(d && d.locked), services: services, total: total };
@@ -7882,29 +9430,58 @@
    *  后面写了名字就直接换（/模型 乙机）。老后端没有 /api/models 时退回只能调先后的那张卡片。 */
   function showModels(which, arg) {
     function refreshInfo() {
-      return api('GET', '/api/state').then(function (st) { if (st && typeof st === 'object') S.info = st; }, function () {});
+      return refreshSettings();
     }
     function done(r, fallback) {
       var cur = r && r.current ? r.current : {};
-      toast('换好了：现在用「' + (cur.model || cur.name || fallback) + '」' + (cur.name && cur.model ? '（' + cur.name + '）' : '') + '。下一句开始生效。', 'info');
+      toast('首选模型已设为「' + (cur.model || cur.name || fallback) + '」' + (cur.name && cur.model ? '（' + cur.name + '）' : '') + '。下一句开始生效。', 'info');
       return refreshInfo();
     }
     function pickName(name) { return api('POST', '/api/model', { name: name }).then(function (r) { return done(r, name); }); }
     function settingsBtn(text) {
       return h('button', { class: 'btn btn-sm', type: 'button', text: text, on: { click: function () { openModelSettings(); } } });
     }
+    function choose(sv, id) {
+      if (sv.alive !== true && !window.confirm((sv.note || '还无法确认该服务的可用性') +
+          '。实际请求可能使用其他服务。仍将「' + id + '」设为首选吗？')) return Promise.resolve(false);
+      return api('POST', '/api/model', { service: sv.index, model: id, expected: sv.expected }).then(function (r) { return done(r, id); });
+    }
     var want = str(arg).trim();
-    if (want) return pickName(want);
+    if (want) {
+      // 服务上列出的其它模型也可以直接输入 ID。精确匹配优先，同名时要求用户在卡片中选择。
+      return api('GET', '/api/models').then(function (data) {
+        var mc = modelChoices(data), hits = [];
+        if (mc.locked) throw new Error('模型由公司统一配置，无法在这里切换。');
+        mc.services.forEach(function (sv) {
+          var matches = sv.items.filter(function (it) { return it.id.toLowerCase() === want.toLowerCase(); });
+          if (matches.length) matches.forEach(function (it) { hits.push({ svc: sv, id: it.id }); });
+          else if (sv.name.toLowerCase() === want.toLowerCase() && sv.expected.model) hits.push({ svc: sv, id: sv.expected.model });
+        });
+        if (!hits.length) {
+          // 保留按部分服务名/已配置 ID 查找，离线时仍需确认，防止绕过卡片的提示。
+          var part = want.toLowerCase();
+          mc.services.forEach(function (sv) {
+            var id = sv.expected.model;
+            if (id && (sv.name.toLowerCase().indexOf(part) >= 0 || id.toLowerCase().indexOf(part) >= 0)) hits.push({ svc: sv, id: id });
+          });
+        }
+        if (hits.length > 1) throw new Error('有多个同名模型或服务。请用 /model 打开列表并选择对应的服务。');
+        if (hits.length) return choose(hits[0].svc, hits[0].id);
+        if (!mc.services.length) throw new Error('还没有配置模型服务。请打开 /model 添加模型。');
+        throw new Error('没有找到这个模型或服务。请用 /model 查看列表。');
+      }, function (e) { if (e.missing || e.status === 404) return pickName(want); throw e; });
+    }
 
-    function old() {             // 老后端
+    function old(loading) {     // 老后端
       return api('GET', '/api/state').then(function (st) {
+        if (!loading.isConnected) return;
         var rows = endpointRows(st || S.info);
         var wrap = h('div', {});
         if (!rows.length) wrap.appendChild(emptyRow('还没有配置模型。'));
         var ul = h('ul', { class: 'ver-list' });
         rows.forEach(function (m, i) {
           var b = i === 0 ? h('span', { class: 'tag', text: '正在用' }) : h('button', { class: 'btn btn-sm', type: 'button', text: '用这个' });
-          if (i !== 0) b.addEventListener('click', guard(function () { return pickName(m.name || m.model).then(function () { return showModels(which, ''); }); }));
+          if (i !== 0) b.addEventListener('click', guard(function () { return pickName(m.name || m.model).then(function () { if (wrap.isConnected) return showModels(which, ''); }); }));
           ul.appendChild(h('li', { class: 'ver-row' }, h('div', { class: 'ver-main' }, h('span', { text: m.name || m.model }),
             m.name && m.model ? h('span', { class: 'mono muted small', text: m.model }) : null), b));
         });
@@ -7925,24 +9502,28 @@
         return;
       }
       if (mc.locked) wrap.appendChild(h('p', { class: 'slash-card-note', text: '模型由公司统一配置，这里只能看，不能换。' }));
-      else if (mc.total <= 1) wrap.appendChild(h('p', { class: 'slash-card-note', text: '现在只有这一个模型可用。想多一个可选的：点下面的"添加别的模型"。' }));
-      else wrap.appendChild(h('p', { class: 'slash-card-note', text: '点哪个就用哪个，下一句开始生效。' }));
+      else if (mc.total <= 1) wrap.appendChild(h('p', { class: 'slash-card-note', text: '当前只有一个候选模型。可在设置里添加模型服务。' }));
+      else wrap.appendChild(h('p', { class: 'slash-card-note', text: '选择首选模型。实际请求会根据可用服务和看图等能力分配。' }));
       mc.services.forEach(function (sv) {
         wrap.appendChild(h('div', { class: 'model-svc' },
           h('span', { class: 'model-svc-name', text: sv.name }),
           sv.addr && sv.addr !== sv.name ? h('span', { class: 'mono muted small', text: sv.addr }) : null,
-          h('span', { class: 'tag ' + (sv.alive === false ? 'tag-warn' : ''), text: sv.alive === true ? '在线' : sv.alive === false ? '连不上' : '未知' })));
-        if (sv.note && (sv.alive === false || !sv.items.length)) wrap.appendChild(h('p', { class: 'muted small model-svc-note', text: sv.note + '。' }));
+          h('span', { class: 'tag ' + (sv.alive !== true ? 'tag-warn' : ''), text: sv.alive === true ? '列表已响应' : sv.alive === false ? '连不上' : '列表不可用' })));
+        if (sv.note) wrap.appendChild(h('p', { class: 'muted small model-svc-note', text: sv.note + '。' }));
         var ul = h('ul', { class: 'ver-list' });
         sv.items.forEach(function (it) {
           var b;
-          if (it.current) b = h('span', { class: 'tag', text: '正在用' });
+          if (it.current) b = h('span', { class: 'tag', text: '首选' });
           else if (mc.locked) b = null;
           else {
             b = h('button', { class: 'btn btn-sm', type: 'button', text: '用这个' });
             b.addEventListener('click', guard(function () {
-              return api('POST', '/api/model', { service: sv.index, model: it.id }).then(function (r) { return done(r, it.id); })
-                .then(function () { return showModels(which, ''); });
+              // 禁用有焦点的按钮会把键盘焦点丢到 body。切换期间只接受一次选择。
+              if (wrap.contains(document.activeElement)) slashInput(which).focus();
+              var buttons = Array.from(wrap.querySelectorAll('button:enabled'));
+              buttons.forEach(function (button) { button.disabled = true; });
+              return choose(sv, it.id).then(function (r) { if (r !== false && wrap.isConnected) return showModels(which, ''); })
+                .finally(function () { buttons.forEach(function (button) { button.disabled = false; }); });
             }));
           }
           ul.appendChild(h('li', { class: 'ver-row' + (it.current ? ' is-current' : '') },
@@ -7953,7 +9534,8 @@
       if (!mc.locked) wrap.appendChild(h('div', { class: 'model-foot' }, settingsBtn('添加别的模型'),
         h('span', { class: 'muted small', text: '另一台机器、这台电脑上的 Ollama，或者云上的接口。' })));
     }, function (e) {
-      if (e && (e.missing || e.status === 404)) return old();
+      if (!wrap.isConnected) return;
+      if (e && (e.missing || e.status === 404)) return old(wrap);
       clear(wrap);
       wrap.appendChild(h('p', { class: 'form-error', role: 'alert', text: (e && e.message) || '没有问到。' }));
     });
@@ -8083,7 +9665,7 @@
     });
     var ns = (SL.skills || []).length, nt = 0;
     (S.templates || []).forEach(function (g) { nt += (g.items || []).length; });
-    var foot = h('p', { class: 'slash-card-note', text: '每个技能（' + ns + ' 个）和模板（' + nt + ' 个）也是一条指令，打 / 在菜单里能看到。灰色的指令现在用不了。' });
+    var foot = h('p', { class: 'slash-card-note', text: '@ 搜索工作区文件。用 + 上传附件或新建文件夹。输入 / 还可查找 ' + ns + ' 个技能和 ' + nt + ' 个提示词模板。模板不会自动发送。' });
     openSlashCard(which, '全部指令', h('div', {}, list, foot));
   }
 
@@ -8195,7 +9777,7 @@
     try { if (ctx.resume) ctx.resume().then(null, function () {}); } catch (e) { /* 忽略 */ }
     var my = ++V.seq;
     V.state = 'starting'; V.which = which; V.ctx = ctx; V.chunks = []; V.frames = 0; V.peak = 0; V.rms = 0;
-    V.rate = ctx.sampleRate; V.startSid = S.sid;
+    V.rate = ctx.sampleRate; V.startSid = S.sid; V.draftKey = S.draftKey[which];
     renderVoice();
     var p;
     try { p = md.getUserMedia({ audio: true }); } catch (e) { p = Promise.reject(e); }
@@ -8386,7 +9968,7 @@
   /** 把识别结果放进输入框的光标处。用户已经离开原来的页面时不放，改为提示并可复制。 */
   function putVoiceText(which, text) {
     var c = composerFor(which), input = c.input;
-    var moved = which === 'home' ? S.route !== 'home' : (S.route !== 'task' || S.sid !== V.startSid);
+    var moved = V.draftKey !== S.draftKey[which] || (which === 'home' ? S.route !== 'home' : (S.route !== 'task' || S.sid !== V.startSid));
     if (!input || moved) {
       toast('识别好了，但你已经离开了原来的页面，文字没有放进输入框：' + clip(text, 60), 'info',
         navigator.clipboard && navigator.clipboard.writeText ? { label: '复制文字', run: function () {
@@ -8408,39 +9990,121 @@
     return MODES[1];
   }
 
+  function renderModelButtons() {
+    var ep = endpointRows(S.info)[0] || {};
+    var label = str(ep.model || ep.name || (S.info.mock ? '演示模型' : '添加模型'));
+    ['home-model', 'composer-model'].forEach(function (id) {
+      var b = $(id);
+      if (!b) return;
+      b.title = '首选模型 · ' + label + '（切换或查看可用服务）';
+      b.setAttribute('aria-label', '选择模型，当前首选 ' + label);
+      clear(b);
+      append(b, [h('span', { text: label.split('/').pop() || label }), icon('expand', 13)]);
+    });
+  }
+
   function renderModeButtons() {
+    renderModelButtons();
     var m = modeOf(S.info.approval_mode);
     ['home-mode', 'composer-mode'].forEach(function (id) {
       var b = $(id);
       if (!b) return;
       clear(b);
-      append(b, [h('span', { class: 'mode-caption', text: '批准：' }), h('span', { class: 'mode-name', text: m.label })]);
-      b.title = m.desc + '（点这里修改）';
+      append(b, [icon('shield', 16), h('span', { class: 'mode-name', text: m.label }), icon('expand', 12)]);
+      b.setAttribute('aria-label', '批准方式 ' + m.label + (S.info.approval_locked ? '，公司统一设置' : ''));
+      b.title = m.desc + (S.info.approval_locked ? '（公司统一设置）' : '（所有窗口共用）');
+      b.disabled = !!S.savingMode;
     });
   }
 
   function openModeMenu(btn) {
     openPop('mode-menu', btn, function (menu) {
-      menu.appendChild(h('div', { class: 'menu-caption', text: 'Agent 动手之前，要不要先问你？' }));
+      menu.appendChild(h('div', { class: 'menu-caption', text: S.info.approval_locked ? '由公司统一设置，无法在此更改' : '批准方式 · 所有窗口共用' }));
       MODES.forEach(function (m) {
         var cur = m.id === (S.info.approval_mode || 'auto');
         menu.appendChild(h('button', { class: 'menu-item' + (cur ? ' is-current' : ''), type: 'button', role: 'menuitemradio',
-          'aria-checked': cur ? 'true' : 'false', on: { click: function () { closeMenus(true); return setMode(m.id); } } },
+          'aria-checked': cur ? 'true' : 'false', disabled: !!S.info.approval_locked, on: { click: function () { closeMenus(true); return setMode(m.id); } } },
           h('span', { class: 'mi-label', text: m.label }), h('span', { class: 'mi-desc', text: m.desc })));
       });
-      menu.appendChild(h('div', { class: 'menu-foot', text: '删除文件不管选哪种都会先问你。' }));
+      menu.appendChild(h('div', { class: 'menu-foot', text: '工具、网站和公司规则仍生效。待批准的操作需单独处理。' }));
     });
     var cur = $('mode-menu') && !$('mode-menu').hidden ? $('mode-menu').querySelector('.is-current') : null;
     if (cur) cur.focus();
   }
 
+  var settingsRequest = 0;
+
+  function syncApprovalPanel() {
+    var current = S.info.approval_mode;
+    if (!current) return;
+    var label = document.querySelector('.set-row[data-id="approval"] .set-row-val');
+    if (label) label.textContent = modeOf(current).label;
+    var panel = document.querySelector('#approval-section');
+    if (panel) {
+      if (S.info.approval_locked && !panel.classList.contains('is-locked')) lockSection(panel, ['approval_mode'], ['approval_mode']);
+      if (!S.info.approval_locked && panel.classList.contains('is-locked')) {
+        panel.classList.remove('is-locked');
+        var note = panel.querySelector('.locked-note');
+        if (note) note.remove();
+      }
+      panel.querySelectorAll('input[name="approval_mode"]').forEach(function (r) {
+        r.checked = r.value === current;
+        r.disabled = !!(S.info.approval_locked || S.savingMode);
+        r.setAttribute('aria-disabled', String(r.disabled));
+      });
+    }
+    if (S.info.tool_settings) document.querySelectorAll('[data-tool-setting]').forEach(function (s) {
+      s.value = S.info.tool_settings[s.getAttribute('data-tool-setting')] || 'default';
+    });
+  }
+
+  /** 公司下发、本机另一个窗口、断线重连都以服务的生效值为准，不动其他设置草稿。 */
+  function refreshSettings() {
+    var req = ++settingsRequest;
+    return api('GET', '/api/state').then(function (st) {
+      if (req !== settingsRequest || !st || !st.approval_mode) return;
+      var before = S.info;
+      var modeChanged = st.approval_mode !== before.approval_mode || st.approval_locked !== before.approval_locked;
+      var modelChanged = JSON.stringify(st.endpoints) !== JSON.stringify(before.endpoints) || st.endpoints_locked !== before.endpoints_locked;
+      S.info = st;
+      if (modeChanged || modelChanged) renderModeButtons();
+      syncApprovalPanel();
+      if (modeChanged) {
+        if ($('mode-menu') && !$('mode-menu').hidden) closeMenus();
+        if (SL.which) slashUpdate(SL.which);
+        if (!S.savingMode) toast('当前批准方式已更新为「' + modeOf(st.approval_mode).label + '」。', 'info');
+      }
+      if (modelChanged) {
+        // 只有仍在看的模型列表需要刷新；切换完成时不重新打开已关闭的卡片。
+        if (SL.card && $('slash-card').querySelector('.model-card')) {
+          if ($('slash-card').contains(document.activeElement)) slashInput(SL.card).focus();
+          showModels(SL.card, '').then(null, report);
+        }
+        loadCaps();
+      }
+    }, function () { /* 暂时离线，重连时再读取。过时的提交由服务端拒绝。 */ });
+  }
+
   function setMode(id) {
-    var old = S.info.approval_mode;
-    S.info.approval_mode = id;
+    if (S.info.approval_locked || S.savingMode || S.info.approval_mode === id) {
+      syncApprovalPanel();
+      if (S.info.approval_locked) toast('批准方式由公司统一设置。', 'info');
+      return;
+    }
+    S.savingMode = true;
     renderModeButtons();
+    syncApprovalPanel();
     return api('POST', '/api/settings', { approval_mode: id }).then(function () {
-      toast('批准方式改成了「' + modeOf(id).label + '」。', 'info');
-    }, function (e) { S.info.approval_mode = old; renderModeButtons(); throw e; });
+      return refreshSettings().then(function () {
+        if (S.info.approval_mode === id) toast('批准方式改成了「' + modeOf(id).label + '」。所有窗口共用。', 'info');
+      });
+    }, function (err) {
+      return refreshSettings().then(function () { throw err; });
+    }).finally(function () {
+      S.savingMode = false;
+      renderModeButtons();
+      syncApprovalPanel();
+    });
   }
 
   /* ---------------- 两种工作模式：总开关、导航、新对话页 ---------------- */
@@ -8456,7 +10120,7 @@
     S.listLoading = true;
     S.templates = S.tplBy[id] || [];
     S.tplMore = false;
-    S.deep.home = false;
+    switchDraft('home', homeDraftKey());
     renderModeSwitch();
     renderNav();
     renderTaskList();
@@ -8556,7 +10220,7 @@
 
   /** 侧栏导航：两个模式一样，Hspace 里"知识库"排第一。老后端照旧（"资料"排第一）。 */
   function renderNav() {
-    var nav = $('nav'), pal = $('open-palette');
+    var nav = $('nav');
     if (!nav) return;
     PAGES.kb = S.modes.length ? PAGE_KB_NEW : PAGE_KB_OLD;
     var items = navItems(S.mode);
@@ -8564,7 +10228,7 @@
     for (var i = 0; i < btns.length; i++) btns[i].hidden = items.indexOf(btns[i].getAttribute('data-view')) < 0;
     items.forEach(function (v) {
       var b = nav.querySelector('.nav-btn[data-view="' + v + '"]');
-      if (b && pal) nav.insertBefore(b, pal);
+      if (b) nav.appendChild(b);
     });
     var kb = nav.querySelector('.nav-btn[data-view="kb"]');
     if (kb) { var t = kb.querySelector('.nav-text'); setText(t, PAGES.kb.title); kb.title = PAGES.kb.title; }
@@ -8863,21 +10527,72 @@
     });
   }
 
-  /* ---------- 输入 # 选文件（和 / 弹指令一样的做法） ---------- */
+  /* ---------- @ 引用工作区文件，# 限定知识库范围 ---------- */
 
-  var HP = { which: null, tok: null, rows: [], sel: 0, off: null, docs: null, at: 0, my: 0 };
+  var HP = { which: null, tok: null, pending: {}, rows: [], sel: 0, off: {}, docs: null, at: 0, my: 0 };
+
+  function fileSearchNotice(data, count) {
+    if (data.incomplete || (data.truncated && !count)) {
+      return '搜索范围有限，' + (count ? '结果可能不全。' : '暂未搜到。') + '请进入子目录或输入完整相对路径。';
+    }
+    return data.truncated ? '仅显示部分结果，请补充文件名或进入子目录。' : '';
+  }
 
   function hashUpdate(which) {
     var input = composerFor(which).input;
     if (!input) return;
     var usable = S.mode === 'hspace' && !S.libsMissing && scopeV2() && scopeLibs().length &&
       (which === 'home' || (S.view && S.sid && (S.view.mode === 'hspace' || !S.view.mode)));
-    var tok = usable && !parseSlash(input.value) && document.activeElement === input ? hashQuery(input.value, input.selectionStart) : null;
-    if (!tok) { HP.off = null; if (HP.which === which) closeHash(); return; }
-    if (HP.off === which + ':' + tok.start) return;       // 按过 Esc：这个 # 当普通文字
+    var active = !parseSlash(input.value) && document.activeElement === input;
+    var tok = active && S.wsId ? workspaceQuery(input.value, input.selectionStart) : null;
+    if (!tok && active && usable) tok = hashQuery(input.value, input.selectionStart);
+    if (HP.pending[which] && HP.pending[which].value !== input.value) HP.pending[which] = null;
+    if (!tok) { HP.off[which] = null; if (HP.which === which) closeHash(); return; }
+    if (HP.off[which] === tok.start) return;       // 按过 Esc：本次引用当普通文字
     HP.which = which;
     HP.tok = tok;
+    HP.notice = '';
     var my = ++HP.my;
+    clearTimeout(HP.timer);
+    HP.note = '';
+    HP.rows = [];
+    HP.sel = 0;
+    if (tok.workspace) {
+      HP.pending[which] = { value: input.value, end: tok.end };
+      if (tok.blocked) {
+        HP.loading = false;
+        HP.note = '请用工作区内的普通文件名或相对路径。按 Esc 可保留为文字。';
+        drawHash();
+        return;
+      }
+      var wid = S.wsId, split = tok.q.lastIndexOf('/'), base = tok.q.slice(0, split + 1);
+      var term = tok.q.slice(split + 1);
+      HP.loading = true;
+      drawHash(true);
+      // 输入文件名可搜子目录。空查询浏览当前目录，连续键入只发最后一个请求。
+      HP.timer = setTimeout(function () {
+        if (my !== HP.my || wid !== S.wsId) return;
+        api('GET', apiUrl('/api/files', { workspace: wid, path: base || '.', suggest: '1', q: term })).then(function (data) {
+          if (my !== HP.my || wid !== S.wsId || HP.which !== which) return;
+          HP.rows = (data.items || []).slice(0, 12).map(function (item) {
+            var path = item.path || base + item.name;
+            var parent = path.indexOf('/') >= 0 ? path.slice(0, path.lastIndexOf('/')) : '工作区根目录';
+            return { id: path, path: path, title: item.name, dir: item.dir, size: item.size, ws: wid,
+              library: parent + ' · ' + (item.dir ? '进入文件夹' : formatSize(item.size)) };
+          });
+          HP.notice = fileSearchNotice(data, HP.rows.length);
+          HP.loading = false;
+          drawHash();
+        }, function () {
+          if (my !== HP.my || wid !== S.wsId || HP.which !== which) return;
+          HP.loading = false;
+          HP.note = '无法打开这个目录，请重新选择。';
+          drawHash();
+        });
+      }, 100);
+      return;
+    }
+    HP.loading = false;
     var draw = function () {
       if (my !== HP.my || HP.which !== which) return;
       findDocs(tok.q, 8, HP.docs || []).then(function (rows) {
@@ -8896,26 +10611,42 @@
 
   function hashRowId(i) { return 'hash-opt-' + i; }
 
+  function selectHash(index, scroll) {
+    var prev = $(hashRowId(HP.sel)), row = $(hashRowId(index));
+    if (!row || !HP.which) return;
+    if (prev) { prev.classList.remove('is-sel'); prev.setAttribute('aria-selected', 'false'); }
+    HP.sel = index;
+    row.classList.add('is-sel');
+    row.setAttribute('aria-selected', 'true');
+    composerFor(HP.which).input.setAttribute('aria-activedescendant', row.id);
+    if (scroll) row.scrollIntoView({ block: 'nearest' });
+  }
+
   function drawHash(loading) {
     var menu = $('hash-menu'), which = HP.which, input = which ? composerFor(which).input : null;
     if (!menu || !input) return;
     clear(menu);
-    menu.appendChild(h('div', { class: 'slash-group', role: 'presentation', text: '选一份文件：只在它里面找' }));
+    var local = HP.tok && HP.tok.workspace;
+    menu.appendChild(h('div', { class: 'slash-group', role: 'presentation',
+      text: local ? '@ 引用工作区文件 · ' + ((ws() || {}).name || '') + ' · 不上传副本' : '选一份文件：只在它里面找' }));
     if (loading) menu.appendChild(h('div', { class: 'slash-item slash-info', role: 'presentation' }, h('span', { class: 'slash-desc', text: '正在读取文件列表…' })));
     else if (!HP.rows.length) menu.appendChild(h('div', { class: 'slash-item slash-info', role: 'presentation' },
-      h('span', { class: 'slash-desc', text: HP.tok && HP.tok.q ? '没有叫「' + HP.tok.q + '」的文件。Esc 关掉，# 当普通文字' : '资料库里还没有文件' })));
-    var picked = getScope(which).docs;
+      h('span', { class: 'slash-desc', text: local ? HP.note || HP.notice || '没有匹配的文件。按 Esc 关闭，@ 作为普通文字。'
+        : HP.tok && HP.tok.q ? '没有叫「' + HP.tok.q + '」的文件。Esc 关掉，# 当普通文字' : '资料库里还没有文件' })));
+    var picked = local ? S.files[which].map(function (f) { return f.path; }) : getScope(which).docs;
     HP.rows.forEach(function (d, i) {
       var sel = i === HP.sel;
       menu.appendChild(h('div', { class: 'slash-item slash-opt' + (sel ? ' is-sel' : '') + (picked.indexOf(d.id) >= 0 ? ' is-current' : ''),
-        id: hashRowId(i), role: 'option', 'aria-selected': sel ? 'true' : 'false',
+        id: hashRowId(i), role: 'option', title: local ? d.path : null, 'aria-selected': sel ? 'true' : 'false',
         on: { mousedown: function (e) { e.preventDefault(); }, click: function () { HP.sel = i; return hashConfirm(which); },
-              mousemove: function () { if (HP.sel !== i) { HP.sel = i; drawHash(); } } } },
-        h('span', { class: 'slash-name' }, h('span', { text: d.title || fileName(d.path) }), picked.indexOf(d.id) >= 0 ? h('span', { class: 'slash-alias', text: '已选' }) : null),
+              mousemove: function () { if (HP.sel !== i) selectHash(i, false); } } },
+        h('span', { class: 'slash-name' }, local ? icon(d.dir ? 'folder' : 'file', 15) : null, h('span', { text: d.title || fileName(d.path) }), picked.indexOf(d.id) >= 0 ? h('span', { class: 'slash-alias', text: '已选' }) : null),
         h('span', { class: 'slash-desc', text: [d.library, summaryLine(d, 50)].filter(Boolean).join(' · ') })));
     });
-    menu.appendChild(h('div', { class: 'slash-foot', role: 'presentation', text: '上下键选择，回车或 Tab 确认，Esc 关闭' }));
+    menu.appendChild(h('div', { class: 'slash-foot', role: 'presentation',
+      text: local && !HP.rows.length ? 'Esc 关闭' : (local ? HP.notice : '') + '↑ ↓ 选择，回车或 Tab 确认，Esc 关闭' }));
     menu.hidden = false;
+    menu.scrollTop = 0;
     input.setAttribute('aria-expanded', 'true');
     input.setAttribute('aria-controls', 'hash-menu');
     if (HP.rows.length) input.setAttribute('aria-activedescendant', hashRowId(HP.sel)); else input.removeAttribute('aria-activedescendant');
@@ -8924,6 +10655,7 @@
 
   function closeHash() {
     var menu = $('hash-menu'), which = HP.which;
+    clearTimeout(HP.timer); HP.my++; HP.loading = false;
     HP.which = null; HP.tok = null; HP.rows = []; HP.sel = 0;
     if (menu && !menu.hidden) { menu.hidden = true; clear(menu); }
     var input = which ? composerFor(which).input : null;
@@ -8934,11 +10666,14 @@
   function hashKey(which, e) {
     if (HP.which !== which || e.isComposing || e.keyCode === 229) return false;
     var k = e.key;
-    if (k === 'Escape') { e.preventDefault(); e.stopPropagation(); HP.off = which + ':' + (HP.tok ? HP.tok.start : -1); closeHash(); return true; }
+    if (!e.shiftKey && (k === 'Enter' || k === 'Tab') && HP.tok.workspace && !HP.rows.length) {
+      e.preventDefault();
+      return true;
+    }
+    if (k === 'Escape') { e.preventDefault(); e.stopPropagation(); HP.pending[which] = null; HP.off[which] = HP.tok ? HP.tok.start : -1; closeHash(); return true; }
     if ((k === 'ArrowDown' || k === 'ArrowUp') && HP.rows.length) {
       e.preventDefault();
-      HP.sel = (HP.sel + (k === 'ArrowDown' ? 1 : HP.rows.length - 1)) % HP.rows.length;
-      drawHash();
+      selectHash((HP.sel + (k === 'ArrowDown' ? 1 : HP.rows.length - 1)) % HP.rows.length, true);
       return true;
     }
     if (((k === 'Enter' && !e.shiftKey) || (k === 'Tab' && !e.shiftKey)) && HP.rows.length) {
@@ -8950,16 +10685,43 @@
     return false;
   }
 
-  /** 选中一份文件：加进"指定文件"，把 #… 从输入框里去掉。 */
+  // 先对整个选择去重、检查上限，避免部分成功后用户误以为全部已添加。
+  function addReferences(which, rows) {
+    var files = S.files[which], paths = new Set(files.map(function (f) { return f.path; })), add = [];
+    rows.forEach(function (row) {
+      if (paths.has(row.path)) return;
+      paths.add(row.path);
+      add.push({ id: ++fileSeq, name: fileName(row.path), size: row.size, state: 'done', path: row.path, ws: S.wsId, reference: true });
+    });
+    if (files.length + add.length > MAX_FILES) { toast('一次最多附 20 份文件。'); return false; }
+    add.forEach(function (slot) { files.push(slot); });
+    renderFiles(which);
+    return true;
+  }
+
+  /** @ 选择工作区文件，# 选择知识库资料。 */
   function hashConfirm(which) {
     var d = HP.rows[HP.sel], input = composerFor(which).input;
     if (!d || !input) return;
+    var local = HP.tok.workspace;
+    if (local) {
+      var now = workspaceQuery(input.value, input.selectionStart);
+      if (d.ws !== S.wsId || !now || now.start !== HP.tok.start || now.q !== HP.tok.q) { closeHash(); return; }
+      if (d.dir) {
+        input.setRangeText('@' + d.path + '/', HP.tok.start, HP.tok.end, 'end');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+      if (!addReferences(which, [d])) return;
+      HP.pending[which] = null;
+    }
     var res = dropHashToken(input.value, HP.tok);
     closeHash();
     input.value = res.value;
     try { input.focus(); input.setSelectionRange(res.caret, res.caret); } catch (e) { /* 忽略 */ }
     if (which !== 'home') autosize(input);
     updateSendBtn(which);
+    if (local) return;
     S.docNames[d.id] = d.title || fileName(d.path);
     var cur = getScope(which);
     if (cur.docs.indexOf(d.id) >= 0) return;
@@ -10035,6 +11797,7 @@
               sumLine ? h('div', { class: 'doc-sum' }, d.summary_by === 'extract' ? h('span', { class: 'kb-badge', text: '开头摘录' }) : null, h('span', { text: sumLine }))
                 : cards && st === 'ok' && d.card_state !== 'ready' ? h('div', { class: 'doc-sum is-wait', text: d.card_state === 'failed' ? '摘要没写成' : '摘要还在写' }) : null,
               h('div', { class: 'mono small muted doc-path', text: d.path }),
+              d.warning ? h('div', { class: 'small tone-warn', text: str(d.warning) }) : null,
               st === 'failed' && d.error ? h('div', { class: 'doc-error', text: str(d.error) }) : null,
               st === 'skipped' && d.error ? h('div', { class: 'small muted', text: str(d.error) }) : null),
             h('td', { class: 'small', text: docKindText(d.kind) }),
@@ -10459,7 +12222,7 @@
     var wm = findModeById(S.modes, S.mode);
     setText($('home-sub'), wm && wm.prompt_line ? wm.prompt_line : '想做什么？');
     var hin = $('home-input');
-    if (hin) hin.placeholder = (wm && wm.placeholder ? wm.placeholder.replace(/[。.]\s*$/, '') : '问点什么，或者说一件要做的事') + '。输入 / 看指令';
+    if (hin) hin.placeholder = (wm && wm.placeholder ? wm.placeholder.replace(/[。.]\s*$/, '') : '问点什么，或者说一件要做的事') + '。@ 引用工作区文件，/ 查看指令';
     renderHomeSetup();
     renderHomeKb();
     renderHomeGuide();
@@ -10472,7 +12235,7 @@
     renderModeButtons();
     updateSendBtn('home');
     var input = $('home-input');
-    if (input) setTimeout(function () { if (S.route === 'home') { try { input.focus(); } catch (e) { /* 忽略 */ } } }, 0);
+    if (input) setTimeout(function () { if (S.route === 'home' && !S.tplForm.home && !SL.card) { try { input.focus(); } catch (e) { /* 忽略 */ } } }, 0);
   }
 
   /** 新对话页：一个模型都还没添加时，问候下面放一句话和一个按钮（版本 34：程序不再预填模型）。 */
@@ -10490,8 +12253,18 @@
   /* ---------- 新对话页的上手引导：这个模式怎么用、两种模式有什么不同 ----------
    * 起因：新用户不知道怎么用，问 Agent"CariAi 和 Hspace 的区别"还被反问。内容来自 /api/state 的 modes（agent/modes.py），
    * 老后端没有这些字段时整块不显示。点一句例子只是放进输入框，不发送。 */
-  function guideHidden() { try { return localStorage.getItem('ca.guide.modes') === 'hide'; } catch (e) { return false; } }
-  function setGuideHidden(v) { try { localStorage.setItem('ca.guide.modes', v ? 'hide' : 'show'); } catch (e) { /* 忽略 */ } }
+  var guideCollapsed;
+  function guideHidden() {
+    if (guideCollapsed !== undefined) return guideCollapsed;
+    try { return localStorage.getItem('ca.guide.modes') !== 'show'; } catch (e) { return true; }
+  }
+  function setGuideHidden(v) {
+    guideCollapsed = v;
+    try { localStorage.setItem('ca.guide.modes', v ? 'hide' : 'show'); } catch (e) { /* 本次会话仍可切换 */ }
+    renderHomeGuide();
+    var next = $('home-guide').querySelector(v ? '.guide-reopen' : '.guide-hide');
+    if (next) next.focus();
+  }
 
   /** 两种模式的对照：每种一句话、依据什么、现在是哪个。返回 [{id, name, intro, basis, current}]。 */
   function modeCompare(modes, cur) {
@@ -10513,21 +12286,26 @@
     clear(box);
     box.hidden = !ex && cmp.length < 2;
     if (box.hidden) return;
+    var head = h('div', { class: 'guide-head' });
     if (ex) {
+      head.appendChild(h('span', { text: '快速开始' }));
+      box.appendChild(head);
+      var symbols = S.mode === 'hspace' ? ['book', 'monitor', 'copy', 'search'] : ['copy', 'monitor', 'globe', 'clock'];
       var list = h('div', { class: 'guide-list', role: 'group', 'aria-label': '可以这样说' });
       ex.forEach(function (e, i) {
-        list.appendChild(h('button', { class: 'guide-row', type: 'button', style: 'animation-delay:' + (60 + i * 45) + 'ms', title: '放进输入框（不会马上发送）',
+        list.appendChild(h('button', { class: 'guide-row', type: 'button', style: 'animation-delay:' + (60 + i * 45) + 'ms', title: str(e.say) + '（点击填入，不会发送）',
           on: { click: function () { setInput('home', str(e.say)); } } },
-          h('span', { class: 'guide-label', text: str(e.label) }),
-          h('span', { class: 'guide-say', text: str(e.say) })));
+          h('span', { class: 'guide-icon', 'aria-hidden': 'true' }, icon(symbols[i] || 'spark', 20)),
+          h('span', { class: 'guide-copy' }, h('span', { class: 'guide-label', text: str(e.label) }),
+            h('span', { class: 'guide-say', text: str(e.say) }))));
       });
-      box.appendChild(h('p', { class: 'guide-head', text: '可以这样说' }));
       box.appendChild(list);
     }
     if (cmp.length < 2) return;
     if (guideHidden()) {
-      box.appendChild(h('button', { class: 'linklike guide-reopen', type: 'button', text: cmp[0].name + ' 和 ' + cmp[1].name + ' 有什么不同？',
-        on: { click: function () { setGuideHidden(false); renderHomeGuide(); } } }));
+      (ex ? head : box).appendChild(h('button', { class: 'guide-reopen', type: 'button', 'aria-expanded': 'false',
+        title: cmp[0].name + ' 和 ' + cmp[1].name + ' 有什么不同？',
+        on: { click: function () { setGuideHidden(false); } } }, icon('info', 15), '模式说明'));
       return;
     }
     var grid = h('div', { class: 'guide-modes' });
@@ -10541,7 +12319,7 @@
     });
     box.appendChild(h('div', { class: 'guide-cmp' },
       h('p', { class: 'guide-head' }, h('span', { text: '两种模式有什么不同' }),
-        h('button', { class: 'linklike guide-hide', type: 'button', text: '知道了，收起', on: { click: function () { setGuideHidden(true); renderHomeGuide(); } } })),
+        h('button', { class: 'linklike guide-hide', type: 'button', 'aria-expanded': 'true', text: '收起说明', on: { click: function () { setGuideHidden(true); } } })),
       grid,
       h('p', { class: 'guide-tip', text: '拿不准就用 CariAi；要它按公司的资料回答，用 Hspace。左上角随时能切，两边的对话记录分开。' })));
   }
@@ -10559,12 +12337,15 @@
     // 输入框下面一行建议，最多 4 个；末尾"更多"展开按岗位的完整列表
     pickSuggestions(S.templates, 4).forEach(function (t) {
       var np = tplParams(t).length;
-      sug.appendChild(h('button', { class: 'tpl-chip' + (np ? ' has-params' : ''), type: 'button', title: clip(t.prompt, 120) + (np ? '\n点了先填几个空' : ''),
-        'aria-haspopup': np ? 'dialog' : null, on: { click: function () { fill(t); } } }, h('span', { text: t.title }),
+      sug.appendChild(h('button', { class: 'tpl-chip' + (np ? ' has-params' : ''), type: 'button', title: clip(t.prompt, 120) + '\n先预览，不自动发送',
+        'aria-haspopup': 'dialog', on: { click: function () { fill(t); } } }, h('span', { text: t.title }),
         tplSourceText(t.source) ? h('span', { class: 'tpl-src', text: tplSourceText(t.source) }) : null));
     });
+    sug.appendChild(h('button', { class: 'tpl-chip tpl-find', type: 'button', 'aria-haspopup': 'dialog',
+      title: '搜索和预览提示词模板（/模板）', on: { click: function () { return browseTemplates('home'); } } },
+      icon('search', 13), h('span', { text: '全部模板' })));
     sug.appendChild(h('button', { class: 'tpl-chip tpl-more', type: 'button', 'aria-expanded': S.tplMore ? 'true' : 'false',
-      'aria-controls': 'tpl-full', text: S.tplMore ? '收起' : '更多',
+      'aria-controls': 'tpl-full', text: S.tplMore ? '收起' : '按岗位',
       on: { click: function () {
         S.tplMore = !S.tplMore;
         renderTemplates();
@@ -10592,145 +12373,308 @@
         } }));
     });
     S.templates[S.tplRole].items.forEach(function (t) {
-      list.appendChild(h('button', { class: 'tpl', type: 'button', title: tplParams(t).length ? '先填几个空，再放进输入框' : '填入输入框', on: { click: function () { fill(t); } } },
+      list.appendChild(h('button', { class: 'tpl', type: 'button', title: '先预览提示词，不自动发送', 'aria-haspopup': 'dialog', on: { click: function () { fill(t); } } },
         h('span', { class: 'tpl-title' }, h('span', { text: t.title }), tplSourceText(t.source) ? h('span', { class: 'tpl-src', text: tplSourceText(t.source) }) : null),
         h('span', { class: 'tpl-prompt', text: clip(t.prompt.replace(/\{\{\s*([^{}:：?？]*)[^{}]*\}\}/g, '「$1」'), 90) })));
     });
   }
 
-  /* ---------- 带参数的模板（第 6、7.3 节）：输入框上方展开一个小表单 ---------- */
+  /* ---------- 提示词模板：挑选、预览、验证、写入当前草稿 ---------- */
 
-  /** 点了一个模板：没有空的照旧放进输入框；有空的弹表单，填好再放进去。都不自动发送。 */
-  function useTemplate(which, t) {
-    if (!t) return;
-    var params = tplParams(t);
-    if (!params.length) { closeTplForm(which); setInput(which, str(t.prompt)); return; }
-    var values = {};
-    params.forEach(function (p) { values[p.name] = p['default'] || ''; });
-    S.tplForm[which] = { tpl: t, params: params, values: values, errors: {}, busy: false };
-    drawTplForm(which, true);
+  function templateBox(which, title) {
+    var box = $(which + '-tplform');
+    clear(box);
+    box.hidden = false;
+    box.setAttribute('aria-label', title);
+    box.oncancel = function (e) { e.preventDefault(); closeTplForm(which, true); };
+    box.scrollTop = 0;
+    return box;
+  }
+
+  function templateHeader(which, title, hint) {
+    return h('div', { class: 'tf-head' },
+      h('div', { class: 'tf-heading' }, h('div', { class: 'tf-title', text: title }), h('div', { class: 'tf-sub', text: hint })),
+      h('button', { class: 'toast-x', type: 'button', 'aria-label': '关闭模板', title: '关闭（Esc）', text: '×',
+        on: { click: function () { closeTplForm(which, true); } } }));
+  }
+
+  function showTemplateBox(box, first) {
+    if (!box.open) box.showModal();
+    if (first) first.focus();
   }
 
   function closeTplForm(which, focusBack) {
     var box = $(which + '-tplform');
     S.tplForm[which] = null;
-    if (box) { box.hidden = true; clear(box); }
-    if (focusBack) { var i = composerFor(which).input; if (i) try { i.focus(); } catch (e) { /* 忽略 */ } }
+    if (box) { if (box.open) box.close(); box.hidden = true; clear(box); }
+    if (focusBack && composerFor(which).input) composerFor(which).input.focus();
   }
 
-  var tplFileCache = { ws: null, at: 0, names: [] };
-  /** 当前文件夹里的文件名（第一层），给"file"类型的空做下拉提示。拿不到就是空的，照样能手填。 */
-  function loadFolderFiles() {
-    if (tplFileCache.ws === S.wsId && Date.now() - tplFileCache.at < 30000) return Promise.resolve(tplFileCache.names);
-    return api('GET', apiUrl('/api/files', { workspace: S.wsId, path: '.' })).then(function (d) {
-      var items = d && Array.isArray(d.items) ? d.items : [];
-      tplFileCache = { ws: S.wsId, at: Date.now(), names: items.filter(function (x) { return x && !x.dir; }).map(function (x) { return str(x.name); }) };
-      return tplFileCache.names;
-    }, function () { return []; });
+  function browseTemplates(which, previous) {
+    var key = S.draftKey[which], mode = S.mode;
+    var waiting = { search: true };
+    S.tplForm[which] = waiting;
+    var ready = S.templates.length ? Promise.resolve() : loadTemplates();
+    return ready.then(function () {
+      if (S.tplForm[which] !== waiting || S.draftKey[which] !== key || mode !== S.mode) return;
+      var box = templateBox(which, '提示词模板');
+      var filter = h('input', { type: 'search', class: 'tf-search', 'aria-label': '搜索模板', placeholder: '搜索名称、岗位或提示词', value: previous && previous.q || '' });
+      var group = h('select', { 'aria-label': '按岗位筛选' }, h('option', { value: '', text: '全部岗位' }));
+      S.templates.forEach(function (g) { group.appendChild(h('option', { value: g.role, text: g.role })); });
+      group.value = previous && previous.role || '';
+      var results = h('div', { class: 'tpl-results' }), count = h('div', { class: 'tf-count', role: 'status' });
+      append(box, [templateHeader(which, '提示词模板', '选一个预写提示词，预览和编辑后放进草稿，不自动发送。'),
+        h('div', { class: 'tf-filters' }, filter, group), count, results]);
+      function update() {
+        clear(results);
+        var q = filter.value.trim().toLowerCase(), n = 0;
+        S.templates.forEach(function (g) {
+          if (group.value && group.value !== g.role) return;
+          g.items.forEach(function (t) {
+            var source = tplSourceText(t.source) || '内置';
+            var snippet = str(t.prompt).replace(/\{\{\s*([^{}:：?？]*)[^{}]*\}\}/g, '「$1」');
+            if (q && [t.title, g.role, source, snippet].join(' ').toLowerCase().indexOf(q) < 0) return;
+            var fields = tplParams(t).length;
+            results.appendChild(h('button', { class: 'tpl-result', type: 'button',
+              on: { click: function () { useTemplate(which, t, { q: filter.value, role: group.value }); } } },
+              h('span', { class: 'tf-row' }, h('span', { class: 'tf-name', text: t.title }),
+                h('span', { class: 'tf-badge', text: fields ? fields + ' 项填空' : '可编辑' })),
+              h('span', { class: 'tf-sample', text: snippet }),
+              h('span', { class: 'tf-meta', text: g.role + ' · ' + source })));
+            n++;
+          });
+        });
+        count.textContent = n ? n + ' 个模板' : !S.templates.length ? '当前模式暂无可用模板。' : '没有匹配的模板，请换个关键词。';
+        results.scrollTop = 0;
+      }
+      filter.addEventListener('input', update);
+      group.addEventListener('change', update);
+      box.onkeydown = function (e) {
+        if (e.isComposing || e.keyCode === 229 || e.target === group) return;
+        var all = Array.from(results.querySelectorAll('.tpl-result'));
+        if (e.target === filter && e.key === 'Enter') { e.preventDefault(); if (all.length) all[0].click(); }
+        if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && all.length) {
+          e.preventDefault();
+          var i = all.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1);
+          (i < 0 ? filter : all[Math.min(i, all.length - 1)]).focus();
+        }
+      };
+      update();
+      showTemplateBox(box, filter);
+    });
   }
 
-  function tplControl(which, p, st, id) {
-    var v = st.values[p.name] || '';
-    var attrs = { id: id, 'aria-invalid': st.errors[p.name] ? 'true' : null, 'aria-describedby': st.errors[p.name] ? id + '-err' : null };
-    var el;
-    function onIn(e) { st.values[p.name] = e.target.value; if (st.errors[p.name]) { delete st.errors[p.name]; drawTplForm(which); var again = $(id); if (again) again.focus(); } }
-    if (p.type === 'choice' || p.type === 'library') {
-      var opts = p.type === 'choice' ? p.options : (S.libs || []).map(function (l) { return l.name; });
-      el = h('select', attrs, h('option', { value: '', text: p.required ? '请选一个' : '不选' }), opts.map(function (o) { return h('option', { value: o, text: o }); }));
-      el.value = v;
-      el.addEventListener('change', onIn);
-      return el;
+  function useTemplate(which, t, from) {
+    if (!t) return;
+    var params = tplParams(t), values = Object.create(null);
+    params.forEach(function (p) { values[p.name] = p['default'] || ''; });
+    var st = { tpl: t, params: params, values: values, ws: S.wsId, key: S.draftKey[which], from: from, busy: false };
+    S.tplForm[which] = st;
+    drawTplForm(which, st);
+  }
+
+  // 和 @ 共用工作区检索。只展示相对路径；在加入草稿前由后端再次验证。
+  function templateFiles(which, st, field, wrap) {
+    var id = field.id + '-list', timer, seq = 0, selected = -1, rows = [];
+    var list = h('div', { class: 'tf-files', id: id, role: 'listbox', 'aria-label': '工作区文件', hidden: true });
+    wrap.appendChild(list);
+    field.setAttribute('role', 'combobox');
+    field.setAttribute('aria-expanded', 'false');
+    field.setAttribute('aria-autocomplete', 'list');
+    field.setAttribute('aria-controls', id);
+    function hide() {
+      clearTimeout(timer);
+      seq++;
+      list.hidden = true;
+      selected = -1;
+      rows = [];
+      field.setAttribute('aria-expanded', 'false');
+      field.removeAttribute('aria-activedescendant');
     }
-    var type = { month: 'month', date: 'date', number: 'number' }[p.type] || 'text';
-    el = h('input', Object.assign(attrs, { type: type, value: v, autocomplete: 'off',
-      placeholder: p.type === 'month' ? '例如 2026-10' : p.type === 'file' ? '文件夹里的文件名' : p.required ? '' : '可以不填' }));
-    if (p.type === 'file') {
-      var dl = h('datalist', { id: id + '-list' });
-      el.setAttribute('list', id + '-list');
-      loadFolderFiles().then(function (names) { names.slice(0, 200).forEach(function (n) { dl.appendChild(h('option', { value: n })); }); });
-      el.addEventListener('input', function (e) { st.values[p.name] = e.target.value; });
-      return [el, dl];
+    function pick(row) {
+      field.value = row.path + (row.dir ? '/' : '');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!row.dir) hide();
+      field.focus();
     }
-    el.addEventListener('input', function (e) { st.values[p.name] = e.target.value; if (st.errors[p.name]) { delete st.errors[p.name]; var m = $(id + '-err'); if (m) m.hidden = true; el.removeAttribute('aria-invalid'); } });
-    return el;
+    function update() {
+      hide();
+      var my = seq, q = field.value.replace(/\\/g, '/'), i = q.lastIndexOf('/');
+      timer = setTimeout(function () {
+        if (S.tplForm[which] !== st || st.ws !== S.wsId) return;
+        api('GET', apiUrl('/api/files', { workspace: st.ws, path: q.slice(0, i + 1) || '.', suggest: 1, q: q.slice(i + 1) })).then(function (d) {
+          if (my !== seq || S.tplForm[which] !== st || st.ws !== S.wsId || document.activeElement !== field) return;
+          clear(list);
+          var items = S.files[which].filter(function (f) {
+            return f.state === 'done' && f.ws === st.ws && f.path.toLowerCase().indexOf(q.toLowerCase()) >= 0;
+          }).concat((d.items || []).map(function (x) { return { path: x.path || q.slice(0, i + 1) + x.name, dir: x.dir }; }));
+          var seen = new Set();
+          items.forEach(function (r) {
+            if (seen.has(r.path) || rows.length >= 12) return;
+            seen.add(r.path);
+            rows.push(r);
+            list.appendChild(h('button', { type: 'button', role: 'option', id: id + '-' + (rows.length - 1),
+              tabindex: '-1', 'aria-selected': 'false', title: r.path, text: r.path + (r.dir ? '/' : ''),
+              on: { mousedown: function (e) { e.preventDefault(); }, click: function () { pick(r); } } }));
+          });
+          if (!rows.length || d.truncated) list.appendChild(h('span', { class: 'tf-sub', text: fileSearchNotice(d, rows.length) || '没有匹配文件' }));
+          list.hidden = false;
+          field.setAttribute('aria-expanded', 'true');
+        }, function () { /* 可以继续键入，提交时校验完整路径。 */ });
+      }, 105);
+    }
+    field.addEventListener('focus', update);
+    field.addEventListener('input', update);
+    field.addEventListener('blur', hide);
+    field.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.keyCode === 229 || list.hidden) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hide(); }
+      if (rows.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        var down = e.key === 'ArrowDown';
+        selected = selected < 0 ? (down ? 0 : rows.length - 1) : (selected + (down ? 1 : rows.length - 1)) % rows.length;
+        var opts = list.querySelectorAll('[role="option"]');
+        opts.forEach(function (opt, n) { opt.setAttribute('aria-selected', String(n === selected)); });
+        opts[selected].scrollIntoView({ block: 'nearest' });
+        field.setAttribute('aria-activedescendant', opts[selected].id);
+      }
+      if (selected >= 0 && (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey))) {
+        e.preventDefault();
+        pick(rows[selected]);
+      }
+    });
   }
 
-  function drawTplForm(which, focusFirst) {
-    var box = $(which + '-tplform'), st = S.tplForm[which];
-    if (!box) return;
-    if (!st) { box.hidden = true; clear(box); return; }
-    clear(box);
-    var form = h('form', { class: 'tf', autocomplete: 'off', 'aria-label': '填模板：' + st.tpl.title });
-    form.appendChild(h('div', { class: 'tf-head' },
-      h('span', { class: 'tf-title', text: st.tpl.title }),
-      h('span', { class: 'tf-sub', text: '填几个空，放进输入框后可以再改' }),
-      h('button', { class: 'toast-x', type: 'button', 'aria-label': '算了', title: '算了（Esc）', text: '×', on: { click: function () { closeTplForm(which, true); } } })));
+  function drawTplForm(which, st) {
+    var box = templateBox(which, st.tpl.title), input = composerFor(which).input, controls = Object.create(null);
+    box.onkeydown = null;
+    var form = h('form', { class: 'tf', autocomplete: 'off', novalidate: true });
+    var subtitle = [st.tpl.role, tplSourceText(st.tpl.source) || '内置', st.params.length ? st.params.length + ' 项填空' : '提示词模板'].filter(Boolean);
+    var head = templateHeader(which, st.tpl.title, subtitle.join(' · '));
     var grid = h('div', { class: 'tf-grid' });
+    var error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    var preview = h('textarea', { class: 'tf-preview', rows: 5, 'aria-label': '提示词预览', spellcheck: 'false' });
+    var status = h('span', { class: 'tf-sub' });
+    var reset = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', hidden: true, text: '恢复预览',
+      on: { click: function () { st.edited = false; update(); } } });
+    var submit = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: input.value ? '追加到草稿' : '放进输入框' });
+    function update() {
+      error.hidden = true;
+      var missing = tplMissing(st.params, st.values);
+      preview.readOnly = !!missing.length;
+      if (!st.edited) {
+        preview.value = renderTpl(st.tpl.prompt, st.values, true, st.params);
+      }
+      reset.hidden = !st.edited;
+      var dirty = st.edited && st.atEdit !== JSON.stringify(st.values);
+      status.textContent = dirty ? '填空已变化。请重新生成或修改下方预览。' :
+        missing.length ? '还需填写 ' + missing.length + ' 项，填完可编辑' : st.edited ? '已编辑，仅用于本次' : '可直接编辑';
+      reset.textContent = dirty ? '按填空重新生成' : '恢复预览';
+      submit.disabled = st.busy || !!dirty;
+    }
+    preview.addEventListener('input', function () {
+      st.edited = true;
+      st.atEdit = JSON.stringify(st.values);
+      update();
+    });
     st.params.forEach(function (p, i) {
       var id = which + '-tf-' + i;
-      grid.appendChild(h('label', { class: 'tf-label', 'for': id }, p.label, p.required ? null : h('span', { class: 'tf-opt', text: '可不填' })));
-      grid.appendChild(h('div', { class: 'tf-ctl' + (st.errors[p.name] ? ' is-bad' : '') }, tplControl(which, p, st, id),
-        h('span', { class: 'tf-err', id: id + '-err', role: 'alert', hidden: !st.errors[p.name],
-          text: typeof st.errors[p.name] === 'string' ? st.errors[p.name] : '这一项要填' })));
+      var attrs = { id: id, 'aria-required': String(!!p.required), 'aria-describedby': id + '-err' };
+      var ctl;
+      if (p.type === 'choice' || p.type === 'library') {
+        var opts = p.type === 'choice' ? p.options : (S.libs || []).map(function (l) { return l.name; });
+        ctl = h('select', attrs, h('option', { value: '', text: p.required ? '请选择' : '不选' }),
+          opts.map(function (o) { return h('option', { value: o, text: o }); }));
+      } else {
+        ctl = h('input', Object.assign(attrs, { type: ['month', 'date', 'number'].indexOf(p.type) >= 0 ? p.type : 'text',
+          step: p.type === 'number' ? 'any' : null, autocomplete: 'off',
+          placeholder: p.type === 'file' ? '搜索工作区文件或填相对路径' : p.type === 'month' ? '例如 2026-10' : '填写' + p.label }));
+      }
+      ctl.value = st.values[p.name];
+      var msg = h('span', { class: 'tf-err', id: id + '-err', hidden: true });
+      var wrap = h('div', { class: 'tf-ctl' }, ctl, msg);
+      controls[p.name] = { ctl: ctl, msg: msg };
+      ctl.addEventListener(ctl.tagName === 'SELECT' ? 'change' : 'input', function () {
+        st.values[p.name] = ctl.value;
+        msg.hidden = true;
+        ctl.removeAttribute('aria-invalid');
+        update();
+      });
+      if (p.type === 'file') templateFiles(which, st, ctl, wrap);
+      append(grid, [h('label', { class: 'tf-label', 'for': id }, p.label,
+        h('span', { class: 'tf-opt', text: p.required ? '必填' : '选填' })), wrap]);
     });
-    form.appendChild(grid);
-    var err = h('p', { class: 'form-error', role: 'alert', hidden: true });
-    form.appendChild(err);
-    form.appendChild(h('div', { class: 'tf-acts' },
-      h('button', { class: 'btn btn-primary btn-sm', type: 'submit', disabled: st.busy, text: '放进输入框' }),
-      h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '算了', on: { click: function () { closeTplForm(which, true); } } })));
-    form.addEventListener('keydown', function (e) {
-      if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') e.stopPropagation(); return; }
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeTplForm(which, true); }
-    });
+    function invalid(name, why) {
+      var c = controls[name];
+      if (c) { c.ctl.setAttribute('aria-invalid', 'true'); c.msg.textContent = why; c.msg.hidden = false; }
+    }
+    function focusBad() {
+      var bad = form.querySelector('[aria-invalid=true]');
+      if (bad) bad.focus();
+    }
+    var fileFields = st.params.some(function (p) { return p.type === 'file'; });
+    append(form, [head, st.params.length ? grid : null,
+      fileFields ? h('p', { class: 'tf-sub tf-file-note', text: '所填文件将作为 @ 引用加入草稿，不复制文件。' }) : null,
+      h('div', { class: 'tf-preview-label' }, h('span', { text: '提示词预览' }), status, reset), preview, error,
+      h('div', { class: 'tf-notice' }, icon('info', 14), h('span', { text: '只填入草稿，不自动发送。发送前还可以继续修改。' })),
+      h('div', { class: 'tf-acts' },
+        h('button', { class: 'btn btn-ghost btn-sm tf-back', type: 'button', text: '全部模板', on: { click: function () { return browseTemplates(which, st.from); } } }),
+        h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '取消', on: { click: function () { closeTplForm(which, true); } } }), submit)]);
     form.addEventListener('submit', guard(function (e) {
       e.preventDefault();
-      var miss = tplMissing(st.params, st.values);
-      if (miss.length) {
-        st.errors = {};
-        miss.forEach(function (n) { st.errors[n] = true; });
-        drawTplForm(which);
-        var bad = box.querySelector('[aria-invalid="true"]');
-        if (bad) bad.focus();
+      if (submit.disabled || st.busy || S.tplForm[which] !== st) return;
+      var missing = tplMissing(st.params, st.values);
+      if (missing.length) {
+        missing.forEach(function (name) { invalid(name, '请填写'); });
+        focusBad();
         return;
       }
+      if (!preview.value.trim()) { error.textContent = '请填写提示词。'; error.hidden = false; preview.focus(); return; }
       st.busy = true;
-      return renderTemplateText(st.tpl, st.values).then(function (text) {
-        if (S.tplForm[which] !== st) return;
-        closeTplForm(which);
-        setInput(which, text);
-      }, function (ex) {
-        st.busy = false;
-        // 后端 400：{error, missing: [名字], invalid: [{name, why}]}，标到对应的空上
-        var dd = ex && ex.data ? ex.data : {};
-        var m = Array.isArray(dd.missing) ? dd.missing.map(str) : [];
-        var inv = Array.isArray(dd.invalid) ? dd.invalid.filter(function (x) { return x && x.name; }) : [];
-        if (m.length || inv.length) {
-          st.errors = {};
-          m.forEach(function (n) { st.errors[n] = true; });
-          inv.forEach(function (x) { st.errors[str(x.name)] = str(x.why) || '填得不对'; });
-          drawTplForm(which);
-          var bad = box.querySelector('[aria-invalid="true"]');
-          if (bad) bad.focus();
-          return;
+      submit.disabled = true;
+      var snap = JSON.stringify(st.values), custom = st.edited ? preview.value : null;
+      return renderTemplateText(st, fileFields).then(function (result) {
+        if (S.tplForm[which] !== st || S.draftKey[which] !== st.key || S.wsId !== st.ws) return;
+        if (snap !== JSON.stringify(st.values) || custom !== (st.edited ? preview.value : null)) {
+          throw new Error('内容已变化，请检查后重新确认。');
         }
-        err.textContent = (ex && ex.message) || '没有填进去，再试一次。';
-        err.hidden = false;
+        if (result.files && result.files.length && !addReferences(which, result.files.map(function (path) { return { path: path }; }))) {
+          throw new Error('加上现有附件会超过 20 份，请先移除部分文件。');
+        }
+        var value = (input.value ? input.value + (/\n$/.test(input.value) ? '' : '\n') : '') + (custom === null ? result.text : custom);
+        closeTplForm(which);
+        setInput(which, value);
+        // 模板是草稿。即使首行恰好像 /mode 等指令，也只作为文字发送。
+        SL.off[which] = !!parseSlash(value);
+      }).catch(function (ex) {
+        if (S.tplForm[which] !== st) return;
+        var dd = ex.data || {};
+        (dd.missing || []).forEach(function (n) { invalid(n, '请填写'); });
+        (dd.invalid || []).forEach(function (x) { invalid(x.name, x.why || '请检查格式'); });
+        error.textContent = ex.message || '没有填进去，再试一次。';
+        error.hidden = false;
+        focusBad();
+      }).finally(function () {
+        st.busy = false;
+        if (S.tplForm[which] === st) submit.disabled = !!(st.edited && st.atEdit !== JSON.stringify(st.values));
       });
     }));
+    update();
     box.appendChild(form);
-    box.hidden = false;
-    if (focusFirst) { var f = form.querySelector('input, select'); if (f) setTimeout(function () { try { f.focus(); } catch (x) { /* 忽略 */ } }, 0); }
+    showTemplateBox(box, form.querySelector('input, select') || preview);
   }
 
-  /** 填好的值 → 文字。新后端用 POST /api/templates/render（以它为准）；没有这个接口或模板没有 id 时在本地填。 */
-  function renderTemplateText(t, values) {
-    var local = function () { return renderTpl(t.prompt, values); };
-    if (!t.id || !t.source) return Promise.resolve(local());
-    return api('POST', '/api/templates/render', { id: t.id, values: values }).then(function (d) {
-      return d && typeof d.text === 'string' ? d.text : local();
+  function renderTemplateText(st, fileFields) {
+    var t = st.tpl, local = function () { return { text: renderTpl(t.prompt, st.values), files: [] }; };
+    if (!st.params.length) return Promise.resolve({ text: t.prompt, files: [] });
+    var body = t.id && t.source ? { id: t.id } : { prompt: t.prompt, params: t.params };
+    body.values = st.values;
+    if (fileFields) body.workspace_id = st.ws;
+    return api('POST', '/api/templates/render', body).then(function (d) {
+      if (fileFields && (!d || !Array.isArray(d.files))) throw new Error('请更新本机程序后再使用文件填空。');
+      return d && typeof d.text === 'string' ? d : local();
     }, function (e) {
-      if (e && (e.missing || e.status === 404 || e.status === 405)) return local();
+      if (!fileFields && (e.missing || (e.status === 404 && /没有这个接口/.test(e.message)))) return local();
       throw e;
     });
   }
@@ -10804,7 +12748,7 @@
       if (my !== pageToken) return;
       clear(body);
       body.appendChild(h('p', { class: 'form-error', role: 'alert', text: (e && e.message) || '加载失败。' }));
-      body.appendChild(h('button', { class: 'btn', type: 'button', text: '重新加载', on: { click: function () { renderPage(name); } } }));
+      body.appendChild(h('button', { class: 'btn', type: 'button', text: '重新加载', on: { click: function () { renderPage(name, arg); } } }));
     });
   }
 
@@ -11472,7 +13416,7 @@
   }
 
   // 设置
-  var SETTING_TEXT = { 'default': '按批准方式', allow: '直接做', ask: '先问我', deny: '不许用' };
+  var SETTING_TEXT = { 'default': '按批准方式', allow: '直接做', allow_inside: '工作区内直接读', ask: '先问我', deny: '不许用' };
 
   // ---------------- 设置页分层（版本 24） ----------------
   // 用户说"设置界面太不简洁明了了：应该是一层一层的进去，不要所有的都塞在一起"。
@@ -11686,9 +13630,12 @@
   function settingsShell(body, groups, sums, start) {
     var metas = settingsGroups().filter(function (g) { return groups[g.id] && groups[g.id].length; });
     var list = h('ul', { class: 'set-list' });
+    var marks = { appearance: 'monitor', model: 'spark', approval: 'lock', chat: 'chat', web: 'globe',
+      folder: 'folder', voice: 'mic', channels: 'command', shared: 'book', advanced: 'settings' };
     metas.forEach(function (g) {
       list.appendChild(h('li', {}, h('button', { class: 'set-row', type: 'button', 'data-id': g.id,
         on: { click: function () { go('#/settings/' + g.id); } } },
+        h('span', { class: 'set-icon', 'aria-hidden': 'true' }, icon(marks[g.id] || 'settings', 19)),
         h('span', { class: 'set-row-main' }, h('span', { class: 'set-row-title', text: g.title }), h('span', { class: 'set-row-desc', text: g.desc })),
         sums && sums[g.id] ? h('span', { class: 'set-row-val', text: sums[g.id] }) : null,
         h('span', { class: 'set-row-go', 'aria-hidden': 'true' }))));
@@ -11734,6 +13681,7 @@
         swap(detail, from ? detail : root, animate, function () {
           clear(dbody);
           groups[to].forEach(function (el) { dbody.appendChild(el); });
+          if (to === 'approval') syncApprovalPanel();
           setText(title, g.title);
           if (sc) sc.scrollTop = 0;
         });
@@ -11877,6 +13825,8 @@
       var eps = (Array.isArray(conf.endpoints) ? conf.endpoints : []).map(function (e) {
         return { name: str(e.name), base_url: str(e.base_url), model: str(e.model), api_key: str(e.api_key), internal: e.internal !== false,
           context_window: e.context_window ? String(e.context_window) : '', max_output: e.max_output ? String(e.max_output) : '',
+          max_images: e.max_images ? String(e.max_images) : '', context_from_name: e.context_from_name,
+          image_tokens: e.image_tokens ? String(e.image_tokens) : '', thinking_request: e.thinking_request || 'auto',
           vision: e.caps && e.caps.vision === true ? 'yes' : e.caps && e.caps.vision === false ? 'no' : 'auto',
           _orig: e, _models: [], _note: '' };
       });
@@ -11959,14 +13909,14 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             var list = endpointsToSave(eps).concat([r.endpoint]);
             return api('POST', '/api/settings', { endpoints: list }).then(function () {
               eps.push({ name: r.endpoint.name, base_url: r.endpoint.base_url, model: r.endpoint.model, api_key: r.endpoint.api_key, internal: r.endpoint.internal,
-                context_window: '', max_output: '', vision: 'auto', _orig: r.endpoint, _models: models, _note: '' });
+                context_window: '', max_output: '', max_images: '', image_tokens: '', thinking_request: 'auto', vision: 'auto', _orig: r.endpoint, _models: models, _note: '' });
               addBox.hidden = true;
               drawEps();
               toast('加上了「' + r.endpoint.name + '」。' + (eps.length > 1 ? '对话里打 /模型 可以换成它，或者在下面点"设为优先"。' : '现在可以开始对话了。'), 'info');
               capsReq = null;
               loadCaps().then(function () { if (alive()) drawEps(); });
               refreshFactsSoon();
-              return api('GET', '/api/state').then(function (st) { if (st && typeof st === 'object') S.info = st; }, function () {});
+              return refreshSettings();
             });
           } } }),
           h('button', { class: 'btn btn-ghost', type: 'button', text: '取消', on: { click: function () { addBox.hidden = true; } } })));
@@ -12006,14 +13956,33 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
           var facts = h('p', { class: 'ep-facts', text: modelFacts(cm) });
           e._facts = facts;
           var vis = h('select', { 'aria-label': '看图' },
-            h('option', { value: 'auto', text: '自动' + (cm && cm.source.vision !== '设置里写的' && cm.vision != null ? '（检测到：' + (cm.vision ? '能' : '不能') + '）' : '') }),
+            h('option', { value: 'auto', text: '自动' + (cm && cm.source.vision === 'probe' && cm.vision != null ? '（检测到' + (cm.vision ? '能看图' : '不能看图') + '）' : '') }),
             h('option', { value: 'yes', text: '能' }), h('option', { value: 'no', text: '不能' }));
           vis.value = e.vision || 'auto';
           vis.addEventListener('change', function () { e.vision = vis.value; });
+          var source = h('select', { 'aria-label': '上下文来源' },
+            h('option', { value: 'catalog', text: '服务没报时按模型名认' }),
+            h('option', { value: 'service', text: '仅按服务或手填' }));
+          var allowCatalog = typeof e.context_from_name === 'boolean' ? e.context_from_name : true;   // 版本 37：默认按模型名认，和 capability.use_catalog 一致
+          source.value = allowCatalog ? 'catalog' : 'service';
+          source.addEventListener('change', function () { e.context_from_name = source.value === 'catalog'; });
+          var wire = h('select', { 'aria-label': '思考参数' },
+            h('option', { value: 'auto', text: '自动' }),
+            h('option', { value: 'server', text: '不发送，使用服务默认值' }),
+            h('option', { value: 'deepseek_off', text: '按 DeepSeek 接口关闭思考' }),
+            h('option', { value: 'template_off', text: '按模型模板关闭思考' }));
+          wire.value = e.thinking_request || 'auto';
+          wire.addEventListener('change', function () { e.thinking_request = wire.value; });
           var sizes = h('div', { class: 'ep-sizes' },
-            field('上下文大小', inp('context_window', '自动', 'mono', 'text', { inputmode: 'numeric' }), '单位是 token（一个汉字大约 1 个）。空着就自动。'),
-            field('一次最多写', inp('max_output', '自动', 'mono', 'text', { inputmode: 'numeric' }), '写长文档半路断了，把它调大。空着就自动。'),
-            field('看图', vis, '程序自己试出来的不对，在这里改。'));
+            field('上下文来源', source, '模型服务报了大小就按它的。没报时按模型名认；自己部署时开得比公开的小，就选“仅按服务或手填”。'),
+            field('上下文大小', inp('context_window', '自动', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '上下文大小' }), '输入和输出共享的 token 数。服务上限更低时按较小值。'),
+            field('一次最多写', inp('max_output', '自动', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '一次最多写' }), '每次请求预留的输出 token 数。'),
+            field('看图', vis, '仅在服务实际支持图片输入时选择“能”。'),
+            field('每次最多图片', inp('max_images', '自动', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '每次最多图片' }),
+              '服务反馈更低上限时会自动收紧。'),
+            field('每张图预留', inp('image_tokens', '800', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '每张图预留' }),
+              '估算值（token）。按服务实测调整，影响分批和摘要。'),
+            field('思考参数', wire, '只在网关明确要求时更改。工具调用需要回传思考内容的服务，请选其支持的关闭方式。'));
           var out = cm && cm.outside ? outsideRow(cm) : null;
           epBox.appendChild(h('div', { class: 'ep' + (i === 0 ? ' is-first' : '') },
             h('div', { class: 'ep-head' }, h('span', { class: 'ep-title', text: e.name.trim() || '模型服务 ' + (i + 1) }),
@@ -12091,19 +14060,31 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
           eps.forEach(function (x) {
             if (!str(x.base_url).trim()) return;
             var a = sizeField(x.context_window, '上下文大小', 4096, 10000000), b2 = sizeField(x.max_output, '一次最多写', 256, 1000000);
-            wrong = wrong || a.error || b2.error;
+            wrong = wrong || a.error || b2.error || sizeField(x.max_images, '每次最多图片', 1, 2147483647).error ||
+              sizeField(x.image_tokens, '每张图预留', 1, 2147483647).error;
           });
           if (wrong) throw new Error(wrong);
           return api('POST', '/api/settings', { endpoints: list }).then(function (r) {
             // 存好以后把"原来的值"换成刚存的，再画一次：上下文大小那一行跟着变
             var saved = r && r.config && Array.isArray(r.config.endpoints) ? r.config.endpoints : null;
             var kept = eps.filter(function (x) { return str(x.base_url).trim(); });
-            if (saved && saved.length === kept.length) kept.forEach(function (x, k) { x._orig = saved[k]; });
+            if (saved && saved.length === kept.length) kept.forEach(function (x, k) {
+              var s = saved[k];
+              x._orig = s;
+              x.api_key = str(s.api_key);
+              x.context_window = s.context_window ? String(s.context_window) : '';
+              x.max_output = s.max_output ? String(s.max_output) : '';
+              x.max_images = s.max_images ? String(s.max_images) : '';
+              x.image_tokens = s.image_tokens ? String(s.image_tokens) : '';
+              x.thinking_request = s.thinking_request || 'auto';
+              x.context_from_name = s.context_from_name;
+              x.vision = s.caps && s.caps.vision === true ? 'yes' : s.caps && s.caps.vision === false ? 'no' : 'auto';
+            });
             toast('模型已保存。下一句开始生效。', 'info');
             capsReq = null;
             loadCaps().then(function () { if (alive()) drawEps(); });
             refreshFactsSoon();
-            return api('GET', '/api/state').then(function (st) { if (st && typeof st === 'object') S.info = st; }, function () {});
+            return refreshSettings();
           });
         } } }),
         h('button', { class: 'btn lock-ok', type: 'button', text: '测试连接', on: { click: function (ev) {
@@ -12129,6 +14110,32 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       model.appendChild(testOut);
       put('model', lockSection(model, locked, ['endpoints']));
 
+      if (conf.model && typeof conf.model.local_ocr === 'boolean') {
+        var reading = section('文件阅读', '能看图的模型会直接看原图，核对金额和编号时也一样。图片超过单批上限时分批阅读。');
+        var ocrField = h('select', { 'aria-label': '对话中的本机文字识别' },
+          h('option', { value: 'auto', text: '只在模型不能看图或我明确要求时使用' }),
+          h('option', { value: 'off', text: '始终关闭' }));
+        ocrField.value = conf.model.local_ocr ? 'auto' : 'off';
+        ocrField.addEventListener('change', guard(function () {
+          var enabled = ocrField.value === 'auto';
+          ocrField.disabled = true;
+          return api('POST', '/api/settings', { model: { local_ocr: enabled } }).then(function () {
+            conf.model.local_ocr = enabled;
+            ocrField.disabled = false;
+            toast('文件阅读设置已保存。', 'info');
+            capsReq = null;
+            return loadCaps();
+          }, function (err) {
+            ocrField.disabled = false;
+            ocrField.value = conf.model.local_ocr ? 'auto' : 'off';
+            throw err;
+          });
+        }));
+        reading.appendChild(field('对话中的本机文字识别（OCR）', ocrField,
+          '选择后自动保存。关闭后纯文字模型无法读取扫描图片。资料库建立索引的方式不受影响。'));
+        put('model', lockSection(reading, locked, ['model.local_ocr']));
+      }
+
       // 模型能力（老后端没有这个接口时不显示）
       if (S.caps && !S.caps.missing) put('model', capsSection());
       // 语义检索（新后端才有：设置里有 embedding，或者功能列表里有 semantic_search）
@@ -12137,7 +14144,8 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       if ((conf.tools && typeof conf.tools === 'object') || (conf.kb && 'cards' in conf.kb)) put('advanced', kernelExtSection(conf, locked));
 
       // 2. 批准方式
-      var mode = section('批准方式', 'Agent 动手之前要不要先问你。删除文件不管选哪种都会先问。');
+      var mode = section('批准方式', '所有窗口共用，影响后续操作。工具、网站和公司规则仍生效，已有审批需单独处理。');
+      mode.id = 'approval-section';
       var radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': '批准方式' });
       MODES.forEach(function (m) {
         var r = h('input', { type: 'radio', name: 'approval_mode', value: m.id, checked: (conf.approval_mode || 'auto') === m.id,
@@ -12158,7 +14166,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       if (conf.chat && typeof conf.chat === 'object') put('chat', busyInputSection(conf.chat));
 
       // 连续做多久停下来问（版本 33：默认不限）
-      if (conf.budgets && typeof conf.budgets === 'object') put('chat', limitsSection(conf.budgets, conf.browser));
+      if (conf.budgets && typeof conf.budgets === 'object') put('chat', limitsSection(conf.budgets, conf.browser, conf.subagents, conf.desktop, locked, conf.tools));
 
       // 操作网页（新版后端才有：设置里有 browser，或者功能列表里有它）
       if ((conf.browser && typeof conf.browser === 'object') || (S.caps && S.caps.byId && S.caps.byId.browser)) {
@@ -12242,23 +14250,27 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       put('advanced', hooksSection());
 
       // 5. 每个工具
-      var tsec = section('每个动作单独设置', '不改的话按上面的批准方式来。删除文件永远会先问。');
+      var tsec = section('每个动作单独设置', '单独规则优先。删除、直接改原件、个人 Chrome 提交和 Windows 控件输入不能设为免确认。');
       if (!tools.length) tsec.appendChild(emptyRow('没有读到工具列表。'));
       else {
         var tbl = h('table', { class: 'table' }, h('thead', {}, h('tr', {},
           h('th', { text: '动作' }), h('th', { text: '影响' }), h('th', { text: '怎么处理' }))));
         var tb = h('tbody');
         tools.forEach(function (t) {
-          var sel = h('select', { 'aria-label': toolInfo(t.name, {}).verb + ' 怎么处理' });
-          ['default', 'allow', 'ask', 'deny'].forEach(function (k) { sel.appendChild(h('option', { value: k, text: SETTING_TEXT[k] })); });
+          var sel = h('select', { 'data-tool-setting': t.name, 'aria-label': toolInfo(t.name, {}).verb + ' 怎么处理' });
+          var choices = ['default', 'allow', 'ask', 'deny'];
+          if (t.name === 'read_file') choices.splice(1, 0, 'allow_inside');
+          choices.forEach(function (k) {
+            sel.appendChild(h('option', { value: k, text: k === 'allow' && t.name === 'read_file' ? '直接读（含工作区外）' : SETTING_TEXT[k] }));
+          });
           sel.value = SETTING_TEXT[t.setting] ? t.setting : 'default';
-          var prev = sel.value;
           sel.addEventListener('change', guard(function () {
             var val = sel.value;
+            sel.disabled = true;
             return api('POST', '/api/settings/tool', { tool: t.name, setting: val }).then(function () {
-              prev = val;
-              toast('「' + toolInfo(t.name, {}).verb + '」改为' + SETTING_TEXT[val] + '。', 'info');
-            }, function (e) { sel.value = prev; throw e; });
+              toast('「' + toolInfo(t.name, {}).verb + '」改为' + sel.options[sel.selectedIndex].text + '。', 'info');
+              return refreshSettings();
+            }, function (e) { syncApprovalPanel(); throw e; }).finally(function () { sel.disabled = false; });
           }));
           tb.appendChild(h('tr', {},
             h('td', {}, h('div', { text: toolInfo(t.name, {}).verb }), h('div', { class: 'small muted' },
@@ -12291,6 +14303,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       // 第 5 节：公司共享目录（老后端没有 /api/shared 时不显示）
       if (S.shared && !S.shared.missing) put('shared', sharedSection(conf.shared || {}, locked));
       S.settingsNav = settingsShell(body, groups, settingsSummary(conf, { theme: themeLabel(), kernel: S.info && S.info.kernel }), str(arg));
+      refreshSettings();
     });
   }
 
@@ -12362,9 +14375,14 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     loadLibrariesFresh();
     syncTheme();
     loadState().then(null, function () {});
-    if (!quiet && S.route === 'page' && $('page-title') && $('page-title').textContent === PAGES.settings.title) {
-      var y = window.scrollY || 0;
-      Promise.resolve(renderPage('settings')).then(function () { try { window.scrollTo(0, y); } catch (e) { /* 忽略 */ } });
+    if (!quiet && S.route === 'page' && S.pageName === 'settings') {
+      var path = parseHash(location.hash).path.split('/');
+      // 重新读取公司锁定的选项，保留当前设置分类及同步结果。用户已离开本页时不抢回焦点。
+      if (path[0] !== 'settings') return;
+      var sc = $('view-page'), y = sc ? sc.scrollTop : 0, hash = location.hash;
+      Promise.resolve(renderPage('settings', path[1] || '')).then(function () {
+        if (sc && location.hash === hash) sc.scrollTop = y;
+      });
     }
   }
 
@@ -12740,23 +14758,73 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
   }
 
   /** 设置页"一口气做多久"：连续做多少步、跑多久之后停下来问要不要继续（版本 33：默认都不限）。改了立刻保存。 */
-  function limitsSection(budgets, browser) {
-    var sec = section('一口气做多久', '默认一直做到做完，比如把一份很长的文件从头读到尾。卡在同一个动作上转圈、连续出错时，它还是会自己停下来；你也随时可以点停止。');
+  function limitsSection(budgets, browser, subagents, desktop, locked, tools) {
+    var sec = section('一口气做多久', '助手和各分组默认持续处理。连续出错、反复做同一步却没有进展，或达到你设置的上限时会保留进度。你也可以随时点停止。');
     function pick(label, cur, choices, save, help) {
       var sel = h('select', { 'aria-label': label }, choices.map(function (c) { return h('option', { value: String(c.value), text: c.text }); }));
       sel.value = String(cur);
       sel.addEventListener('change', guard(function () {
         var v = Number(sel.value);
-        return save(v).then(function () { cur = v; toast(v ? '改好了。' : '改成不限了。', 'info'); },
+        return save(v).then(function () { cur = v; toast('已保存。', 'info'); },
           function (e) { sel.value = String(cur); throw e; });
       }));
       return field(label, sel, help);
     }
     var steps = limitValue(budgets.max_steps), mins = limitValue(budgets.max_minutes);
+    if (desktop && typeof desktop === 'object') {
+      var nativeOn = h('input', { type: 'checkbox', checked: desktop.enabled !== false });
+      nativeOn.addEventListener('change', guard(function () {
+        var value = nativeOn.checked;
+        return api('POST', '/api/settings', { desktop: { enabled: value } }).then(function () {
+          toast(value ? '已允许使用本机桌面组件。' : '已关闭桌面操作。', 'info');
+        }, function (e) { nativeOn.checked = !value; throw e; });
+      }));
+      var nativeLabel = h('label', { class: 'check' }, nativeOn, ' 允许 Windows 桌面操作和本机 Word、Excel 自动化');
+      if (isLocked(locked, 'desktop.enabled')) {
+        nativeOn.disabled = true;
+        nativeLabel.appendChild(h('span', { class: 'locked-note is-inline' }, icon('lock', 12), '由公司统一设置'));
+      }
+      sec.appendChild(nativeLabel);
+    }
+    if (subagents && typeof subagents === 'object') {
+      var split = h('input', { type: 'checkbox', checked: subagents.auto_split !== false });
+      split.addEventListener('change', guard(function () {
+        var value = split.checked;
+        return api('POST', '/api/settings', { subagents: { auto_split: value } }).then(function () {
+          toast(value ? '已开启自动分组。' : '已关闭自动分组。', 'info');
+        }, function (e) { split.checked = !value; throw e; });
+      }));
+      sec.appendChild(h('label', { class: 'check' }, split, ' 自动分组阅读多份附件或分析多条记录'));
+      sec.appendChild(pick('附件分工策略', subagents.strategy === 'groups' ? 1 : 0,
+        [{ value: 0, text: '自动选择（推荐）' }, { value: 1, text: '优先分组' }],
+        function (v) { return api('POST', '/api/settings', { subagents: { strategy: v ? 'groups' : 'adaptive' } }); },
+        '开启自动分组后，简单的小批附件由当前助手一起读。较大或复杂的材料交给子任务分组核对。'));
+      var par = Math.min(16, Math.floor(limitValue(subagents.max_parallel) || 3));
+      var groups = limitChoices([1, 2, 3, 4, 6, 8], par, '组').slice(1);
+      sec.appendChild(pick('同时运行的子任务上限', par, groups,
+        function (v) { return api('POST', '/api/settings', { subagents: { max_parallel: v } }); },
+        '默认 3 组。独立的附件和按序号粘贴的多条记录可以自动分组。选 1 组时不自动拆分。关闭后仍可明确要求助手分工。'));
+      var subSteps = Math.floor(limitValue(budgets.sub_agent_steps));
+      sec.appendChild(pick('每组一次最多做多少步', subSteps, limitChoices([5, 10, 20, 40, 80], subSteps, '步'),
+        function (v) { return api('POST', '/api/settings', { budgets: { sub_agent_steps: v } }); },
+        '默认不限。长文和多页扫描件会接着读，无需逐批确认。手动设置上限后，到达上限会保留进度，输入“继续”可接着处理未完成的组。'));
+    }
+    if (tools && tools.max_parallel != null) {
+      var width = Math.max(1, Math.min(10, Math.floor(limitValue(tools.max_parallel) || 1)));
+      sec.appendChild(pick('同一批最多同时读几份', width, limitChoices([1, 2, 4, 6, 8, 10], width, '份').slice(1),
+        function (v) { return api('POST', '/api/settings', { tools: { max_parallel: v } }); },
+        '只影响当前助手读取不同的本地文件。选 1 份可逐个读取。写入和需要批准的操作仍按顺序执行。'));
+    }
     sec.appendChild(pick('连续做多少步后停下来问我', steps, limitChoices([40, 100, 200], steps, '步'),
       function (v) { return api('POST', '/api/settings', { budgets: { max_steps: v } }); }));
     sec.appendChild(pick('一次最多做多久', mins, limitChoices([30, 120], mins, '分钟'),
       function (v) { return api('POST', '/api/settings', { budgets: { max_minutes: v } }); }, '等你批准、等你回答的时间不算。'));
+    var reconnect = Math.floor(limitValue(budgets.reconnect_seconds));
+    var durations = limitChoices([30, 120, 300, 1800, 3600], reconnect, '秒');
+    durations[0].text = '关闭';
+    sec.appendChild(pick('模型掉线后自动重连多久', reconnect, durations,
+      function (v) { return api('POST', '/api/settings', { budgets: { reconnect_seconds: v } }); },
+      '已有操作进度或服务明确指定重试时间时，默认额外尝试 120 秒。只重试未完成的模型回复，已执行的桌面动作不会重做。'));
     if (browser && typeof browser === 'object') {
       var acts = limitValue(browser.max_actions);
       sec.appendChild(pick('一次最多在网页上点、填多少下', acts, limitChoices([40, 100], acts, '下'),
@@ -13399,7 +15467,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     var items = [{ label: '新对话', hint: '回到输入框', keywords: 'new xin duihua 新建 任务', run: function () { go('#/new'); } },
       { label: '搜以前的对话', hint: '按说过的话查找', keywords: '搜索 查找 历史 search 任务', run: focusSearch }];
     S.sessions.forEach(function (s) {
-      items.push({ label: s.title || '未命名对话', hint: statusText(s.status) + '，' + relativeTime(s.updated), keywords: '对话 任务',
+      items.push({ label: s.title || '未命名对话', hint: statusText(s.status, s.meta) + '，' + relativeTime(s.updated), keywords: '对话 任务',
         group: '对话', run: function () { go('#/task/' + encodeURIComponent(s.id)); } });
     });
     Object.keys(PAGES).forEach(function (k) {
@@ -13412,6 +15480,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       if (w.current) return;
       items.push({ label: '切换到「' + w.name + '」文件夹', hint: w.path, keywords: '文件夹 工作区 切换', run: function () { setWorkspace(w.id); } });
     });
+    items.push({ label: '新建文件夹', hint: '创建并打开项目工作区', keywords: '文件夹 工作区 项目 创建', run: function () { openFolderDialog(true); } });
     items.push({ label: '添加文件夹', hint: '用一个文件夹工作', keywords: '文件夹 工作区 连接', run: function () { return connectFolder(); } });
     var vkey = (isMac() ? '⌘' : 'Ctrl') + ' + Shift + M';
     if (V.state === 'recording') items.unshift({ label: '结束录音并识别', hint: vkey, keywords: '语音 麦克风 voice yuyin', run: function () { return toggleVoice(); } });
@@ -13518,6 +15587,10 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
   }
 
   function bindStatic() {
+    window.addEventListener('focus', function () { if (S.token && S.info.approval_mode) refreshSettings(); });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && S.token && S.info.approval_mode) refreshSettings();
+    });
     var mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
     setText($('palette-kbd'), mac ? '⌘ K' : 'Ctrl K');
     paintIcons(document);
@@ -13537,7 +15610,15 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       (function (b) { b.addEventListener('click', guard(function () { go('#/' + b.getAttribute('data-view')); })); })(navs[i]);
     }
     on('task-list', 'click', function () { closeDrawers(); });
-    on('list-all', 'click', function () { if (S.defaultWs != null) setWorkspace(S.defaultWs); });
+    on('folder-connect', 'click', connectFolder);
+    on('folder-create', 'click', function () { openFolderDialog(true); });
+    on('onboard-create', 'click', function () { openFolderDialog(true); });
+    on('folder-browse', 'click', browseFolderParent);
+    on('folder-form', 'input', updateDestination);
+    on('search-toggle', 'click', function () { showWorkspaceSearch($('workspace-search').hidden); });
+    ['home', 'composer'].forEach(function (which) {
+      on(which + '-model', 'click', function () { return showModels(which, ''); });
+    });
 
     on('onboard-form', 'submit', submitOnboard);
     on('folder-form', 'submit', submitFolderForm);
@@ -13551,7 +15632,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     bindComposer('composer');
     on('file-input', 'change', function (e) {
       var which = e.target.getAttribute('data-for') || 'composer';
-      if (e.target.files && e.target.files.length) addImages(which, e.target.files);
+      if (e.target.files && e.target.files.length) addFiles(which, e.target.files, 'images');
       e.target.value = '';
     });
     on('file-any', 'change', function (e) {
@@ -13569,8 +15650,12 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     on('composer-mode', 'click', function (e) { openModeMenu(e.currentTarget); });
 
     on('btn-more', 'click', function (e) { openTaskMenu(e.currentTarget); });
+    on('btn-trace', 'click', function () { openTrace(); });
     on('task-search', 'input', onSearchInput);
     on('task-search', 'keydown', function (e) {
+      if (e.key === 'Escape' && !e.target.value) {
+        e.preventDefault(); e.stopPropagation(); showWorkspaceSearch(false); return;
+      }
       if (e.key === 'Escape' && e.target.value) {
         // 先清空搜索，不让 Esc 再去关抽屉
         e.preventDefault();
@@ -13589,6 +15674,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       }
     });
     on('btn-right-toggle', 'click', function () { toggleRight(); });
+    bindToastBounds();
     bindWeb();
     on('btn-left-toggle', 'click', function () { toggleDrawer('left'); });
     on('jump-attention', 'click', jumpToAttention);
@@ -13605,6 +15691,8 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     });
 
     document.addEventListener('keydown', guard(function (e) {
+      if (e.target && e.target.closest && e.target.closest('.tpl-form, .run-trace, .pv-wide')) return;
+      if (moveSlashCard(e)) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
         if (!closePalette()) openPalette();
@@ -13624,6 +15712,13 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
         if (closeMenus(true)) { e.preventDefault(); return; }
         if (closeDrawers()) return;
         if (S.preview && S.route === 'task') { closePreview(); return; }
+        // 只在任务输入框触发。输入法、网页、弹窗和指令菜单保留自己的 Esc 行为。
+        if (e.target === $('composer-input') && !e.defaultPrevented && !e.repeat && !e.isComposing &&
+            e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
+            S.route === 'task' && sendMode(composerStatus('composer'), false) === 'stop') {
+          e.preventDefault();
+          return stopTask('composer');
+        }
       }
     }));
     // 指令菜单、指令卡片：点外面就关上（指令菜单在输入框失去焦点时也会关）
@@ -13662,9 +15757,9 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     });
     bindDrop();
     window.addEventListener('hashchange', guard(function () {
+      if ($('trace-dialog') && $('trace-dialog').open) $('trace-dialog').close();
+      if ($('preview-dialog').open) $('preview-dialog').close();
       if (V.state === 'recording' || V.state === 'starting') { cancelVoice(true); toast('离开了页面，录音已取消。', 'info'); }
-      closeSlash();
-      closeSlashCard(false);
       route();
     }));
     window.addEventListener('pagehide', function () { if (V.state !== 'idle') cancelVoice(true); });
@@ -13724,7 +15819,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
       var files = e.dataTransfer && e.dataTransfer.files ? Array.prototype.slice.call(e.dataTransfer.files) : [];
       if (!files.length) return;
       if (!which) { toast('回到对话页再把文件拖进来。', 'info'); return; }
-      addFiles(which, files);
+      addFiles(which, files, 'drop');
       var c = composerFor(which);
       if (c.input) c.input.focus();
     }));

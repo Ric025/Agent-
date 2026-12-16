@@ -169,7 +169,8 @@ def _url_ok(v):
 
 
 ENDPOINT_KEYS = {"name": str, "base_url": str, "model": str, "api_key": str, "kind": str, "internal": bool,
-                 "thinking": bool, "context_window": int, "max_model_len": int, "max_output": int, "caps": dict}
+                 "thinking": bool, "context_window": int, "max_model_len": int, "max_output": int, "caps": dict,
+                 "max_images": int, "image_tokens": int, "context_from_name": bool, "thinking_request": str}
 
 
 def _check_endpoints(cfg, v):
@@ -194,6 +195,8 @@ def _check_endpoints(cfg, v):
             if want is int and k == "max_output":
                 if isinstance(val, bool) or not isinstance(val, int) or not 256 <= val <= 1_000_000:
                     raise BadInput("端点的 max_output 应该是 256 到 1000000 之间的整数")
+            elif k in ("max_images", "image_tokens"):
+                pass  # 正整数范围由共用的 _endpoint_options 检查
             elif want is int:
                 if isinstance(val, bool) or not isinstance(val, int) or not 4096 <= val <= 10_000_000:
                     raise BadInput("端点的 %s 应该是 4096 以上的整数" % k)
@@ -207,6 +210,10 @@ def _check_endpoints(cfg, v):
             elif want is str and len(val) > 500:
                 raise BadInput("端点的 %s 太长" % k)
             ep[k] = val
+        try:
+            srv._endpoint_options(ep)
+        except srv.HTTPError as ex:
+            raise BadInput(_http_msg(ex))
         if not _url_ok(ep["base_url"]) or not ep["base_url"].strip():
             raise BadInput("端点的 base_url 应该是 http:// 或 https:// 开头的地址")
         out.append(ep)
@@ -222,6 +229,7 @@ DICT_LEAVES = {
 # 白名单（5.3）。值是"一项"的粒度：对象类的四项（embedding、rerank、asr、web）按子键叠加
 WHITELIST = {("endpoints",), ("embedding",), ("rerank",), ("asr",), ("web",),
              ("browser", "allowed_domains"), ("browser", "blocked_domains"),
+             ("desktop", "enabled"),
              ("kb", "top_k"), ("kb", "min_cover"), ("kb", "min_sim"), ("kb", "cards"),
              ("tools", "lazy"), ("ui", "theme"), ("approval_mode",), ("instructions",),
              # 安装别人写的技能包（docs/技能安装.md）：公司可以统一关掉，或者加上自己的镜像网站
@@ -282,6 +290,10 @@ def _check_leaf(cfg, section, path, v):
             if isinstance(out.get("api_key"), str) and out["api_key"].startswith(srv.MASK):
                 raise BadInput("%s.api_key 是打了码的值" % key)
             return [((key, sk), val) for sk, val in out.items()]
+        if path == ("desktop", "enabled"):
+            if v is not False:
+                raise BadInput("共享目录只能关闭桌面操作（desktop.enabled 为 false），不能替员工开启")
+            return [(path, False)]
         if key == "browser":
             out = srv._browser_patch({path[1]: v})
             return [(path, out[path[1]])]
@@ -321,7 +333,7 @@ def _check_leaf(cfg, section, path, v):
             return [(path, v)]
         if path == ("approval_mode",):
             if v == "full":
-                raise BadInput("approval_mode 不能下发 full（那样只有删除才问），只能是 manual 或 auto")
+                raise BadInput("approval_mode 只能下发 manual 或 auto，不能统一下发 full。")
             if v not in ("manual", "auto"):
                 raise BadInput("approval_mode 只能是 manual 或 auto")
             return [(path, v)]

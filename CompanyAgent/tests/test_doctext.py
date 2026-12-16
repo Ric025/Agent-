@@ -362,6 +362,87 @@ class Formats(OcrCase):
 
 
 class ReadTool(OcrCase):
+    def test_short_plain_text_pages_do_not_trigger_visual_batches_or_ocr(self):
+        from unittest.mock import patch
+        self.start(model={"caps": {"vision": True}})
+        path = os.path.join(self.e.root, "短页.pdf")
+        make_pdf(path, [["CODE %06d" % i] for i in range(128)])
+        with patch("agent.tools.fs._view_count", return_value=2), \
+                patch.object(doctext, "_pdf_picture", return_value=(None, None)) as render, \
+                patch.object(ocr, "pdf_page_text", return_value="not expected") as local:
+            result = self.run_tool(path="短页.pdf")
+            self.assertFalse(result["truncated"])
+            self.assertEqual(re.findall(r"CODE (\d+)", result["text"]), ["%06d" % i for i in range(128)])
+            self.assertTrue(doctext.read_pdf(path, need=20000).complete)
+            self.assertIn("CODE 000127", doctext.pdf_pages_view(path, [128], images=False)[0][0][1])
+        render.assert_not_called()
+        local.assert_not_called()
+
+    @NEED_RENDER
+    def test_short_codes_do_not_exclude_a_drawing_or_a_blank_page(self):
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import DecodedStreamObject
+        self.start(model={"caps": {"vision": True}})
+        raw = os.path.join(self.e.root, "凭证.pdf")
+        make_pdf(raw, [["A123"], ["B423"], [], ["DRAFT"]])
+        out = PdfWriter()
+        for i, page in enumerate(PdfReader(raw).pages):
+            item = out.add_page(page)
+            if i == 1:
+                data = DecodedStreamObject()
+                data.set_data(item.get_contents().get_data() + b"\n10 100 300 300 re S\n")
+                item.replace_contents(data)
+        out.write(os.path.join(self.e.root, "线框.pdf"))
+        from unittest.mock import patch
+        with patch("agent.tools.fs._view_count", return_value=4):
+            result = self.run_tool(path="线框.pdf")
+        self.assertEqual(json.loads(str(result))["view_pages"], [2, 3, 4])
+        self.assertEqual(len(result.images), 3)
+
+    def hybrid(self):
+        from pypdf import PdfReader, PdfWriter, Transformation
+        stamp = os.path.join(self.e.root, "页眉.pdf")
+        make_pdf(stamp, [[f"Staff archive - selectable heading and page number {n}"] for n in range(5)])
+        layer = io.BytesIO()
+        Image.new("RGB", (612, 792), (180, 193, 164)).save(layer, format="PDF", resolution=72)
+        image = PdfReader(layer).pages[0]
+        out = PdfWriter()
+        for n, page in enumerate(PdfReader(stamp).pages):
+            page = out.add_page(page)
+            if n != 0:  # 纯文字、角落的小标志，然后三张带可选页眉的扫描图。
+                page.merge_transformed_page(image, Transformation().scale(.09 if n == 1 else .88), over=False)
+        out.write(os.path.join(self.e.root, "混排.pdf"))
+
+    @NEED_RENDER
+    def test_large_scanned_body_with_selectable_header_is_not_lost(self):
+        from unittest.mock import patch
+        self.start(model={"caps": {"vision": True}})
+        self.hybrid()
+        with patch("agent.tools.fs._view_count", return_value=2), patch.object(ocr, "pdf_page_text") as local:
+            first = self.run_tool(path="混排.pdf")
+            self.assertEqual(len(getattr(first, "images", [])), 2)
+            a = json.loads(str(first))
+            self.assertEqual(a["view_pages"], [3, 4])
+            second = self.run_tool(path="混排.pdf", offset=a["next_offset"])
+            b = json.loads(str(second))
+            self.assertEqual(b["view_pages"], [5])
+            self.assertFalse(b["truncated"])
+            self.assertEqual((a["text"] + b["text"]).count("selectable heading"), 5)
+            local.assert_not_called()
+        with patch("agent.tools.fs._view_count", return_value=0):
+            self.assertEqual(self.run_tool(path="混排.pdf")["visual_pending"], "混排.pdf")
+
+    @NEED_RENDER
+    def test_selectable_header_without_vision_cannot_disguise_unread_images(self):
+        self.start()
+        self.hybrid()
+        result = self.run_tool(path="混排.pdf")
+        self.assertIn("selectable heading", result["text"])
+        self.assertIn("3–5", result["note"])
+        self.assertEqual(result["unread_pages"], [3, 4, 5])
+        self.assertIn("读不出来", result["note"])
+        self.assertIn("读不出来", self.run_tool(path="混排.pdf#3")["note"])
+
     def start(self, **cfg):
         self.e = self.env([], **cfg)
         self.sid = self.e.new_session()
@@ -413,8 +494,8 @@ class ReadTool(OcrCase):
         self.assertNotIn("text", out)                                       # 没有文字识别：只有图
         ocr.reset(FakeOCR())
         out = json.loads(str(self.run_tool(path="白板.png")))
-        self.assertEqual(out["text"].strip(), SEEN)                         # 有的话认出来的字也附上，以图为准
-        self.assertIn("以图为准", out["note"])
+        self.assertNotIn("text", out)                           # 已安装识别组件也默认只看原图
+        self.assertIn("直接看图", out["note"])
 
     @NEED_RENDER
     def test_pdf_page_as_picture(self):
@@ -587,7 +668,7 @@ class VisionProbe(unittest.TestCase):
 
     def test_slow_vision_does_not_mark_endpoint_dead(self):
         old = (capability.ping, capability.probe_tools, capability.probe_vision, capability.probe_pointing,
-               capability.context_from_models, capability.native_context)
+               capability.native_context)
 
         def slow(ep, cfg):
             raise capability._Unreachable("timed out")
@@ -595,13 +676,12 @@ class VisionProbe(unittest.TestCase):
         capability.probe_tools = lambda ep, cfg: True
         capability.probe_vision = slow
         capability.probe_pointing = lambda ep, cfg: None
-        capability.context_from_models = lambda j, m: None
         capability.native_context = lambda ep: None
         try:
             out = capability.probe_endpoint({"model": "m", "base_url": "http://x/v1"}, None)
         finally:
             (capability.ping, capability.probe_tools, capability.probe_vision, capability.probe_pointing,
-             capability.context_from_models, capability.native_context) = old
+             capability.native_context) = old
         self.assertTrue(out["alive"])
         self.assertTrue(out["tools"])
         self.assertNotIn("vision", out)                                      # 不知道：留着"未知"，下次再探；未知时照常放行

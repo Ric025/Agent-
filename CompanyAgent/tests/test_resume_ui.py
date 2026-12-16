@@ -152,6 +152,9 @@ class RestartInBrowser(unittest.TestCase):
                          ["核对材料", "生成摘要", "整理清单"])
         self.assertEqual(len([e for e in events if e["type"] == "tool_started"]), 3)
         self.assertEqual(len(api("GET", "/api/sessions")), 2)
+        page.wait_for_function("() => document.querySelector('#task-status').innerText.includes('已完成')")
+        self.assertNotIn("输入“继续”接着做", page.locator("#toasts").text_content())
+        self.assertNotIn("这个任务已暂停", page.locator("#timeline").inner_text())
         # 只剩一条时直接找回跨模式的对话，同样等待第二步。
         submit("/resume")
         page.wait_for_function("id => location.hash.endsWith('/' + id)", arg=other)
@@ -377,6 +380,91 @@ class RestartInBrowser(unittest.TestCase):
         check_click_has_no_effect("done", [])
         self.assertEqual([s["id"] for s in self.api("GET", "/api/sessions")], [sid])
 
+    def test_automatic_compression_and_queue_survive_page_reload(self):
+        self._reload_while_summarizing(automatic=True)
+
+    def test_manual_compression_and_queue_survive_page_reload(self):
+        self._reload_while_summarizing(automatic=False)
+
+    def _reload_while_summarizing(self, automatic):
+        from agent.context import COMPRESS_PROMPT
+        service = FakeOpenAI("本地摘要服务")
+        self.addCleanup(service.close)
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def answer(body):
+            first = (body.get("messages") or [{}])[0].get("content")
+            if COMPRESS_PROMPT in str(first):
+                started.set()
+                release.wait(35)
+                return 200, {"role": "assistant", "content": "摘要：本轮已核对。"}
+            if not body.get("stream"):
+                return FakeOpenAI.answer(service, body)
+            return 200, {"role": "assistant", "content": "这是本轮核对结果。" * (200 if automatic else 1)}
+
+        service.answer = answer
+        self.cfg.update({"endpoints": [service.endpoint(kind="openai", context_window=18432)],
+                         "model": {"timeout": 50, "max_output": 2048, "retries": 0, "caps": {"tools": True}}})
+        self.start_app()
+        api, page = self.api, self.page
+        wid = api("GET", "/api/state")["workspaces"][0]["id"]
+        sid = api("POST", "/api/sessions", {"workspace_id": wid, "text": "记住本轮要求。"})["id"]
+        path = "/api/sessions/" + sid
+        page.goto(self.base + "/?t=" + self.token + "#/task/" + sid)
+        page.locator("#composer-input").wait_for()
+        self.assertTrue(wait_until(lambda: api("GET", path)["session"]["status"] == "done", 15))
+        if automatic:
+            for i in range(12):
+                api("POST", path + "/message", {"text": "核对第%d轮。" % i + "简短回答。" * 280})
+                self.assertTrue(wait_until(lambda: started.is_set() or
+                                           api("GET", path)["session"]["status"] == "done", 12))
+                if started.is_set():
+                    break
+        else:
+            self.assertTrue(api("POST", path + "/control", {"op": "compact"})["started"])
+        self.assertTrue(started.wait(6))
+        live = page.locator(".compact-live")
+        live.wait_for()
+        self.assertIn("自动接着做" if automatic else "腾地方", live.inner_text())
+        for text in ("排队甲", "排队乙"):
+            self.assertTrue(api("POST", path + "/message", {"text": text})["queued"])
+        page.reload()
+        page.locator("#composer-input").wait_for()
+        live.locator(".steps-time").wait_for(timeout=3500)
+        self.assertIn("自动接着做" if automatic else "腾地方", live.inner_text())
+        self.assertEqual(page.locator("#composer-queue .queue-item").count(), 2)
+        release.set()
+
+        def drained():
+            data = api("GET", path)
+            sent = [e["payload"]["text"] for e in data["events"] if e["type"] == "user_message"]
+            return (data if sent[-2:] == ["排队甲", "排队乙"] and not data["queue"]
+                    and data["session"]["status"] == "done" else None)
+
+        data = wait_until(drained, 20)
+        self.assertTrue(data)
+        self.assertEqual(sum(e["type"] == "user_message" and e["payload"]["text"].startswith("排队")
+                             for e in data["events"]), 2)
+        live.wait_for(state="detached")
+        self.assertFalse(any(e["type"] == "compact" and e["payload"].get("automatic") for e in data["events"]))
+        page.reload()
+        page.locator("#composer-input").wait_for()
+        self.assertEqual(live.count(), 0)
+        card = page.locator(".summary-block").first
+        card.wait_for(timeout=5500)
+        self.assertFalse(card.locator(".sum-stats").is_visible())
+        card.locator("summary").click()
+        stats = card.locator(".sum-stats").inner_text()
+        self.assertRegex(stats, r"整理了 \d+ 条消息")
+        self.assertRegex(stats, r"上下文估算 [\d,]+ → [\d,]+ token")
+        self.assertIn("请求 1 次", stats)
+        self.assertIn("本轮已核对", card.locator(".md").inner_text())
+        self.assertGreaterEqual(card.locator(".sum-stats span").count(), 3)
+        self.assertTrue(card.locator(".sum-stats span").evaluate_all(
+            "items => items.every(i => i.clientHeight <= parseFloat(getComputedStyle(i).lineHeight) + 1)"))
+        self.assertFalse(card.evaluate("el => el.scrollWidth > el.clientWidth + 16"))
+
     def test_model_503_then_restart_preserves_file_and_queued_messages(self):
         tasks = ["写一份交接记录", "核对第二项", "核对第三项"]
         filename = "交接记录.txt"
@@ -406,6 +494,7 @@ class RestartInBrowser(unittest.TestCase):
 
         service.answer = answer
         self.cfg.update({"endpoints": [service.endpoint(kind="openai")],
+                         "budgets": {"reconnect_seconds": 2},  # 先实际重连，持续失联后再强杀并从 UI 继续
                          "model": {"retries": 0, "timeout": 35, "caps": {"tools": True}}})
         self.start_app()
         self.submit(tasks[0], "home")
@@ -425,6 +514,10 @@ class RestartInBrowser(unittest.TestCase):
         deliver_503.set()
         self.assertTrue(wait_until(lambda: self.api("GET", path)["session"]["status"] in ("paused", "failed"), 20),
                         "模型返回 503 后任务没有停下")
+        reason = self.api("GET", path)["session"]["meta"]["reason"]
+        self.assertIn("HTTP 503", reason)
+        self.assertNotIn("无法处理的内容", reason)
+        self.assertNotIn("temporary model outage", reason)
         self.kill_app()
         online.set()
         previous_calls = len(service.chats())

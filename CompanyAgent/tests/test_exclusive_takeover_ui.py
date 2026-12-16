@@ -1,6 +1,8 @@
 """员工从实际网页面板发起接管，输入失败或窗口重新打开时保留原卡。"""
 import importlib.util
+import threading
 import unittest
+from unittest.mock import patch
 
 from agent import browser
 from helpers import ApiCase, wait_until
@@ -24,6 +26,19 @@ class ManualTakeover(ApiCase):
         path = "/api/sessions/" + sid
         manager = browser.get(self.e.rt)
         manager.open(sid, office.url("/table"))
+        # 固定住“接管已生效、旧模型线程还没退出”的窗口。此时普通发言必须可以排队。
+        entered, release = threading.Event(), threading.Event()
+        original = self.e.rt._end
+
+        def hold_exit(*args, **kwargs):
+            entered.set()
+            release.wait(25)
+            return original(*args, **kwargs)
+
+        delay = patch.object(self.e.rt, "_end", hold_exit)
+        delay.start()
+        self.addCleanup(delay.stop)
+        self.addCleanup(release.set)
         self.e.mock.script[:] = [{"content": "第一轮仍在运行", "delay": 30}, {"content": "继续核对原清单"}, {"content": "已整理"}]
         self.e.rt.send_message(sid, "核对办公清单")
         self.assertTrue(wait_until(lambda: self.e.mock.calls, 6))
@@ -43,12 +58,20 @@ class ManualTakeover(ApiCase):
             seq = take.value.json()["question_seq"]
             card = page.locator(".hc-card")
             card.get_by_text("你正在操作原网页", exact=True).wait_for()
+            self.assertTrue(entered.wait(5))
+            page.reload()
+            card.get_by_text("你正在操作原网页", exact=True).wait_for()
+            self.assertTrue(self.e.rt.is_stopping(sid))
 
             field = page.locator("#composer-input")
             field.fill("另整理一份")
+            self.assertTrue(page.locator("#composer-send").is_enabled(), "接管时普通发言应该排队")
             with page.expect_response(lambda r: r.url.endswith(path + "/message")) as queued:
                 field.press("Enter")
             self.assertTrue(queued.value.json()["queued"])
+            self.assertEqual(self.e.status(sid), "waiting_input")
+            self.assertEqual(len(self.e.mock.calls), 1)
+            release.set()
             self.assertEqual(page.locator("#composer-queue").get_by_role("button", name="现在就说").count(), 0)
             page.close()
 
@@ -56,6 +79,12 @@ class ManualTakeover(ApiCase):
             page.set_default_timeout(6000)
             page.goto(self.srv.url())
             home = page.locator("#home-input")
+            # 原网页的第一帧晚于任务卡到达，不能把放大的 1×1 占位图交给员工点击。
+            first_frame = []
+            def hold_frame(route):
+                first_frame.append(route)
+                page.evaluate("window.waitingForTestFrame = true")
+            page.route("**/api/browser/view?**", hold_frame, times=1)
             home.fill("/resume")
             home.press("Enter")
             card = page.locator(".hc-card")
@@ -65,8 +94,13 @@ class ManualTakeover(ApiCase):
             for message in ("继续", "我做完了，继续"):
                 field.fill(message)
                 field.press("Enter")
+            page.wait_for_function("window.waitingForTestFrame === true")
             self.assertEqual(self.e.events(sid, ("answer",)), [])
             self.assertEqual(len(self.e.mock.calls), 1)
+            self.assertEqual(len(first_frame), 1)
+            self.assertFalse(page.locator("#wp-img").is_visible())
+            self.assertTrue(page.locator(".wp-frame-wait").is_visible())
+            first_frame[0].continue_()
 
             # 把一次真实点击留在途，员工提前点交还。网站操作传送失败时应保留控制权。
             pending = []
@@ -78,6 +112,7 @@ class ManualTakeover(ApiCase):
             page.route("**/api/browser/input", hold_click)
             with page.expect_request(lambda r: r.url.endswith("/api/browser/input") and r.post_data_json.get("kind") == "click"):
                 page.locator("#wp-img").click(position={"x": 5, "y": 5})
+            self.assertFalse(page.locator(".wp-frame-wait").is_visible())
             done.click()
             self.assertEqual(len(pending), 1)
             pending[0].fulfill(status=409, content_type="application/json", body='{"error":"input failed"}')
@@ -96,9 +131,16 @@ class ManualTakeover(ApiCase):
             dialog.get_by_text("确认保存清单？", exact=True).wait_for()
             page.locator("#toasts").get_by_text("请先处理网页弹框，再点「我做完了，继续」。", exact=True).wait_for()
             self.assertEqual(self.e.events(sid, ("answer",)), [])
+            # 定时查询标题可能比弹框事件晚返回。刷新页面信息不应移除员工正要按的按钮。
+            confirm = dialog.get_by_role("button", name="确定", exact=True).element_handle()
+            manager._publish(sid, {"open": True, "title": "办公清单", "url": office.url("/table")}, "清单信息已更新")
+            page.locator("#toasts").get_by_text("清单信息已更新", exact=True).wait_for()
+            self.assertTrue(confirm.evaluate("e => e.isConnected"), "普通网页状态刷新移除了待答复的弹框")
             page.route("**/api/browser/dialog", lambda route: route.fulfill(
                 status=200, content_type="application/json", body='{"ok":false}'), times=1)
-            dialog.get_by_role("button", name="确定", exact=True).click()
+            with page.expect_request("**/api/browser/dialog") as attempt:
+                dialog.get_by_role("button", name="确定", exact=True).click()
+            self.assertEqual(attempt.value.post_data_json.get("dialog_id"), manager.view_state(sid)["dialog"]["dialog_id"])
             page.locator("#toasts").get_by_text("网页未收到这次弹框答复，请核对后重试。", exact=True).wait_for()
             dialog.get_by_role("button", name="确定", exact=True).click()
             dialog.wait_for(state="hidden")

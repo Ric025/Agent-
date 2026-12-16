@@ -4,7 +4,7 @@
 「资料不外传」开着时只能连公司里面的地址；存密码的地方不能读。脚本新建的文件登记成成品，下次还能接着改。"""
 from __future__ import annotations
 import json, os, subprocess, sys
-from . import tool, S, ToolError
+from . import tool, S, I, O, ToolError
 from .. import policy
 
 GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scriptguard", "run.py")
@@ -13,12 +13,29 @@ PUBLISH_MAX = 20            # 一次脚本最多登记这么多个新文件
 
 
 def own_files(ctx):
-    """助手自己做出来的文件（成品登记里有的）：脚本可以接着改。"""
+    """只把核验过的最新成品交给护栏。脚本动手时还要按摘要复核一次。"""
+    from .fs import verified_hash
     try:
-        rows = ctx.store.q("SELECT DISTINCT path FROM artifacts WHERE workspace_id=?", (ctx.ws["id"],))
+        rows = ctx.store.q("SELECT path,version,hash,size FROM artifacts WHERE workspace_id=? "
+                           "ORDER BY version DESC, created DESC, rowid DESC", (ctx.ws["id"],))
     except Exception:
-        return []
-    return [os.path.join(ctx.root, r["path"]) for r in rows]
+        return {}
+    own, seen = {}, set()
+    for row in rows:
+        rel = row["path"]
+        if rel in seen:
+            continue
+        seen.add(rel)        # 这一版核验失败也不能退回去认更老的同名成品
+        try:
+            path = policy.resolve(ctx.root, rel, write=True)
+            if policy.relpath(ctx.root, path) != rel:
+                continue     # 原路径后来变成了指向别的文件的链接
+            digest = verified_hash(path, row)
+            if digest:
+                own[path] = digest
+        except Exception:
+            continue
+    return own
 
 
 def guard_rules(ctx, scratch, report):
@@ -48,30 +65,34 @@ def guard_on(ctx):
 
 
 def register_outputs(ctx, done):
-    """脚本新建的、在工作区里的文件登记成成品（界面上看得到，下次脚本也能接着改）。返回这些文件的相对路径。"""
+    """只登记护栏实际观察到写入且摘要仍相符的文件。不能扫描整个目录来推测哪些改动来自脚本。"""
     from .fs import publish
     out = []
     root = os.path.normcase(os.path.realpath(ctx.root))
-    for p in done.get("created") or []:
+    for p, digest in (done.get("written") or {}).items():
         if len(out) >= PUBLISH_MAX:
             break
         try:
             real = os.path.normcase(os.path.realpath(p))
-            if not os.path.isfile(real) or os.path.commonpath([root, real]) != root:
+            if real != p or not digest or os.path.commonpath([root, real]) != root:
                 continue
             rel = os.path.relpath(real, root)
             if any(part.startswith(".") or part == "__pycache__" for part in rel.split(os.sep)):
                 continue                    # .agent 里的暂存、隐藏文件不算成品
-            publish(ctx, os.path.join(ctx.root, rel), "脚本生成")
+            publish(ctx, os.path.join(ctx.root, rel), "脚本生成", expected_hash=digest)
             out.append(rel.replace(os.sep, "/"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, ToolError):
             continue
     return out
 
 
 @tool("run_python", "运行一段 Python 做计算或数据分析（当前目录是工作区根目录，可用 pandas/openpyxl）。结果用 print 输出",
-      {"code": S("Python 代码")}, risk="exec")
+      {"code": S("Python 代码")}, risk="exec",
+      output=O({"exit_code": I(""), "stdout": S(""), "stderr": S("")}))
 def run_python(ctx, code):
+    from .. import cancellation
+    if cancellation.stopped(ctx):
+        raise ToolError("计算已中断，未启动脚本。")
     scratch = os.path.join(ctx.root, policy.INTERNAL_DIR, "scratch", ctx.sid)
     os.makedirs(scratch, exist_ok=True)
     n = len([f for f in os.listdir(scratch) if f.endswith(".py")])
@@ -87,13 +108,25 @@ def run_python(ctx, code):
         with open(rules, "w", encoding="utf-8") as f:
             json.dump(guard_rules(ctx, scratch, report), f, ensure_ascii=False)
         cmd = [sys.executable, "-X", "utf8", GUARD, rules, script]
+    if cancellation.stopped(ctx):
+        raise ToolError("计算已中断，未启动脚本。")
+    p = subprocess.Popen(cmd, cwd=ctx.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, **cancellation.child_options())
     try:
-        p = subprocess.run(cmd, cwd=ctx.root, env=env, capture_output=True, timeout=120,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        raise ToolError("运行超过 120 秒，已终止")
-    out = p.stdout.decode("utf-8", "replace")
-    err = p.stderr.decode("utf-8", "replace")
+        output, errors = cancellation.communicate(p, None, 120, lambda: cancellation.stopped(ctx))
+    except (cancellation.Cancelled, subprocess.TimeoutExpired) as exc:
+        cancellation.kill_child(p)
+        try:
+            p.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        why = "计算已中断" if isinstance(exc, cancellation.Cancelled) else "运行超过 120 秒"
+        raise ToolError(why + "，已停止本次脚本。已写入的文件可能不完整，请核对后再决定是否重做。") from None
+    finally:
+        if p.poll() is None:
+            cancellation.kill_child(p)
+    out = output.decode("utf-8", "replace")
+    err = errors.decode("utf-8", "replace")
     res = {"exit_code": p.returncode, "stdout": out[-4000:], "stderr": err[-1500:]}
     if report and os.path.isfile(report):
         try:

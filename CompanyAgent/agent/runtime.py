@@ -18,9 +18,13 @@ class Live(Counters):
         self.kick = False         # 线程在跑时又有新情况（新消息、继续）：结束前要再看一眼账本
         self.pause = False
         self.cancel = False
-        self.llm_cancel = None    # 当前模型调用的取消事件
+        self.llm_cancel = None    # 主模型或整理调用的取消事件
+        self.sub_cancels = set()  # 同一主会话可能有多个子模型请求
+        self.tool_cancels = set()  # 连接器的请求独立取消，不能断掉其他会话的共享客户端
         self.llm = None           # 一个任务用一个模型客户端，粘在同一个端点上
         self.compacting = False   # 正在后台手动整理（docs/指令和主题.md 1.3）
+        self.compact_since = None
+        self.auto_compact_since = None
         self.start_after = False  # 整理期间来了新消息或"继续"：整理完再启动
         self.compact_req = None   # 运行中用户要求整理（版本 26）：{"focus", "before", "t0"}；内核在下一次问模型之前动手
         self.toolset = None       # 正在跑的那次运行带了哪些工具组（agent/toolsets.py），/状态 用
@@ -28,15 +32,44 @@ class Live(Counters):
         self.restart_after_handback = False
 
 
-class SubProgress:
-    """同时跑的几个子代理做到哪了：推给界面一句话（tool_progress，不落账），显示在"派助手去调查"那一步上。"""
+    def register_model(self, event, sub):
+        if sub:
+            self.sub_cancels.add(event)
+        else:
+            self.llm_cancel = event
 
-    def __init__(self, rt, sid, call_id, total):
+    def unregister_model(self, event):
+        self.sub_cancels.discard(event)
+        if self.llm_cancel is event:
+            self.llm_cancel = None
+
+    def interrupt_models(self):
+        """持有 Runtime.cv 时调用。不能让最后注册的请求覆盖其余子代理。"""
+        if self.llm_cancel is not None:
+            self.llm_cancel.set()
+        for event in self.sub_cancels:
+            event.set()
+        for event in self.tool_cancels:
+            event.set()
+
+
+class SubProgress:
+    """推送子任务进度。自动拆分的任务在每组结束后存一次，重连可见。"""
+
+    def __init__(self, rt, sid, call_id, total, automatic=False):
         self.rt, self.sid, self.call_id, self.total = rt, sid, call_id, total
+        self.automatic = automatic
         self.lock = threading.Lock()
         self.running, self.done, self.bad = set(), 0, 0
 
     def text(self):
+        if self.automatic:
+            bits = ["已完成 %d/%d 组" % (self.done, self.total)]
+            if self.running:
+                bits.append("%d 组在读" % len(self.running))
+            if self.bad:
+                bits.append("%d 组中断" % self.bad)
+            return "，".join(bits)
         bits = []
         if self.done:
             bits.append("%d 个做完" % self.done)
@@ -49,9 +82,9 @@ class SubProgress:
             bits.append("%d 个排着" % waiting)
         return "%d 个助手：%s" % (self.total, "，".join(bits))
 
-    def _push(self):
+    def _push(self, save=False):
         try:
-            self.rt.emit(self.sid, "tool_progress", {"call_id": self.call_id, "text": self.text()}, store=False)
+            self.rt.emit(self.sid, "tool_progress", {"call_id": self.call_id, "text": self.text()}, store=save)
         except Exception:
             pass
 
@@ -62,12 +95,14 @@ class SubProgress:
 
     def finished(self, i, status):
         with self.lock:
+            if i not in self.running:
+                return  # 还没领到的组没有执行，不计为中断
             self.running.discard(i)
             if status == "done":
                 self.done += 1
             else:
                 self.bad += 1
-            self._push()
+            self._push(save=self.automatic)
 
 
 class Busy(Exception):
@@ -134,6 +169,8 @@ class Runtime:
         self.handoff_epoch = new_id("boot_")
         self._subs = []
         self._sub_lock = threading.Lock()
+        # 事件只做失效通知，前端重新读取生效值，不广播配置内容或密钥。
+        cfg.on_change = lambda: self.emit(None, "settings_changed", {}, store=False)
         self._mcp = {}
         self._mcp_lock = threading.Lock()
         # 模型能力和功能开关（docs/操控电脑.md 第 1、7 节）；浏览器（第 2 节）用到时才启动
@@ -239,9 +276,25 @@ class Runtime:
             except Exception:
                 traceback.print_exc()
         self._push(ev)
+        if ev["type"] == "assistant_message" and (ev["payload"] or {}).get("page_note"):
+            from . import scanread
+            try:
+                scanread.publish(self, ev)
+            except Exception:
+                traceback.print_exc()      # 进度推送失败不能重跑已经提交的翻页
         if ev["type"] == "assistant_message" and not (ev["payload"] or {}).get("tool_calls"):
-            from . import grounding
+            from . import filecontext, grounding
             grounding.after_answer(self, ev)
+            if ev["payload"].get("goal_warning"):
+                self.emit(ev["session_id"], "notice", {"text": ev["payload"]["goal_warning"],
+                          "goal_incomplete": True, "msg_seq": ev["seq"]})
+            try:
+                note = ev["payload"].get("file_warning") or filecontext.coverage_notice(
+                    self.store, ev["session_id"], ev["seq"], ev["payload"].get("content") or "")
+                if note:
+                    self.emit(ev["session_id"], "notice", {"text": note, "file_coverage": True, "msg_seq": ev["seq"]})
+            except Exception:
+                traceback.print_exc()      # 和数字核对一样，不影响回答与排队
         return ev
 
     def _push(self, ev):
@@ -276,6 +329,20 @@ class Runtime:
             if q in self._subs:
                 self._subs.remove(q)
 
+    def _verification_gap(self, sid):
+        """只带出本轮的核对状态，后台通知和任务列表均不需要读取文件名、正文或旧轮次。"""
+        row = self.store.one(
+            "SELECT MAX(json_extract(payload,'$.file_coverage')) AS file_gap, "
+            "MAX(json_extract(payload,'$.goal_incomplete')) AS goal_gap FROM events "
+            "WHERE session_id=? AND type='notice' AND seq>COALESCE(("
+            "SELECT seq FROM events WHERE session_id=? AND type='user_message' ORDER BY seq DESC LIMIT 1),0)",
+            (sid, sid))
+        if row and row["file_gap"]:
+            return "file"
+        if row and row["goal_gap"]:
+            return "goal"
+        return None
+
     def set_status(self, sid, status, reason=None):
         with self.cv:
             s = self.store.session(sid)
@@ -284,7 +351,12 @@ class Runtime:
             meta = s["meta"]
             if meta.get("handoff_seq") and status != "waiting_input":
                 return
-            changed = s["status"] != status or meta.get("reason") != reason
+            # done 只表示运行已结束，保持原有出队逻辑；核对有缺口时不能通知“做完了”。
+            gap = self._verification_gap(sid) if status == "done" and s["kind"] == "task" else None
+            old_gap = meta.pop("verification_gap", None)
+            if gap:
+                meta["verification_gap"] = gap
+            changed = s["status"] != status or meta.get("reason") != reason or old_gap != gap
             if reason:
                 meta["reason"] = reason
             else:
@@ -292,6 +364,8 @@ class Runtime:
             self.store.set_session(sid, status=status, meta=meta)
             if changed:
                 p = {"status": status}
+                if gap:
+                    p["verification_gap"] = gap
                 if reason:
                     p["reason"] = reason
                 self.emit(sid, "status", p)
@@ -369,6 +443,12 @@ class Runtime:
             if lv.kick and not self.closing:
                 lv.kick = False
                 return False
+            # 已经算出了结束状态、尚未落账时也可能收到停止。此时不允许触发自动出队。
+            if lv.cancel and status != "cancelled":
+                cancel_pending(self, sid)
+                status, reason = "cancelled", None
+            elif lv.pause and status != "cancelled":
+                status, reason = "paused", "用户暂停"
             self.set_status(sid, status, reason)
             lv.alive = False
             lv.llm_cancel = None
@@ -421,6 +501,28 @@ class Runtime:
     def handoff_seq(self, sid):
         session = self.store.session(sid)
         return (session or {}).get("meta", {}).get("handoff_seq")
+
+    def archive_session(self, sid, archived):
+        """只改本地会话的显示分类。待办、独占或有排队消息的任务必须保持可见。"""
+        with self.cv, self.store.tx():
+            s = self.store.session(sid)
+            if not s:
+                raise KeyError("没有这个任务")
+            if s["kind"] != "task" or type(archived) is not bool:
+                raise ValueError("只能设置主对话的归档状态。")
+            meta = s["meta"]
+            live = self.lives.get(sid)
+            if archived and (s["status"] not in ("done", "cancelled") or meta.get("handoff_seq")
+                             or live and (live.alive or live.compacting) or self.mq.count(sid)
+                             or self.store.actions(sid, states=("awaiting",))):
+                raise Busy("这段对话还有任务或排队消息。处理完后再归档。")
+            if bool(meta.get("archived")) != archived:
+                if archived:
+                    meta["archived"] = True
+                else:
+                    meta.pop("archived", None)
+                self.store.set_session(sid, meta=meta)
+            return self.store.session(sid)
 
     def update_session_meta(self, sid, **changes):
         """在当前任务状态上修改指定字段，保留期间发生的接手或交还。"""
@@ -491,8 +593,7 @@ class Runtime:
                 m.release_handoff(sid, token)
                 raise
             lv.pause = True
-            if lv.llm_cancel is not None:
-                lv.llm_cancel.set()
+            lv.interrupt_models()
             self.cv.notify_all()
             return q["seq"]
 
@@ -512,11 +613,12 @@ class Runtime:
         hook_ctx = self.hooks.user_message(sid, text, files, images)
         self._deliver(sid, text, images, files, skill, depth, hook_ctx)
 
-    def submit(self, sid, text, images=None, files=None, skill=None, depth=None):
+    def submit(self, sid, text, images=None, files=None, skill=None, depth=None, *, with_turn=False):
         """界面发来的一句话（docs/进度和排队.md）。和 send_message 的区别：这一轮还没做完（在跑，或者停在等批准）、
         或者前面还有排着的，就先排队，不打断正在做的这一轮，之后按发的顺序一句一句处理。
         正在等用户回答的提问：这句话就是回答，直接交过去。
-        返回 {"queued": False}，或 {"queued": True, "id": 排队的编号, "position": 排第几}。"""
+        返回 {"queued": False}，或 {"queued": True, "id": 排队的编号, "position": 排第几}。
+        HTTP 入口可在同一次加锁内取到实际交付的轮次，避免稍后查询时已经换成另一条消息。"""
         from .loop import open_question as _open
         files = [f for f in (files or []) if isinstance(f, str) and f]
         skill = skill if isinstance(skill, str) and skill else None
@@ -535,6 +637,10 @@ class Runtime:
                     return {"queued": False}
                 qid = self.mq.add(sid, text, images, files, skill, depth, hook_ctx)
                 return {"queued": True, "id": qid, "position": self.mq.count(sid)}
+            if self.is_stopping(sid):
+                # 其他窗口的发言可能比暂停稍晚到达。即使设置成“打断”也不能覆盖正在退出的工作。
+                qid = self.mq.add(sid, text, images, files, skill, depth, hook_ctx)
+                return {"queued": True, "id": qid, "position": self.mq.count(sid)}
             # 版本 26：正在整理上下文时来的话和"这一轮还在做"一样先排着，整理完再发（Codex 也是压完再发）
             busy = self.mq.busy(sid, s, lv) or lv.compacting
             if self.mq.mode() == "interrupt":
@@ -547,6 +653,8 @@ class Runtime:
                     self.mq.flush(sid)          # 上一轮没在做：从排在最前面的那条开始
                 return {"queued": True, "id": qid, "position": n}
             self._deliver(sid, text, images, files, skill, depth, hook_ctx)
+            if with_turn:
+                return {"queued": False, "turn_seq": self._control_turn(sid)}
             return {"queued": False}
 
     def answer_handoff(self, sid, question_seq, call_id, text, epoch=None):
@@ -651,6 +759,10 @@ class Runtime:
                 if not queue_id and (images or files or skill or text.strip() not in ("继续", HANDOFF_DONE, HANDOFF_GIVEUP)):
                     self.mq.add(sid, text, images, files, skill, depth, hook_ctx)
                 return
+            if self.is_stopping(sid):
+                if not queue_id:
+                    self.mq.add(sid, text, images, files, skill, depth, hook_ctx)
+                return
             q = open_question(self.store.events(sid))
             interrupt = not q and lv.alive and s["status"] in ("running", "waiting_approval")
             if q:
@@ -691,6 +803,9 @@ class Runtime:
                         self.store.set_action(a["id"], "voided")
                         self.store.audit(sid, a, "作废", "用户更改了要求")
                 fields = {}
+                # 员工在归档对话中发了新消息。与新消息一起提交，不留不可见的活动任务。
+                if s["meta"].pop("archived", False):
+                    fields["meta"] = s["meta"]
                 if not q and "manual_handoff_note" in s["meta"]:
                     s["meta"].pop("manual_handoff_note")
                     fields["meta"] = s["meta"]
@@ -713,19 +828,29 @@ class Runtime:
             if lv.alive and (q or interrupt):
                 if interrupt:
                     lv.reset()
-                    if lv.llm_cancel is not None:
-                        lv.llm_cancel.set()
+                    lv.interrupt_models()
                 lv.kick = True
                 self.cv.notify_all()
             else:
                 self._start(sid)
 
-    def control(self, sid, op):
+    def _control_turn(self, sid):
+        # 新发言和暂停结算各形成一个边界。队列、进度、审批事件不能让停止键失效。
+        row = self.store.one(
+            "SELECT seq FROM events WHERE session_id=? AND (type='user_message' OR "
+            "(type='status' AND json_extract(payload,'$.status') IN ('paused','cancelled','failed'))) "
+            "ORDER BY seq DESC LIMIT 1", (sid,))
+        return row["seq"] if row else None
+
+    def control(self, sid, op, *, expected_turn=None):
         with self.cv:
             s = self.store.session(sid)
             if not s:
                 raise KeyError("没有这个任务")
             lv = self._live(sid)
+            if op in ("pause", "cancel") and expected_turn is not None:
+                if self._control_turn(sid) != expected_turn:
+                    raise Busy("这次操作属于之前的任务进度。请查看最新状态后再操作。")
             held = s["meta"].get("handoff_seq")
             if held:
                 if op in ("pause", "resume"):
@@ -742,6 +867,9 @@ class Runtime:
                         m.release_handoff(sid, token)
                     self.finish_handoff(sid, held)
                     lv.restart_after_handback = False
+            if op in ("pause", "cancel"):
+                # 交还网页和旧线程退出之间收到新的停止，不能再按交还时的意图启动。
+                lv.restart_after_handback = False
             if op in ("pause", "cancel") and lv.compact_req is not None and not lv.compact_req.get("begun"):
                 lv.compact_req = None       # 排着还没动手的整理请求：跟着这次停止一起作废
                 self.emit(sid, "compact", {"state": "cancelled"}, store=False)
@@ -749,8 +877,7 @@ class Runtime:
                 # 版本 26：整理中点了停止——停掉这次整理（账本没动）；对话本身没在跑，状态不改
                 queued_start = lv.start_after
                 lv.start_after = False
-                if lv.llm_cancel is not None:
-                    lv.llm_cancel.set()
+                lv.interrupt_models()
                 if not queued_start:
                     return
             if op in ("pause", "cancel") and lv.start_after and not lv.alive:
@@ -758,21 +885,23 @@ class Runtime:
             if op == "pause":
                 if lv.alive:
                     lv.pause = True
-                    if lv.llm_cancel is not None:
-                        lv.llm_cancel.set()
+                    lv.interrupt_models()
                     self.cv.notify_all()
-                elif s["status"] in ("running", "waiting_approval", "waiting_input"):
+                elif (s["status"] in ("running", "waiting_approval", "waiting_input")
+                      or (s["status"] == "done" and self.mq.count(sid))):
+                    # 一轮已结束，队列线程尚未交出下一条。flush(auto=True) 会复核这个状态。
                     self.set_status(sid, "paused", "用户暂停")
             elif op == "cancel":
                 if lv.alive:
                     lv.cancel = True
-                    if lv.llm_cancel is not None:
-                        lv.llm_cancel.set()
+                    lv.interrupt_models()
                     self.cv.notify_all()
                 else:
                     cancel_pending(self, sid)
                     self.set_status(sid, "cancelled")
             elif op == "resume":
+                if lv.alive and (lv.pause or lv.cancel):
+                    raise Busy("还在停止，请等当前操作退出后再继续。")
                 if s["status"] in ("done", "idle") and self.mq.count(sid):
                     self.mq.flush(sid)
                 elif s["status"] in ("paused", "failed") or lv.pause:
@@ -780,7 +909,39 @@ class Runtime:
             else:
                 raise ValueError("不认识的操作：%s" % op)
 
+    def is_stopping(self, sid):
+        """当前进程仍有未退场的操作。刷新任务页不能把旧的停止指令当作实时状态。"""
+        with self.cv:
+            lv = self.lives.get(sid)
+            return bool(lv and ((lv.alive and (lv.pause or lv.cancel))
+                        or (lv.compacting and lv.llm_cancel and lv.llm_cancel.is_set())))
+
+    def control_progress(self, sid):
+        """方块只表示停止请求。同步返回进程是否真正退场，不依赖浏览器的事件流。"""
+        with self.cv:
+            s = self.store.session(sid)
+            if not s:
+                raise KeyError("没有这个任务")
+            return {"status": s["status"], "stopping": self.is_stopping(sid), "turn_seq": self._control_turn(sid)}
+
     # ---------------- 手动整理（/整理、/compact） ----------------
+    def automatic_compact_progress(self, sid, running):
+        with self.cv:
+            lv = self._live(sid)
+            lv.auto_compact_since = time.time() if running else None
+            self.emit(sid, "compact", {"automatic": True, "state": "started" if running else "done"}, store=False)
+
+    def compact_progress(self, sid):
+        """刷新或切回任务卡时补发计时起点。只看本进程的实际工作，不从旧事件猜。"""
+        with self.cv:
+            lv = self.lives.get(sid)
+            if lv is None:
+                return {}
+            request = lv.compact_req or {}
+            return {"auto_since": lv.auto_compact_since,
+                    "manual_since": request.get("t0") if request.get("begun") else lv.compact_since,
+                    "queued": bool(request and not request.get("begun"))}
+
     def compact(self, sid, focus=None):
         """用户手动整理上下文（docs/指令和主题.md 1.3；版本 26 照 Codex 的 /compact 改过）。
         对话空闲：整段压成"摘要 + 最近的用户原话"，在后台线程里做，立即返回 {"ok": True, "started": True}。
@@ -797,6 +958,8 @@ class Runtime:
             if not s:
                 raise KeyError("没有这个任务")
             lv = self._live(sid)
+            if self.is_stopping(sid):
+                raise Busy("正在停止，请等待当前操作退出后再整理。")
             if lv.compacting or lv.compact_req is not None:
                 raise Busy("正在整理，请稍等")
             if s["meta"].get("handoff_seq"):
@@ -823,6 +986,7 @@ class Runtime:
 
     def _compact_start(self, sid, lv, focus, before=None):
         """起后台线程整理（调用方拿着 cv，并已确认对话空闲、有东西可压）。起不来时返回原因。"""
+        from .cancellation import ModelCancel
         if self.lg is not None:
             why = self.lg.cannot_reset()
             if why:
@@ -830,12 +994,16 @@ class Runtime:
         if self.closing:
             return "程序正在关闭"
         lv.compacting, lv.start_after = True, False
+        lv.compact_since = time.time()
         p = {"state": "started"}
         if focus:
             p["focus"] = focus
         self.emit(sid, "compact", p, store=False)
-        req = {"focus": focus, "before": before if before is not None else self._usage_now(sid), "t0": time.time()}
-        t = threading.Thread(target=self._compact_run, args=(sid, lv, req), name="compact-" + sid, daemon=True)
+        req = {"focus": focus, "before": before if before is not None else self._usage_now(sid), "t0": lv.compact_since}
+        # cv 内先登记再启动，避免刚点停止，线程还没来得及登记，停止信号被漏掉。
+        ev = ModelCancel()
+        lv.register_model(ev, False)
+        t = threading.Thread(target=self._compact_run, args=(sid, lv, req, ev), name="compact-" + sid, daemon=True)
         t.start()
         return None
 
@@ -911,14 +1079,13 @@ class Runtime:
             lv.llm = self.llm_factory()
         return lv.llm
 
-    def _compact_run(self, sid, lv, req):
+    def _compact_run(self, sid, lv, req, ev):
         from . import context
         from .llm import Cancelled
-        ev = threading.Event()
         result = {"state": "done", "compacted": False}
         try:
-            with self.cv:
-                lv.llm_cancel = ev
+            if ev.is_set():
+                raise Cancelled()
             llm = self._compact_llm(lv)
             budget = max(4000, self.context_usage(sid, tools=False)["limit"])
             text = context.compress(self, sid, llm, budget, cancel=ev, focus=req.get("focus"), force=True)
@@ -933,9 +1100,9 @@ class Runtime:
             traceback.print_exc()
             result = {"state": "failed", "error": "整理失败：%s" % e}
         with self.cv:
-            if lv.llm_cancel is ev:
-                lv.llm_cancel = None
+            lv.unregister_model(ev)
             lv.compacting = False
+            lv.compact_since = None
             again = lv.start_after and not self.closing
             lv.start_after = False
             self.cv.notify_all()
@@ -944,13 +1111,20 @@ class Runtime:
                 self.emit(sid, "compact", result, store=result.get("state") != "cancelled")
             except Exception:
                 pass
-        if again:
-            self._start(sid)
-        elif not self.closing:
-            try:
-                self.mq.flush(sid)          # 整理期间排着的话：现在发第一句（后面的照常一句一句接着发）
-            except Exception:
-                traceback.print_exc()
+        # 通知界面和启动下一轮之间，方块可能已经把对话停住。只根据加锁后的当前状态决定。
+        with self.cv:
+            if self.closing or ev.is_set() or lv.alive or lv.compacting:
+                return
+            session = self.store.session(sid)
+            if not session or session["meta"].get("handoff_seq"):
+                return
+            if again and session["status"] == "running":
+                self._start(sid)
+            elif session["status"] in ("done", "idle"):
+                try:
+                    self.mq.flush(sid)
+                except Exception:
+                    traceback.print_exc()
 
     # ---------------- 状态（/状态） ----------------
     def _status_tools(self, ws, sid):
@@ -977,7 +1151,7 @@ class Runtime:
                 continue
             out.append(t)
         if modes.mcp_allowed(mode):
-            out += self._started_mcp_tools()
+            out += toolreg.allowed_connectors(self.store, self._started_mcp_tools())
         return out, mode
 
     def _started_mcp_tools(self):
@@ -1015,7 +1189,7 @@ class Runtime:
         tools, mode = self._status_tool_objs(ws or {}, sid)
         return toolsets.Toolset(self, sid, mode, tools)
 
-    def context_usage(self, sid, tools=True):
+    def context_usage(self, sid, tools=True, *, since=0):
         """估算下一次请求大概会发多少 token：系统提示 + 工具定义 + 账本投影出的对话（从最后一条摘要开始）。
         limit 是输入预算（上下文窗口 - 最大输出 - 1024），超过它就会自动压缩。"""
         from . import context
@@ -1031,15 +1205,19 @@ class Runtime:
                 used += context.estimate_tools(self._status_tools(ws, sid))
                 if self.lg is not None:
                     used += 400       # 新内核的 write_todos（和 lg/kernel.py 的 fixed_tokens 一致）
-        used += context.estimate(context.project(self.store.events(sid)))
+        ep = self.caps.front()
+        messages = context.project(self.store.events(sid, since=since, types=(*context.CHAT_TYPES, "summary")))
+        used += context.estimate(messages, ep)
+        if tools:
+            used = max(used, context.reported_floor(self.store, sid, ep, messages))
         return {"used": int(used), "limit": limit}
 
-    def window_info(self):
+    def window_info(self, ep=None):
         """现在按多大的上下文窗口算，以及来源（config / clamped / detected / error / default）。看的是排在最前面、活着的模型。"""
         try:
             from . import capability
             caps = capability.get(self)
-            ep = caps.front()
+            ep = ep if isinstance(ep, dict) else caps.front()
             if ep is not None:
                 p = caps.context_plan(ep)
                 # 版本 34：full 是模型本身的大小（自动认出来的太大时封了顶，capped），max_output 是一次最多让它写多少
@@ -1048,6 +1226,12 @@ class Runtime:
         except Exception:
             pass
         return {"size": int(self.cfg.get("model", "context_window", default=32768) or 32768), "source": "default", "margin": 0.0}
+
+    def route_info(self, ep):
+        """只保留本次选中的服务显示名、请求模型 ID 和当时估计的窗口，不持久化密钥或地址。"""
+        if not isinstance(ep, dict) or not ep.get("model"):
+            return {}
+        return {"model": str(ep["model"]), "service": str(ep.get("name") or ""), "window": self.window_info(ep)}
 
     def session_status(self, sid):
         """GET /api/sessions/<id>/status 的内容（docs/指令和主题.md 1.3）。"""
@@ -1061,16 +1245,20 @@ class Runtime:
         idx = getattr(lv.llm, "idx", None) if lv is not None and lv.llm is not None and not self.mock else None
         if isinstance(idx, int) and 0 <= idx < len(eps):
             model = eps[idx].get("model") or model     # 过渡内核的客户端换过台：报它现在用的那个端点
-        endpoint = ""
+        endpoint, route = "", {}
         last = self.store.one("SELECT payload FROM events WHERE session_id=? AND type='assistant_message' "
                               "ORDER BY seq DESC LIMIT 1", (sid,))
         if last:
             try:
-                endpoint = (json.loads(last["payload"]) if isinstance(last["payload"], str) else last["payload"]).get("endpoint") or ""
+                payload = json.loads(last["payload"]) if isinstance(last["payload"], str) else last["payload"]
+                endpoint = payload.get("endpoint") or ""
+                route = payload.get("route") or {}
             except Exception:
                 endpoint = ""
         if self.mock:
             endpoint = endpoint or "mock"
+        elif route:
+            model, endpoint = route["model"], route.get("service") or ""
         else:
             hit = next((e for e in eps if endpoint and (e.get("name") == endpoint or e.get("base_url") == endpoint
                                                        or e.get("model") == endpoint)), None)
@@ -1088,13 +1276,15 @@ class Runtime:
         ws = self.store.workspace(s["workspace_id"])
         ts = self.status_toolset(sid, ws).status() if ws else None
         return {"model": model, "endpoint": endpoint, "kernel": self.kernel_name, "mode": s.get("mode") or "cariai",
+                **({"last_route": route} if route else {}),
                 "context": self.context_usage(sid),
                 "window": self.window_info(),         # 版本 22：按多大的上下文窗口算、这个数哪来的
                 "toolset": ts,
                 "browser": bmod.get(self).status(sid) if self.browser is not None else {"open": False},
                 "steps": int((steps or {}).get("n") or 0), "memory": mem,
                 # 用量（版本 21）：这个对话的，和今天全部对话的（从本机当天零点算起）
-                "usage": {"session": self.store.usage(sid=sid), "today": self.store.usage(since_ts=_midnight())},
+                "usage": {"session": self.store.usage(sid=sid), "children": self.store.usage(sid=sid, children_only=True),
+                          "today": self.store.usage(since_ts=_midnight())},
                 "approval_mode": self.cfg.get("approval_mode"),
                 "compacting": bool(lv is not None and lv.compacting),
                 "compact_queued": bool(lv is not None and lv.compact_req is not None)}
@@ -1126,22 +1316,82 @@ class Runtime:
         self.store.copy_events(sid, new["id"], cut["seq"], self.FORK_TYPES, self.FORK_VOID)
         return self.store.session(new["id"]), dict(cut["payload"] or {})
 
+    def set_tool_setting(self, tool, setting):
+        """禁用与撤回尚未执行的批准一起落盘。已经启动的动作仍走正常停止流程。"""
+        with self.cv:
+            events = []
+            with self.store.tx():
+                self.store.set_tool_setting(tool, setting)
+                if setting == "deny":
+                    for row in self.store.q("SELECT id FROM actions WHERE state IN ('awaiting','approved') "
+                                            "AND (tool=? OR (?='run_code' AND call_id GLOB 'ptc_*'))", (tool, tool)):
+                        a = self.store.action(row["id"])
+                        self.store.set_action(a["id"], "denied", {"by": "setting"})
+                        self.store.audit(a["session_id"], a, "已禁用", "未执行")
+                        events.append(self.store.add_event(a["session_id"], "approval_decided",
+                                      {"action_id": a["id"], "allow": False, "always": False, "by": "setting"}))
+            for event in events:
+                self._publish_stored(event)
+            self.cv.notify_all()
+
+    def action_disabled(self, a):
+        """两个内核在进入 running 前持有 cv 再查。重新启用工具也不能复活已撤销的批准。"""
+        with self.cv:
+            if self.store.one("SELECT 1 FROM actions WHERE id=? AND state='denied'", (a["id"],)):
+                return True
+            # 暂停或禁用时可能还没有生成下一个子动作。在真正执行前复核组合本身的权限。
+            nested = (a.get("call_id") or "").startswith("ptc_")
+            if (self.store.tool_setting(a["tool"]) != "deny"
+                    and not (nested and self.store.tool_setting("run_code") == "deny")):
+                return False
+            self.store.set_action(a["id"], "denied", {"by": "setting"})
+            self.store.audit(a["session_id"], a, "已禁用", "未执行")
+            return True
+
+    def start_tool_action(self, a, *, sub=False):
+        """与暂停、禁用和批准方式变更共用临界区。自动放行不能冒充用户对这个动作的批准。"""
+        from . import policy
+        with self.cv, self.cfg.sync_lock:
+            if self.action_disabled(a):
+                return "deny"
+            decide = policy.sub_decide if sub else policy.decide
+            current = decide(a["risk"], self.cfg.get("approval_mode") or "auto", self.store.tool_setting(a["tool"]))
+            if current != "allow" and not self.store.one(
+                    "SELECT 1 FROM events WHERE session_id=? AND type='approval_decided' "
+                    "AND json_extract(payload,'$.action_id')=? AND json_extract(payload,'$.allow')=1 LIMIT 1",
+                    (a["session_id"], a["id"])):
+                self.store.set_action(a["id"], "voided")
+                self.store.audit(a["session_id"], a, "作废", "执行前批准方式已变更")
+                return "ask"
+            self.store.set_action(a["id"], "running")
+            return "allow"
+
     def decide(self, action_id, allow, always=False):
         with self.cv:
             a = self.store.action(action_id)
             if not a:
                 raise KeyError("没有这个操作")
+            if allow and self.store.tool_setting(a["tool"]) == "deny":
+                if a["state"] == "awaiting":
+                    self.set_tool_setting(a["tool"], "deny")
+                raise ValueError("这个工具已禁用，旧的批准请求已失效。")
             if a["state"] != "awaiting":
                 raise ValueError("这个操作已经处理过了，或者已经失效")
-            self.emit(a["session_id"], "approval_decided", {"action_id": action_id, "allow": bool(allow), "always": bool(always)})
-            self.store.set_action(action_id, "approved" if allow else "denied")
+            with self.store.tx():
+                event = self.store.add_event(a["session_id"], "approval_decided",
+                                             {"action_id": action_id, "allow": bool(allow), "always": bool(always)})
+                self.store.set_action(action_id, "approved" if allow else "denied")
+            self._publish_stored(event)
             from . import policy
-            if allow and always and not policy.always_asks(a["risk"]):
+            if allow and always and not policy.always_asks(a["risk"]) and a["risk"] not in ("read_outside", "write_outside"):
                 if a["tool"].startswith("browser_") or a["tool"] == "web_fetch":
                     # 浏览器和读网页的"以后都允许"是允许这个网站（加进 browser.allowed_domains），不是让工具总是放行
                     self._allow_site(a)
                 else:
-                    self.store.set_tool_setting(a["tool"], "allow")
+                    # 卡片只授权当前这类读取，工作区外的读取仍按全局模式判断。
+                    scope = "allow_inside" if a["tool"] == "read_file" and a["risk"] == "read" else "allow"
+                    self.store.set_tool_setting(a["tool"], scope)
+                    self.emit(None, "settings_changed", {}, store=False)
             # 任务暂停时只记录决定，用户点"继续"才接着跑
             self.cv.notify_all()
 
@@ -1179,43 +1429,56 @@ class Runtime:
             raise stop
         return report
 
-    def _sub_one(self, ctx, task, llm):
-        """跑一个子代理。返回 (status, 结论或没得出结论的说明, 要往上抛的中断或 None)。"""
-        parent = ctx.sid
-        sub = self.store.add_session(ctx.ws["id"], "子任务：" + task.strip()[:20], kind="sub", parent_id=parent)
-        self.emit(sub["id"], "user_message", {"text": task})
-        self.set_status(sub["id"], "running")
+    def claim_child(self, ctx, index, task):
+        """与 control 共用一把锁。扇出里等候线程的组在停止后不得再创建子会话。"""
+        from . import delegation
+        with self.cv:
+            if self.closing:
+                return None, "shutdown"
+            lv = self._live(getattr(ctx.runner, "ctl", None) or ctx.sid)
+            if lv.cancel or lv.pause:
+                return None, "cancel" if lv.cancel else "pause"
+            sub = delegation.child(ctx, index, task)
+            if sub["status"] != "done":
+                self.set_status(sub["id"], "running")
+            return sub, None
+
+    def _sub_one(self, ctx, task, llm, index=0, prog=None):
+        """同一父动作重复进入时只跑未完成的子会话，原账本用于恢复步骤。"""
+        from . import delegation
+        sub, reason = self.claim_child(ctx, index, task)
+        if reason:
+            return "stopped", "", Shutdown() if reason == "shutdown" else Interrupt(reason)
+        if prog is not None:
+            prog.started(index)
+        sid = sub["id"]
+        if sub["status"] == "done":
+            return "done", delegation.last_report(self.store, sid), None
         try:
-            status = Runner(self, sub["id"], llm, sub=True, ctl=getattr(ctx.runner, "ctl", parent)).run()
+            status = Runner(self, sid, llm, sub=True, ctl=getattr(ctx.runner, "ctl", ctx.sid)).run()
+        except Shutdown as e:
+            return "stopped", "", e
         except Interrupt as e:
-            self.set_status(sub["id"], "cancelled" if e.kind != "pause" else "paused",
+            self.set_status(sid, "cancelled" if e.kind != "pause" else "paused",
                             {"pause": "用户暂停", "cancel": None, "stale": "主任务的要求已变更"}.get(e.kind))
             return "stopped", "", e
-        last = None
-        for e in reversed(self.store.events(sub["id"], types=("assistant_message",))):
-            last = e
-            break
-        content = (last["payload"].get("content") or "").strip() if last else ""
-        if status == "done" and content:
-            return "done", content, None
-        reason = (self.store.session(sub["id"])["meta"] or {}).get("reason") or status
-        return "failed", "子代理没有得出结论（%s）。%s" % (reason, ("它最后说：" + content) if content else ""), None
+        return delegation.outcome(self.store, sid, status)
 
     def run_subagents(self, ctx, tasks):
         """同时派几个只读子代理（版本 26）。返回 [{task, status: done / failed / stopped, report}]，顺序和 tasks 一样。
         主任务暂停、取消或改了要求：各个子代理自己会停，都停下后把那个中断往上抛。
         新内核用 LangGraph 的 Send 扇出；过渡内核用线程池。"""
         n = min(self.sub_limits()["max_parallel"], len(tasks))
-        prog = SubProgress(self, ctx.sid, ctx.call_id, len(tasks))
+        from . import delegation
+        prog = SubProgress(self, ctx.sid, ctx.call_id, len(tasks), automatic=bool(delegation.groups_for(ctx)))
         if self.lg is not None:
             return self.lg.run_subagents(ctx, tasks, n, prog)
         from concurrent.futures import ThreadPoolExecutor
         out, stops = [None] * len(tasks), []
 
         def one(i):
-            prog.started(i)
             try:
-                status, report, stop = self._sub_one(ctx, tasks[i], self.llm_factory())     # 一个子代理一个模型客户端
+                status, report, stop = self._sub_one(ctx, tasks[i], self.llm_factory(), i, prog)
             except Exception as e:
                 traceback.print_exc()
                 status, report, stop = "failed", "子代理出错了：%s" % e, None
@@ -1281,6 +1544,8 @@ class Runtime:
     def recover(self):
         """等待交还的任务保留原卡。其他中断任务留在暂停状态，等待员工继续。"""
         from . import browser
+        from .tools.office_checkpoint import cleanup_interrupted
+        cleanup_interrupted(self)
         rows = self.store.q("SELECT id, kind FROM sessions WHERE status IN ('running','waiting_approval','waiting_input')")
         for r in rows:
             with self.cv:
@@ -1303,7 +1568,7 @@ class Runtime:
                     self.finish_handoff(sid, s["meta"]["handoff_seq"], "程序重启，无法核实刚才交还的原任务网页。请重新核实当前进度。", "closed")
                 self.set_status(r["id"], "paused", "程序重启")
             if r["kind"] == "task":
-                self.emit(r["id"], "notice", {"text": "程序重新启动过，这个任务已暂停。已完成的步骤都在下面，点继续接着做。"})
+                self.emit(r["id"], "notice", {"text": "上次运行在程序退出时中断，已保留进度。"})
         return [r["id"] for r in rows]
 
     def wait_idle(self, sid, timeout=10):
@@ -1315,8 +1580,7 @@ class Runtime:
         with self.cv:
             self.closing = True
             for lv in self.lives.values():
-                if lv.llm_cancel is not None:
-                    lv.llm_cancel.set()
+                lv.interrupt_models()
             self.cv.notify_all()
             threads = [lv.thread for lv in self.lives.values() if lv.thread is not None]
         self.scheduler.stop.set()

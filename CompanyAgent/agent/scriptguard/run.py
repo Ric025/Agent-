@@ -7,7 +7,7 @@
 或者把改过的内容直接存回原文件。所以脚本里：
 
 1. 用户原有的文件改不了、删不了、挪不走。只能新建文件，或者改助手自己以前做出来的、这次脚本里新建的文件。
-   "原有的"= 脚本开始前就在，而且不在助手的成品登记里。临时目录、程序自己的数据目录、Python 自己的目录不管。
+   只有内容仍和助手最新一版一致的成品可以接着改，员工改过的也算原件。
 2. 不能启动别的程序（Office、WPS、浏览器、命令行……），不能引入操控窗口程序的库（win32com、xlwings、pyautogui……）。
    Python 自己（多进程）和几个只查系统信息的小命令除外。
 3. 「资料不外传」开着时，只能连公司里面的地址（agent/egress.py 说了算）。
@@ -18,7 +18,7 @@
 这里不同意就抛异常，那一步不会发生。钩子加上以后脚本自己去不掉。它防的是模型写脚本时不当心，不是防存心搞破坏的人。
 
 只用标准库；不引用 agent 包（脚本看不到程序自己的模块，也不会被它们重名的模块干扰）。"""
-import atexit, json, os, sys
+import atexit, hashlib, json, os, stat, sys, threading
 
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 BLOCKED_IMPORTS = {"win32com", "pythoncom", "comtypes", "xlwings", "pywinauto", "pyautogui", "appscript", "docx2pdf", "pynput",
@@ -60,10 +60,31 @@ def norm(path):
         return None
 
 
+def fingerprint(path):
+    """核对交给脚本的完整 SHA-256，文件读取失败或中途改变都算无法核验。"""
+    try:
+        before = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 16), b""):
+                h.update(block)
+        after = os.stat(path, follow_symlinks=False)
+        if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+                after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            return h.hexdigest()
+    except OSError:
+        pass
+    return None
+
+
 class Guard:
     def __init__(self, rules):
         self.root = norm(rules.get("root") or os.getcwd())
-        self.own = set(filter(None, (norm(p) for p in rules.get("own") or [])))
+        own = rules.get("own")
+        # 父进程传来的是真实路径。不能再跟随后来才出现的链接，把权限转给另一份文件。
+        self.own = {os.path.normcase(p): h for p, h in own.items() if h} if isinstance(own, dict) else {}
         import tempfile
         self.scratch = norm(rules["scratch"]) if rules.get("scratch") else None
         self.free = [d for d in (norm(p) for p in [tempfile.gettempdir(), sys.prefix, sys.base_prefix, sys.exec_prefix] if p) if d]
@@ -72,7 +93,7 @@ class Guard:
         self.secret_names = {str(n).lower() for n in rules.get("secret_names") or []}
         self.ok_ips = set()
         self.home = norm(os.path.expanduser("~"))
-        self.created, self.blocked = [], []
+        self.written, self.blocked = {}, []
         self.passed = 0                 # subprocess 那一关放行了、还没真正起进程的次数（见 on_create_process）
         self.made = set()
         self.inside_only = bool(rules.get("inside_only"))
@@ -87,7 +108,7 @@ class Guard:
         self.python = {os.path.basename(norm(p) or "").rsplit(".", 1)[0] for p in (sys.executable, getattr(sys, "_base_executable", ""))
                        if p} | {"python", "python3", "pythonw"}
         self.done = rules.get("report")
-        self.busy = False
+        self.local = threading.local()
 
     # ---- 文件 ----
     def under(self, p, base):
@@ -96,11 +117,11 @@ class Guard:
     def free_place(self, p):
         """不用管的地方：临时目录、程序自己的数据、Python 自己的目录、各种缓存和设置目录。"""
         parts = p.split(os.sep)
-        if "__pycache__" in parts:
-            return True
         if self.root and self.under(p, self.root):
             # 工作区里的都算数（哪怕工作区本身放在临时目录里），只有脚本自己的暂存目录除外
             return bool(self.scratch and self.under(p, self.scratch))
+        if "__pycache__" in parts:
+            return True
         if any(self.under(p, d) for d in self.free):
             return True
         if self.home and self.under(p, self.home):
@@ -114,14 +135,28 @@ class Guard:
         p = norm(path)
         if p is None:
             return None
-        if not os.path.lexists(p):
-            if p not in self.made:
-                self.made.add(p)
-                self.created.append(p)
+        if p in self.made or self.free_place(p):
             return None
-        if p in self.made or p in self.own or os.path.isdir(p) or self.free_place(p):
+        try:
+            st = os.stat(p, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return p
+        if stat.S_ISDIR(st.st_mode) or (p in self.own and fingerprint(p) == self.own[p]):
             return None
         return p
+
+    def writing(self, p):
+        if p and p not in self.made and self.root and self.under(p, self.root) and not self.free_place(p):
+            self.made.add(p)
+            self.written[p] = None
+
+    def forget(self, p):
+        """删掉、移走后，后来放到原路径的文件没有继承这次脚本的权限。"""
+        self.made.discard(p)
+        self.written.pop(p, None)
+        self.own.pop(p, None)
 
     def refuse(self, kind, path, verb):
         stem, ext = os.path.splitext(os.path.basename(path))
@@ -145,23 +180,34 @@ class Guard:
             p = self.original(path)
             if p:
                 self.refuse("write", p, "改")
+            p = norm(path)
+            if not p:
+                return
+            # 审计事件在真正打开文件之前。r+ 打不开的缺失文件、x 模式下已有的文件都不是脚本输出。
+            if os.path.lexists(p):
+                if (flags or 0) & os.O_EXCL:
+                    return
+            elif not (flags or 0) & os.O_CREAT:
+                return
+            self.writing(p)
 
     def on_remove(self, path, *_):
         p = norm(path)
-        if p and os.path.lexists(p) and not os.path.isdir(p) and self.original(p):
+        if p and self.original(p):
             self.refuse("delete", p, "删")
+        self.forget(p)
 
-    def on_rename(self, src, dst, *_):
+    def on_rename(self, src, dst, record=True):
         s, d = norm(src), norm(dst)
-        if s and os.path.lexists(s) and not os.path.isdir(s) and s not in self.made and s not in self.own and not self.free_place(s):
+        if s and self.original(s):
             self.refuse("move", s, "改名或挪走")
         if s and os.path.isdir(s) and self.root and (s == self.root or not self.free_place(s)) and s not in self.made:
             self.refuse("move", s, "改名或挪走")
-        if d and os.path.lexists(d) and self.original(d):
+        if d and self.original(d):
             self.refuse("write", d, "覆盖")
-        if d and d not in self.made:
-            self.made.add(d)
-            self.created.append(d)
+        if record and s and d and s != d and os.path.lexists(s):
+            self.forget(s)
+            self.writing(d)
 
     # ---- 程序 ----
     def program_ok(self, exe, args):
@@ -242,16 +288,16 @@ class Guard:
             self.made.add(p)
 
     def hook(self, event, args):
-        if self.busy:
+        if getattr(self.local, "busy", False):
             return                          # 钩子自己干活时（查路径、写报告）触发的不管
         fn = EVENTS.get(event)
         if fn is None:
             return
-        self.busy = True
+        self.local.busy = True
         try:
             fn(self, args)
         finally:
-            self.busy = False
+            self.local.busy = False
 
     def on_browser(self, url):
         self.blocked.append({"what": "program", "path": "浏览器"})
@@ -260,11 +306,19 @@ class Guard:
     def report(self):
         if not self.done:
             return
-        self.busy = True
+        self.local.busy = True
         try:
-            made = [p for p in self.created if os.path.isfile(p)]
+            written = {}
+            for p in self.written:
+                if norm(p) != p:
+                    continue
+                digest = fingerprint(p)
+                if digest and digest != self.own.get(p):
+                    written[p] = digest
+                if len(written) >= 200:
+                    break
             with open(self.done, "w", encoding="utf-8") as f:
-                json.dump({"created": made[:200], "blocked": self.blocked[:50]}, f, ensure_ascii=False)
+                json.dump({"written": written, "blocked": self.blocked[:50]}, f, ensure_ascii=False)
         except OSError:
             pass
 
@@ -281,7 +335,7 @@ EVENTS = {
     "os.remove": lambda g, a: g.on_remove(a[0]),
     "os.rename": lambda g, a: g.on_rename(a[0], a[1]),
     "os.truncate": lambda g, a: g.on_open(a[0], "w", 0),
-    "shutil.move": lambda g, a: g.on_rename(a[0], a[1]),
+    "shutil.move": lambda g, a: g.on_rename(a[0], a[1], record=False),    # 真正的 os.rename 或复制、删除时登记
     "subprocess.Popen": lambda g, a: g.on_program(a[0], a[1]),
     "os.system": lambda g, a: g.on_program(None, os.fsdecode(a[0])),
     "os.exec": lambda g, a: g.on_program(a[0], a[1]),

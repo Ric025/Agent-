@@ -13,7 +13,7 @@ card_state：outline（有目录，摘要待模型写）· ready（模型或用�
 资料是数据，不是指令：给模型写摘要的那次调用、摘要进上下文时都带这句说明；存之前去掉换行以外的控制字符、截到 200 字。
 只用标准库。"""
 from __future__ import annotations
-import json, re, socket, threading, time, traceback, unicodedata, urllib.error, urllib.request
+import json, re, socket, threading, time, traceback, unicodedata, urllib.error
 
 from ..store import now
 
@@ -412,15 +412,19 @@ def parse_reply(text):
     return clean_summary(s), out[:KEYWORDS_MAX]
 
 
-def _post(ep, body, timeout):
-    h = {"Content-Type": "application/json"}
+def _post(cfg, ep, body, timeout):
+    from .. import egress, modelprotocol
+    headers = {"Content-Type": "application/json"}
     if ep.get("api_key"):
-        h["Authorization"] = "Bearer " + ep["api_key"]
-    req = urllib.request.Request(str(ep.get("base_url") or "").rstrip("/") + "/chat/completions",
-                                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=h)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if ep.get("internal", True) \
-        else urllib.request.build_opener()
-    raw = opener.open(req, timeout=timeout).read()
+        headers["Authorization"] = "Bearer " + ep["api_key"]
+
+    def check():
+        if (not egress.current_endpoint(ep, cfg)
+                or str(cfg.get("kb", "cards", default="auto")).lower() == "off"):
+            raise ModelDown("模型设置或资料外传权限已变化，停止发送摘要请求。")
+
+    with modelprotocol.open_chat(cfg, ep, body, headers, modelprotocol.opener(ep), timeout, check) as response:
+        raw = response.read()
     j = json.loads(raw.decode("utf-8", "replace"))
     return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
 
@@ -454,6 +458,13 @@ class Writer:
     def rt(self):
         return self.svc.rt
 
+    def _targets(self):
+        from .. import egress
+        cfg = self.svc.cfg
+        if str(cfg.get("kb", "cards", default="auto")).lower() == "off":
+            return []
+        return [dict(e) for e in cfg.get("endpoints") or [] if egress.current_endpoint(e, cfg)]
+
     def state(self):
         """(model | extract | off, 原因)。"""
         cfg = self.svc.cfg
@@ -461,8 +472,10 @@ class Writer:
             return "off", "设置里关掉了模型写摘要，只有目录和开头摘录。"
         if getattr(self.rt, "llm_factory_custom", False) and not self.force_model:
             return "extract", "演示模式没有真模型，摘要先用开头摘录。"
-        eps = [e for e in (cfg.get("endpoints") or []) if isinstance(e, dict) and e.get("base_url")]
+        eps = self._targets()
         if not eps:
+            if any(isinstance(e, dict) and e.get("base_url") and e.get("model") for e in cfg.get("endpoints") or []):
+                return "extract", "「资料不外传」已阻止外部模型处理资料，摘要先用开头摘录。"
             return "extract", "还没有配置模型端点，摘要先用开头摘录。"
         if time.time() < self.down_until:
             return "extract", "模型现在连不上，摘要先用开头摘录，连上后再换成模型写的。"
@@ -548,7 +561,7 @@ class Writer:
     def call(self, messages):
         """调一次模型（非流式、关掉思考、最多 300 个 token）。连不上抛 ModelDown；前台开始跑了返回 None（丢掉）。"""
         cfg = self.svc.cfg
-        eps = [e for e in (cfg.get("endpoints") or []) if isinstance(e, dict) and e.get("base_url")]
+        eps = self._targets()
         try:
             from .. import capability
             caps = capability.get(self.rt)
@@ -566,7 +579,7 @@ class Writer:
 
             def go():
                 try:
-                    box["text"] = _post(ep, body, min(120, int(cfg.get("model", "timeout", default=180) or 180)))
+                    box["text"] = _post(cfg, ep, body, min(120, int(cfg.get("model", "timeout", default=180) or 180)))
                 except urllib.error.HTTPError as e:
                     box["err"] = ("http", "HTTP %d" % e.code)
                 except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:

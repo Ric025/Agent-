@@ -6,7 +6,7 @@
 - GET  /api/browser/state?session_id=…  开没开、网址、标题、等你回答的弹框、显示方式（panel / window）
 - POST /api/browser/input   {session_id, kind, x, y, dx, dy, text, key}；拖动用 dragstart、dragmove、dragend、dragcancel 和 drag_id
 - POST /api/browser/nav     {session_id, action: go|back|forward|reload|stop, url}
-- POST /api/browser/dialog  {session_id, accept: bool, text}
+- POST /api/browser/dialog  {session_id, dialog_id, accept: bool, text}
 - POST /api/browser/size    {session_id, width, height}：面板画面区域的大小，网页按它排版（宽至少 1024）
 状态变化另外通过事件流推 browser_view（不写账本）。用户在面板里打的字不写账本、不进审计、不给模型看。"""
 from __future__ import annotations
@@ -194,7 +194,7 @@ def api_browser_dialog(h, qs):
     if text is not None and (not isinstance(text, str) or len(text) > MAX_TEXT):
         raise HTTPError(400, "text 不对")
     try:
-        h.send_json({"ok": bool(_mgr(h).answer_dialog(sid, b["accept"], text))})
+        h.send_json({"ok": bool(_mgr(h).answer_dialog(sid, b["accept"], text, dialog_id=b.get("dialog_id")))})
     except bmod.BrowserError as e:
         raise HTTPError(409, str(e))
 

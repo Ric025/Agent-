@@ -22,6 +22,7 @@ REVIEW_PROMPT = """你在做一件后台整理工作：看一段用户和助手�
 
 不要记：
 - 只和这一次任务有关的细节、数字、中间结果
+- 本次读写的文件名、路径和来源。只有用户明确指定长期约定时才记文件。比如“我喜欢简短总结，概括一下附件”只记喜欢简短，不记附件或本次字数限制。
 - 能从文件或资料库里再查到的内容
 - 助手自己的推测，用户没有确认的东西
 - 密码、密钥、证件号这类敏感信息
@@ -41,7 +42,7 @@ PROFILE_PROMPT = """
 - "对成品的格式要求细，常让把表格改成要点"
 - "关心的是华东区的销售和回款"
 画像的规矩：
-- 只记在这段对话里有两处以上迹象的规律；只出现一次的事不记。拿不准就不记。
+- 至少两次用户发言都表现出同一规律才记画像。助手选了哪些内容来总结、文件里提到哪些主题，都不能作为用户偏好或画像的证据。
 - 每条一句话，写规律本身，后面用括号带一句依据，例如"……（两次让先给结论）"。
 - 用户亲口说的事实和偏好放 user，不放 profile；一件事只放一本。
 - 不记情绪、健康、家庭、政治、宗教这类私人的事，也不评价用户这个人。
@@ -78,7 +79,7 @@ SKILL_ROUNDS = 6                 # 技能回顾最多问模型几次（读一个
 ARG_CHARS = 160
 
 MAX_ROUNDS = 4            # 最多问模型几次
-TRANSCRIPT_TOKENS = 6000  # 对话稿超过这么多（估算）就只留最近的部分
+TRANSCRIPT_TOKENS = 6000  # 单次回顾的对话稿预算。后面的排到下一轮。
 USER_CHARS = 1500
 ASSISTANT_CHARS = 600
 MAX_FAILS = 3
@@ -92,22 +93,31 @@ def _clip(s, n):
     return s if len(s) <= n else s[:n] + "……（已截断）"
 
 
+def _turn_line(e):
+    p = e["payload"] or {}
+    if e["type"] == "user_message":
+        t = (p.get("text") or "").strip()
+        pics = p.get("image_count") or len(p.get("images") or [])
+        files = p.get("file_count") or len(p.get("files") or [])
+        if t or pics or files or p.get("skill"):
+            # 长粘贴的末尾常常才是用户的要求。
+            if len(t) > USER_CHARS:
+                tail = USER_CHARS // 3
+                t = t[:USER_CHARS - tail] + "……（已截断）" + t[-tail:]
+            return ("用户：" + t + ("（附图 %d 张）" % pics if pics else "")
+                    + ("（附文件 %d 个）" % files if files else "")
+                    + ("（点名技能：%s）" % p["skill"] if p.get("skill") else "")
+                    + ("（深入研究）" if p.get("depth") == "deep" else ""))
+    elif e["type"] == "assistant_message" and not p.get("tool_calls"):
+        t = (p.get("content") or "").strip()
+        if t:
+            return "助手：" + _clip(t, ASSISTANT_CHARS)
+    return ""
+
+
 def transcript(events):
-    """事件 → (对话稿, 用户发言条数)。"""
-    lines = []
-    for e in events:
-        p = e["payload"] or {}
-        if e["type"] == "user_message":
-            t = (p.get("text") or "").strip()
-            if t or p.get("images") or p.get("files") or p.get("skill"):
-                lines.append("用户：" + _clip(t, USER_CHARS) + ("（附图 %d 张）" % len(p["images"]) if p.get("images") else "")
-                             + ("（附文件 %d 个）" % len(p["files"]) if p.get("files") else "")
-                             + ("（点名技能：%s）" % p["skill"] if p.get("skill") else "")
-                             + ("（深入研究）" if p.get("depth") == "deep" else ""))
-        elif e["type"] == "assistant_message" and not p.get("tool_calls"):
-            t = (p.get("content") or "").strip()
-            if t:
-                lines.append("助手：" + _clip(t, ASSISTANT_CHARS))
+    """最近一段的预览。后台回顾用 next_transcript，按时间从最早的未读发言开始。"""
+    lines = [line for e in events if (line := _turn_line(e))]
     n_user = sum(1 for x in lines if x.startswith("用户："))
     total = sum(estimate_text(x) + 1 for x in lines)
     dropped = False
@@ -118,6 +128,66 @@ def transcript(events):
     if dropped:
         lines.insert(0, "（更早的对话已省略）")
     return "\n".join(lines), n_user
+
+
+def next_transcript(store, sid, since, *, employee_lines=None):
+    """只从未处理的用户和最终答复取文字，不提取图片数据或工具结果。
+
+    先固定快照的尾序号。装不下时只提交实际读过的部分，下一批从断点接上。
+    """
+    end = store.one("SELECT max(seq) AS n FROM events WHERE session_id=?", (sid,))["n"] or 0
+    cursor, total, users, lines, first, last = since, 0, 0, [], None, None
+    while cursor < end:
+        rows = store.q(
+            "SELECT seq,ts,type,json_extract(payload,'$.text') AS text,json_extract(payload,'$.content') AS content,"
+            "json_array_length(payload,'$.files') AS file_count,json_array_length(payload,'$.images') AS image_count,"
+            "json_extract(payload,'$.skill') AS skill,json_extract(payload,'$.depth') AS depth "
+            "FROM events WHERE session_id=? AND seq>? AND seq<=? AND (type='user_message' OR "
+            "(type='assistant_message' AND coalesce(json_array_length(payload,'$.tool_calls'),0)=0)) "
+            "ORDER BY seq LIMIT 64", (sid, cursor, end))
+        for row in rows:
+            line = _turn_line({"type": row["type"], "payload": row})
+            if line:
+                cost = estimate_text(line) + 1
+                if lines and total + cost > TRANSCRIPT_TOKENS:
+                    return "\n".join(lines), users, cursor, (first, last), True
+                first, last = first or row["ts"], row["ts"]
+                total += cost
+                users += int(row["type"] == "user_message")
+                if employee_lines is not None and row["type"] == "user_message" and (row["text"] or "").strip():
+                    # 只用这次真正交给回顾模型的用户发言。不能从拼接稿里解析角色，助手也能输出“用户：…”。
+                    employee_lines.append(line[len("用户："):])
+                lines.append(line)
+            cursor = row["seq"]
+        if len(rows) < 64:
+            break
+    return "\n".join(lines), users, end, (first, last), False
+
+
+_FILE_REF = re.compile(
+    r"[\w-][\w.-]{0,180}\.(?:docx?|xlsx?|xlsm|pptx?|od[stp]|rtf|md|txt|pdf|csv|tsv|jsonl?|html?|"
+    r"png|jpe?g|gif|bmp|webp|tiff?|zip|rar|7z|eml|msg|py|yaml|yml)(?![a-z0-9])", re.I)
+_CONVENTION = re.compile(
+    r"记住|每次|一直用|以后|默认|常用|固定|约定|统一用|长期|"
+    r"\b(?:remember|always|every time|by default|from now on|standard template)\b", re.I)
+_TEMPORARY = re.compile(
+    r"本次|这次|临时|仅此|一次性|不要|不用|别记|勿记|不记|不再|取消|忘掉|"
+    r"\b(?:just this|temporary|one.off|do not|don't|never|forget)\b", re.I)
+
+
+def _file_conventions(lines):
+    """文件约定和文件名需出现在同一小句，别把另一句里对语气、格式的要求当作证据。"""
+    for line in lines:
+        for clause in re.split(r"[。！？；，,;!?\n]|\.\s+", mem.nfkc(line).casefold()):
+            if _CONVENTION.search(clause) and not _TEMPORARY.search(clause):
+                yield clause
+
+
+def _one_off_file(content, conventions):
+    for name in _FILE_REF.findall(mem.nfkc(content).casefold()):
+        if not any(name in clause for clause in conventions):
+            return True
+    return False
 
 
 def skill_settings(cfg):
@@ -344,8 +414,8 @@ class Reviewer:
                 kinds = self.want.pop(sid, None) or {"memory"}
                 self.busy = sid
             try:
-                if "memory" in kinds:
-                    self.run_once(sid)
+                if "memory" in kinds and self.run_once(sid) == "more" and self.allowed():
+                    self._enqueue(sid)       # 让已排队的其他任务先走，不在一个超长任务上独占模型
             except Exception:
                 if not self.stopped:
                     traceback.print_exc()
@@ -389,7 +459,7 @@ class Reviewer:
                             tuple(args) + (sid,))
 
     def run_once(self, sid):
-        """回顾一个任务。返回 skip | nothing | done | failed | gave_up | cancelled。"""
+        """回顾一段。返回 skip | nothing | done | more | failed | gave_up | cancelled。"""
         rt, store = self.rt, self.rt.store
         if not self.allowed():
             return "skip"
@@ -400,17 +470,17 @@ class Reviewer:
         if not ws:
             return "skip"
         since = int(s["meta"].get("reviewed_seq") or 0)
-        evs = store.events(sid, since=since)
-        if not evs:
+        employee_lines = []
+        text, n_user, upto, span, more = next_transcript(store, sid, since, employee_lines=employee_lines)
+        if upto <= since:
             return "nothing"
-        upto = evs[-1]["seq"]
-        text, n_user = transcript(evs)
         if n_user == 0:
             self._set_meta(sid, reviewed_seq=upto, review_fails=0)
-            return "nothing"
-        span = (evs[0]["ts"], evs[-1]["ts"])
+            return "more" if more else "nothing"
         system, user = build_prompt(store, rt.cfg, ws["id"], text, span)
-        apply = self.applier(sid, ws["id"], span[1])
+        apply = self.applier(sid, ws["id"], span[1], employee_lines=employee_lines)
+        if len(employee_lines) < 2 and mem.settings(rt.cfg)["profile"]:
+            system += "\n本段只有一次或更少的用户文字发言。只整理用户明说的长期事实和偏好，不推断画像。"
         self.runs += 1
         try:
             if rt.lg is not None:
@@ -430,36 +500,38 @@ class Reviewer:
                 return "gave_up"
             self._set_meta(sid, review_fails=fails)
             return "failed"
+        if not self.allowed() or not store.session(sid):
+            return "cancelled"
         self._set_meta(sid, reviewed_seq=upto, review_fails=0)
-        return "done"
+        return "more" if more else "done"
 
-    def applier(self, sid, ws_id, until=None):
+    def applier(self, sid, ws_id, until=None, *, employee_lines=()):
         """apply(action, target, content, old_text) -> 给模型看的文字。两个内核共用。
         until：这段对话最后一条事件的时间。replace、remove 命中的那条如果在它之后更新过（这次回顾自己改的除外），
         就不执行，告诉模型以现有的为准。"""
         rt = self.rt
-        mine = set()          # 这次回顾自己记下或改过的条目 id：可以接着改
+        conventions = tuple(_file_conventions(employee_lines))
 
         def apply(action, target, content=None, old_text=None):
             if isinstance(old_text, str):
                 old_text = _STAMP.sub("", old_text)
             if isinstance(content, str):
                 content = _STAMP.sub("", content)
-            if until is not None and action in ("replace", "remove") and target in mem.TARGETS \
-                    and isinstance(old_text, str) and old_text.strip():
-                try:
-                    cur = mem.find(rt.store, ws_id, target, old_text)
-                except mem.MemoryError:
-                    cur = None          # 找不到或不唯一：交给 mem.apply 报同样的错
-                if cur is not None and cur["id"] not in mine and (cur["updated"] or cur["created"] or 0) > until:
+            with rt.store.lock:
+                if not self.allowed() or not rt.store.session(sid):
+                    return "回顾已停用或任务已删除，停止更新记忆。"
+                if mem.changed_later(rt.store, ws_id, target, action, content, old_text, until, sid):
                     return NEWER_TEXT
-            try:
-                out, ev = mem.apply(rt.store, rt.cfg, ws_id, action, target, content, old_text,
-                                    origin="review", session_id=sid)
-            except mem.MemoryError as e:
-                return mem.error_text(e, action, target)
-            if ev:
-                mine.add(ev["id"])
+                if action in ("add", "replace"):
+                    if target == mem.PROFILE and len(employee_lines) < 2:
+                        return "缺少多次用户发言的依据，不从单次要求或助手的答复推断画像。"
+                    if isinstance(content, str) and _one_off_file(content, conventions):
+                        return "用户未明确约定长期使用这份文件，不记录本次材料或其来源。若有稳定偏好，请只记偏好。"
+                try:
+                    out, ev = mem.apply(rt.store, rt.cfg, ws_id, action, target, content, old_text,
+                                        origin="review", session_id=sid)
+                except mem.MemoryError as e:
+                    return mem.error_text(e, action, target)
             if ev and rt.store.session(sid) is not None:       # 任务这期间被删了就不再往里记
                 rt.emit(sid, "memory", ev)
                 args = {"action": action, "target": target, "content": content, "old_text": old_text}
@@ -475,7 +547,7 @@ class Reviewer:
 
     def memory_spec(self):
         """回顾时给模型的 memory 工具：开着画像时 target 多一个 profile（对话里的 memory 工具没有它）。"""
-        from .tools import REGISTRY, Tool
+        from .tools import REGISTRY
         tool = REGISTRY["memory"]
         if not mem.settings(self.rt.cfg)["profile"]:
             return tool
@@ -483,7 +555,7 @@ class Reviewer:
         props["target"] = {"type": "string", "enum": list(mem.ALL_TARGETS),
                            "description": "user：用户亲口说的、关于本人和公司的事，所有工作区通用；workspace：只和当前工作区有关；"
                                           "profile：画像——用户没有明说、从对话里看出来的做事习惯和关注点"}
-        return Tool(tool.name, tool.desc, props, tool.required, tool.handler, tool.risk, tool.sub_ok, tool.enabled)
+        return tool.with_parameters(props)
 
     def run_tools(self, system, user, tools, rounds, max_tokens):
         """过渡内核的小循环：tools 是 [(工具定义, 处理函数(**参数) -> 给模型看的文字)]。最多问 rounds 次。"""

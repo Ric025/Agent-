@@ -252,7 +252,7 @@ def api_session_new(h, qs):
     tags = check_tags(b.get("tags"))
     text = str(b.get("text") or "")
     images = srv._check_images(b.get("images"), h.rt)
-    files = srv.check_files(ws, b.get("files"))
+    files = srv.check_files(ws, b.get("files"), h.rt.cfg.home)
     skill = srv.check_skill(h.rt, b.get("skill"))
     meta = {}
     if libs:
@@ -264,7 +264,7 @@ def api_session_new(h, qs):
     s = h.rt.store.add_session(ws["id"], mode=mode, meta=meta or None)
     if text.strip() or images or files or skill:
         srv.send_first(h.rt, s["id"], text, images, files, skill, srv._depth(b))
-    h.send_json(h.rt.store.session(s["id"]))
+    h.send_json(srv.created_session(h.rt, s["id"], b))
 
 
 @replace_route("PATCH", "/api/sessions/([\\w-]+)")
@@ -273,6 +273,8 @@ def api_session_patch(h, qs, sid):
     srv._session_or_404(h.rt, sid)
     b = h.body()
     if "docs" in b or "tags" in b:
+        if "archived" in b:
+            raise HTTPError(400, "归档操作请单独提交。")
         docs = check_docs(h.rt, b["docs"]) if "docs" in b else None
         tags = check_tags(b["tags"]) if "tags" in b else None
         meta = {}
@@ -322,11 +324,11 @@ def api_kb_search(h, qs):
     svc = _svc(h)
     cw = _cw(h.rt)
     res = retrieve.search(svc, [q], libs, top_k=k, context_window=cw, doc_ids=doc_ids)
-    hits = retrieve.expand(h.rt.store, res["hits"])
+    hits = retrieve.expand(h.rt.store, res["hits"], [q])
     for i, x in enumerate(hits, 1):
         x["n"] = i
     _, kept = retrieve.render(hits, retrieve.budget(cw))
-    weak = retrieve.expand(h.rt.store, res.get("weak") or [])
+    weak = retrieve.expand(h.rt.store, res.get("weak") or [], [q])
     for i, x in enumerate(weak, 1):
         x["n"] = i
     h.send_json({"hits": [retrieve.public(x) for x in kept], "weak": [retrieve.public(x) for x in weak],

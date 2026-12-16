@@ -7,6 +7,27 @@ from agent import context
 
 
 class Usage(Case):
+    def test_summary_attempts_and_child_calls_are_charged_once(self):
+        e = self.env([], mode="full")
+        store = e.rt.store
+        sid = store.add_session(e.ws["id"])["id"]
+        child = store.add_session(e.ws["id"], kind="sub", parent_id=sid)["id"]
+        store.add_event(sid, "assistant_message", {"auto_groups": [["f"]], "tool_calls": []})
+        store.add_event(child, "assistant_message", {"auto_read": True})
+        store.add_event(child, "summary", {"method": "page_ledger", "text": "只在本地整理", "attempts": 0})
+        store.add_event(child, "summary", {"method": "model", "text": "已交接", "attempts": 2,
+                         "usage": {"prompt_tokens": 5100, "completion_tokens": 1960}})
+        store.add_event(child, "assistant_message", {"content": "子代理答复", "usage": {"prompt_tokens": 88}})
+        store.add_event(child, "image_observation", {"usage": {"prompt_tokens": 72, "completion_tokens": 12}})
+        store.add_event(sid, "assistant_message", {"content": "总结", "usage": {"completion_tokens": 20}})
+        usage = e.rt.session_status(sid)["usage"]
+        self.assertEqual(usage["session"], {"calls": 1, "prompt": 0, "completion": 20})
+        self.assertEqual(usage["children"], {"calls": 4, "prompt": 5260, "completion": 1972})
+        other = store.add_session(e.ws["id"])["id"]
+        store.copy_events(sid, other, store.last_seq()+1, {"assistant_message"})
+        self.assertEqual(store.usage(sid=other)["calls"], 0)
+        self.assertEqual(store.usage(since_ts=0), {"calls": 5, "prompt": 5260, "completion": 1992})
+
     def test_usage_numbers(self):
         e = self.env([{"content": "答一"}, {"content": "答二"}], mode="full")
         sid = e.start("问一")

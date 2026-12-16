@@ -251,6 +251,64 @@ class LGRecovery(Case):
         ids = [c["id"] for ev in rt.store.events(sid, types=("assistant_message",)) for c in ev["payload"]["tool_calls"]]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_only_ledger_no_replay_of_running_or_completed_write(self):
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                self.runs.clear()
+                e = self.lg_env([tc(("_crash_test", {"path": "r.txt"}))])
+                sid, aid = self._crash_run(e)
+                if completed:
+                    e.rt.store.set_action(aid, "done", {"ok": True, "content": "文件已写好"})
+                rt = e.restart(MockLLM([{"content": "复核了文件。"}]))
+                rt.lg.reset_thread(sid)
+                rt.recover()
+                self.assertFalse(e.mock.calls)
+                rt.control(sid, "resume")
+                self.assertTrue(rt.wait_idle(sid, 10))
+                self.assertEqual(rt.store.action(aid)["state"], "done" if completed else "unknown")
+                self.assertEqual(len(e.results(sid)), 1)
+                self.assertEqual(e.results(sid)[0]["content"], "文件已写好" if completed else UNKNOWN_TEXT)
+                self.assertEqual(self.runs, ["r.txt"])
+
+    def test_only_ledger_preserve_approval_after_previous_tool(self):
+        for allow in (False, True):
+            with self.subTest(allow=allow):
+                e = self.lg_env([tc(("read_file", {"path": "a.txt"})),
+                                 tc(("write_file", {"path": "a.txt", "content": "新"}))], mode="full")
+                e.write("a.txt", "旧")
+                sid = e.start("核对后更新")
+                self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=10))
+                aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
+                rt = e.restart(MockLLM([{"content": "已核对。"}]))
+                rt.lg.reset_thread(sid)
+                rt.recover()
+                rt.control(sid, "resume")
+                self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=6), e.results(sid))
+                self.assertEqual(e.read("a.txt"), "旧")
+                self.assertEqual(len(e.events(sid, ("approval_requested",))), 1)
+                self.assertEqual(e.mock.calls, [])
+                rt.decide(aid, allow)
+                self.assertTrue(rt.wait_idle(sid, 10))
+                self.assertEqual(e.read("a.txt"), "新" if allow else "旧")
+                self.assertEqual([r["ok"] for r in e.results(sid)], [True, allow])
+                self.assertEqual(len(e.mock.calls), 1)
+
+    def test_only_ledger_superseded_write_stays_void(self):
+        e = self.lg_env([tc(("write_file", {"path": "b.txt", "content": "新"}))])
+        e.write("b.txt", "旧")
+        sid = e.start("请更新")
+        self.assertTrue(e.wait_status(sid, "waiting_approval", timeout=8))
+        aid = e.rt.store.actions(sid, states=("awaiting",))[0]["id"]
+        rt = e.restart(MockLLM([{"content": "按新的要求不修改。"}]))
+        rt.lg.reset_thread(sid)
+        rt.recover()
+        rt.decide(aid, True)
+        rt.send_message(sid, "不要更新了")
+        self.assertTrue(rt.wait_idle(sid, 10))
+        self.assertEqual(e.read("b.txt"), "旧")
+        self.assertEqual(rt.store.action(aid)["state"], "voided")
+        self.assertEqual(e.mock.calls[0][-1]["content"], "不要更新了")
+
     def test_task_from_builtin_kernel(self):
         """旧内核留下的任务（没有检查点）：继续时把账本投影成消息交给新内核，执行中的动作判为结果未知。"""
         e = self.lg_env([])

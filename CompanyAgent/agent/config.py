@@ -1,10 +1,10 @@
 """配置：数据目录、默认值、读写设置。只用标准库。"""
 from __future__ import annotations
-import json, os, sys, copy
+import json, os, sys, copy, threading
 
 APP_NAME = "CompanyAgent"
 
-SETTINGS_VERSION = 34         # 设置文件是照哪一版的默认值存的（见 carry_over）
+SETTINGS_VERSION = 35         # 设置文件是照哪一版的默认值存的（见 carry_over）
 
 DEFAULTS = {
     "settings_version": SETTINGS_VERSION,
@@ -27,19 +27,24 @@ DEFAULTS = {
         "timeout": 180,
         "thinking": False,         # 是否开启模型的思考模式（真实模型测试后再定默认值）
         "tool_mode": "auto",       # auto | native | json
+        "local_ocr": True,          # 对话中仅在纯文本模型需要兜底或员工明确要求 OCR 时使用；资料库建索引单独处理
         # 手写的模型能力（只能写在配置文件里），形如 {"vision": false, "tools": true}；端点自己也可以写 caps 和 context_window
         "caps": {},
     },
-    "approval_mode": "auto",       # manual 每步都问 | auto 只读和新建放行 | full 只有删除仍问
+    "approval_mode": "auto",       # 全放行仍由 policy.ALWAYS_ASK 和技能设置约束
     # max_steps、max_minutes：连续做多少步、跑多久之后停下来问要不要继续。0 = 不限（版本 33 起的默认；
     # 以前是 40 步、30 分钟，读一份长文件就会撞上。Hermes、OpenClaw、Codex 默认都不按步数停）。
     # 卡在同一个动作上转圈（工具分组里的 loop_guard）和连续失败（max_failures）照样会停。
     "budgets": {"max_steps": 0, "max_failures": 4, "max_minutes": 0,
+                "reconnect_seconds": 120,  # 已有操作进度时只重连未完成的模型请求，0 = 关闭额外重连
                 # tool_result_chars：一个工具结果最多留多少字。0 = 自动，跟着模型的上下文大小走（版本 34；以前固定 6000）
-                "tool_result_chars": 0, "sub_agent_steps": 10},
+                # 子任务按进度持续工作，0 = 不限。显式指定正数时仍是硬上限。
+                "tool_result_chars": 0, "sub_agent_steps": 0},
     # 版本 26：子代理并行（照 Hermes 的 delegation.max_concurrent_children）。max_parallel：同时跑几个（两台小型机，默认 3）；
     # max_tasks：一次最多派几个，超了报错让模型分两次派，不悄悄截掉
-    "subagents": {"max_parallel": 3, "max_tasks": 8},
+    # auto_split：自动拆分独立读件、员工给出的独立编号条目。关闭后仍可按原流程调用 spawn_agent。
+    # 可选 strategy 默认 adaptive，优先在主任务内并发阅读小批次。groups 保留原分组方式。
+    "subagents": {"max_parallel": 3, "max_tasks": 8, "auto_split": True},
     # 版本 28：多端接入（agent/gateway/，照 Hermes 的 messaging gateway）。默认关。progress：一轮做了 20 秒还没答完先回一句"还在做"。
     # 每个平台：enabled、凭据、allowed_users（白名单里的人不用配对；别人要用配对码，由主人在"设置 → 多端"里批准）
     "gateway": {"enabled": False, "progress": True,
@@ -93,7 +98,7 @@ DEFAULTS = {
                 # sites：只允许在你的 Chrome 里打开、操作的网站（和上面 allowed_domains 分开，默认空 = 哪个都不行）
                 "own": {"port": 18799, "sites": []}},
     # 操作桌面程序（第 3、7 节）：require_vision 要求模型能看图、能指位置
-    "desktop": {"require_vision": True},
+    "desktop": {"enabled": True, "require_vision": True},
     # 资料库的语义检索（docs/两种模式.md 2.4）：向量模型由内网提供（OpenAI 兼容的 /v1/embeddings），off 时只用关键词检索。
     # query_prefix 只加在问题前面（Qwen3-Embedding 的要求）；dims 为 0 表示用模型给的长度
     "embedding": {"engine": "off", "base_url": "", "model": "", "api_key": "", "dims": 0, "batch": 16,       # 模型名不预填（版本 34）
@@ -109,7 +114,9 @@ DEFAULTS = {
     # 工具按需加载和重复调用检测（docs/借鉴开源项目.md 第 3 节）：lazy 是 auto（上下文小于 64K 时开）· on · off；
     # loop_guard 是同一个调用、同样的结果连续几次就拦下（0 表示不拦）
     # script_guard（版本 33）：run_python 的脚本在护栏里跑（agent/scriptguard/run.py）：用户原有的文件改不了、不能启动别的程序。
-    "tools": {"lazy": "auto", "loop_guard": 3, "script_guard": True},
+    # 只对同一轮互不依赖的本地只读操作生效。1 逐个执行，子任务另受 subagents.max_parallel 限制。
+    # timeouts 仅给支持协作停止的工具覆盖秒数。审批与人工接管不受工具期限影响。
+    "tools": {"lazy": "auto", "loop_guard": 3, "script_guard": True, "max_parallel": 10, "timeouts": {}},
     # 版本 33「资料不外传」（agent/egress.py）。keep_inside：文件、附件、资料库的内容只发给公司里面的模型，联网搜索、
     # 网页、脚本都不能把它们带出去。inside_hosts：公司自己的网址（域名在公网上、但是公司的系统），例如 "*.example-corp.com"。
     # allow_chat_platforms：允许把回答发到公司外面的聊天平台（钉钉、飞书、Telegram 的服务器）；只能在配置文件里写。
@@ -190,6 +197,7 @@ OLD_DEFAULTS = (
     (33, ("browser", "max_actions"), 40, 0),
     (34, ("budgets", "tool_result_chars"), 6000, 0),
     (34, ("model", "max_output"), 4096, 0),
+    (35, ("budgets", "sub_agent_steps"), 10, 0),
 )
 OLD_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": ""}     # 以前预先放着的那一条占位
 OLD_MODELS = (("asr", "Qwen/Qwen3-ASR-1.7B"), ("embedding", "Qwen/Qwen3-Embedding-0.6B"), ("rerank", "Qwen/Qwen3-Reranker-0.6B"))
@@ -262,6 +270,8 @@ class Config:
       所以本机特意设成和内置默认值一样的项，会被公司默认值盖掉，见笔记）。"""
 
     def __init__(self, home=None):
+        self.sync_lock = threading.RLock()
+        self.on_change = None
         self.home = data_dir(home)
         self.path = os.path.join(self.home, "settings.json")
         site = load_site()
@@ -285,9 +295,17 @@ class Config:
         return cur
 
     def update(self, patch):
-        self.local = _merge(self.local, patch)
-        self._recompute()
-        self.save()
+        with self.sync_lock:
+            before = self.local
+            self.local = _merge(self.local, patch)
+            try:
+                self.save()
+            except Exception:
+                self.local = before
+                raise
+            self._recompute()
+            if self.on_change and patch.keys() & {"approval_mode", "endpoints", "model"}:
+                self.on_change()
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -302,11 +320,15 @@ class Config:
     # ---- 公司下发的设置（叠加，不落本机文件） ----
     def set_overlay(self, overlay):
         """overlay：None（没有下发）或 {"defaults": {(键, 子键…): 值}, "locked": {…}}。值必须是已经校验过的。"""
-        if overlay and (overlay.get("defaults") or overlay.get("locked")):
-            self.overlay = {"defaults": dict(overlay.get("defaults") or {}), "locked": dict(overlay.get("locked") or {})}
-        else:
-            self.overlay = None
-        self._recompute()
+        with self.sync_lock:
+            previous = self.overlay
+            if overlay and (overlay.get("defaults") or overlay.get("locked")):
+                self.overlay = {"defaults": dict(overlay.get("defaults") or {}), "locked": dict(overlay.get("locked") or {})}
+            else:
+                self.overlay = None
+            self._recompute()
+            if self.on_change and self.overlay != previous:
+                self.on_change()
 
     def _recompute(self):
         ov = self.overlay

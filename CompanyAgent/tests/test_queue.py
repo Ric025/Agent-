@@ -307,6 +307,25 @@ class Hooks(Base):
 class Api(ApiCase):
     script = [slow("一", 0.8), {"content": "二"}, {"content": "三"}]
 
+    def test_late_queue_buttons_from_before_a_pause_are_not_delivery_requests(self):
+        e = self.e
+        for op in ("steer", "now", "send"):
+            with self.subTest(operation=op):
+                sid = e.new_session()
+                turn = e.rt.emit(sid, "user_message", {"text": "第一项"})["seq"]
+                item = e.rt.mq.add(sid, "先别动这一项")
+                e.rt.set_status(sid, "paused", "用户暂停")
+                dest = "/api/sessions/%s/queue/%s" % (sid, op if op == "send" else item + "/" + op)
+                self.assertEqual(self.req("POST", dest, {"turn_seq": turn})[0], 409)
+                if op != "send":
+                    self.assertEqual(self.req("POST", dest, {})[0], 409)
+                    e.rt.store.set_session(sid, status="running")
+                    self.assertEqual(self.req("POST", dest, {"turn_seq": turn})[0], 409)
+                self.assertEqual(self.req("POST", dest, {"turn_seq": True})[0], 400)
+                self.assertEqual([r["id"] for r in e.rt.mq.items(sid)], [item])
+                self.assertFalse(e.rt.mq.items(sid)[0]["steer"])
+                self.assertEqual(len(e.events(sid, ("user_message",))), 1)
+
     def test_exclusive_card_keeps_queue_while_worker_is_offline(self):
         rt = self.e.rt
         for operation in ("send", "now", "steer"):

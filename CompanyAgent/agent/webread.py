@@ -22,6 +22,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from . import browser as bmod
+from . import netcancel
 from .pageview import WEB_BEGIN as BEGIN, web_omitted as omitted_line     # noqa: F401
 
 UA = "CompanyAgent/1.0 (web_fetch; reads page text for an office assistant)"
@@ -80,7 +81,7 @@ def check(url, cfg, own_port=None, resolve=True):
     if not resolve:
         return url, None
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = netcancel.connecting(socket.getaddrinfo, host, None)
     except (OSError, UnicodeError):
         return url, None            # 解析不了（例如只有代理能解析）：交给请求本身去报错
     for info in infos:
@@ -111,7 +112,7 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
 
 
 def _opener(cfg, own_port):
-    return urllib.request.build_opener(_Redirect(cfg, own_port))
+    return netcancel.build_opener(_Redirect(cfg, own_port))
 
 
 def _decompress(raw, enc):
@@ -154,6 +155,7 @@ def download(url, cfg, own_port=None):
         raise ReadError("网站 %d 秒没有回应。" % TIMEOUT)
     except Exception as e:
         raise ReadError("读取失败：%s" % str(e)[:160])
+    netcancel.check()
     raw = _decompress(raw, enc)
     if len(raw) > MAX_BYTES:
         raw = raw[:MAX_BYTES]
@@ -428,8 +430,11 @@ def read(url, cfg, own_port=None):
         raise ReadError(why)
     doc = _cached(url)
     if doc is None:
+        netcancel.check()
         got = download(url, cfg, own_port)
+        netcancel.check()
         doc = dict(to_text(got), url=got["url"], host=bmod.host_of(got["url"]))
+        netcancel.check()
         _store(url, doc)
     return doc
 

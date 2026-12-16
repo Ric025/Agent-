@@ -5,7 +5,7 @@ openpyxl 造，PDF 手写一个带文本层的最小文件。"""
 from __future__ import annotations
 import json, os, sqlite3, tempfile, time, unittest
 
-from helpers import Case, ApiCase, Env, wait_until, APP
+from helpers import Case, ApiCase, Env, wait_until, APP, HAS_LG, LG_SKIP
 from fake_openai import FakeEmbedding
 from agent import docparse, kb as kbm, context, capability, modes
 from agent.kb import retrieve, embed as emb
@@ -409,6 +409,105 @@ class Ingest(KBEnv):
         self.e._closed = True
 
 
+class LongIntake(KBEnv):
+    def check_long(self, window, unit, rows):
+        from agent.loop import write_result
+        self.e.cfg.update({"model": {"context_window": window}})
+        ref = "合成培训记录.txt"
+        body = "".join("R%05d %s。" % (i, unit) for i in range(rows))
+        self.add(ref, body)
+        self.library()
+        ctx = self.ctx()
+        returned = []
+        for i in range(100):
+            page = REGISTRY["kb_open"].handler(ctx, ref=ref, more=i > 0)
+            self.assertLessEqual(context.estimate_text(str(page)), window * .25 + 200)
+            self.assertLessEqual(len(page), max(60000, context.result_chars(ctx.cfg, ctx.rt)))
+            returned.append(str(page))
+            write_result(self.e.rt, ctx.sid, {"id": "t%d" % i, "name": "kb_open"}, True, str(page), extra=page.extra)
+            if page.extra["open"]["done"]:
+                break
+            self.assertIn("more=true", page)
+            self.assertNotIn("全文到此结束", page)
+        self.assertGreater(len(returned), 1, "同一节的后半截被跳过")
+        self.assertIn("全文到此结束", returned[-1])
+        # 每个标记都要以原顺序出现，防止页边界重叠或跳过一段却报告读完。
+        import re
+        self.assertEqual(re.findall(r"R\d{5}", "".join(returned)), ["R%05d" % i for i in range(rows)])
+
+    def test_one_long_section_resumes_inside_section(self):
+        self.check_long(8192, "完成培训核验和行政登记", 1150)
+
+    def test_large_window_also_respects_tool_delivery_limit(self):
+        self.check_long(1048576, "enrollment verified", 12000)
+
+    def test_index_long_answer_and_long_cell_keep_tail_and_bounded_parts(self):
+        for header in ("编号,记录", "问题,答案"):
+            with self.subTest(header=header):
+                self.add("核验.csv", header + "\n一,首行\n二,次行\n三,前文\n四," + "员工登记已完成" * 1800 + "LAST-CELL-147\n")
+                parsed = docparse.parse_file(os.path.join(self.lib_dir, "核验.csv"))
+                parts = [part for s in parsed["sections"] for part in s["parts"]]
+                self.assertIn("LAST-CELL-147", parts[-1]["text"][-64:])
+                self.assertTrue(all(p["tokens"] <= docparse.MAX for p in parts))
+
+    def test_keyword_hit_near_the_end_of_a_long_cell_reaches_the_model(self):
+        self.add("汇总.csv", "工号,备注\nA01,合成记录\nA02,正常\nA03,已核\nA04," + "甲" * 1500 + " 夜航津贴复核单\n")
+        self.library()
+        hit = self.search(self.ctx(), query="夜航津贴复核单")
+        self.assertTrue(hit.extra["hits"])
+        self.assertIn("夜航津贴复核单", str(hit))
+
+    def test_more_is_scoped_to_the_reader_and_version(self):
+        from agent.loop import write_result
+        self.e.cfg.update({"model": {"context_window": 8192}})
+        ref = "轮班记录.txt"
+        self.add(ref, "合成首条" + "排班说明。" * 2400)
+        library = self.library()
+        parent = self.ctx()
+        child_id = self.e.rt.store.add_session(self.e.ws["id"], kind="sub", parent_id=parent.sid)["id"]
+        child = Runner(self.e.rt, child_id, self.e.mock).ctx
+
+        def read(ctx, key, more):
+            item = REGISTRY["kb_open"].handler(ctx, ref=ref, more=more)
+            write_result(self.e.rt, ctx.sid, {"id": key, "name": "kb_open"}, True, str(item), extra=item.extra)
+            return item
+
+        start = read(parent, "open-1", False)
+        self.assertIn("合成首条", start)
+        self.assertIn("合成首条", read(child, "child-1", True))
+        other = read(child, "child-2", True)
+        self.assertNotIn("合成首条", other)
+        self.assertEqual(read(parent, "open-2", True).extra["open"], other.extra["open"])
+        self.add(ref, "新版的首条\n本次材料已重新收录。")
+        self.index(library["id"])
+        with self.assertRaisesRegex(ToolError, "已经更新"):
+            read(parent, "old", True)
+        self.assertIn("新版的首条", read(parent, "new", False))
+
+    def test_section_clip_is_not_announced_as_complete(self):
+        self.e.cfg.update({"model": {"context_window": 8192}})
+        self.add("培训.md", "# 首周培训\n\n" + "核对入职材料。" * 1900 + "最后一条")
+        self.library()
+        page = REGISTRY["kb_open"].handler(self.ctx(), ref="培训.md", section="首周培训")
+        self.assertNotIn("最后一条", page)
+        self.assertIn("只给了开头", page)
+        self.assertIn("kb_open", page)
+
+    def test_sheet_index_limit_not_claimed_as_full_document(self):
+        from unittest.mock import patch
+        from agent import server
+        self.add("导出.csv", "部门,批次\n行政,11\n行政,12\n人力,13\n")
+        with patch.object(docparse, "EXCEL_MAX_ROWS", 3):
+            self.library()
+        doc = self.e.rt.store.one("SELECT * FROM kb_docs WHERE title='导出.csv'")
+        self.assertIn("前 3 行", server._doc_row(doc)["warning"])
+        r = REGISTRY["kb_open"].handler(self.ctx(), ref="导出.csv")
+        self.assertNotIn("全文到此结束", r)
+        self.assertIn("前 3 行", r)
+        self.assertIn("仅收录", r)
+        self.assertNotIn("人力", r)
+
+
 class Search(KBEnv):
     def setUp(self):
         super().setUp()
@@ -660,7 +759,75 @@ class Rerank(KBEnv):
 
 
 # ======================================================================
+class BoundedResearch(Case):
+    lg = False
+
+    def with_library(self, script, **opts):
+        make = self.lg_env if self.lg else self.env
+        e = make(script, mode="full", **opts)
+        directory = os.path.join(e.root, "规章")
+        os.makedirs(directory)
+        make_docx(os.path.join(directory, SOP))
+        lib = kbm.create_library(e.rt.store, "制度")
+        kbm.add_source(e.rt.store, lib["id"], directory)
+        e.rt.kb.indexer.enqueue(lib["id"])
+        self.assertTrue(e.rt.kb.indexer.wait_idle(15))
+        sid = e.rt.store.add_session(e.ws["id"], mode="hspace")["id"]
+        return e, sid
+
+    def test_named_overview_locates_document_before_model_and_does_not_replace_fact_lookup(self):
+        e, sid = self.with_library([{"tool_calls": [("kb_open", {"doc": SOP})]},
+                                    {"content": "住宿政策参见 [1]。"}, {"content": "前文已列出。"}])
+        e.rt.send_message(sid, "差旅管理办法讲了些什么？")
+        self.assertTrue(e.rt.wait_idle(sid, 15))
+        e.rt.send_message(sid, "差旅管理办法里住宿上限是多少？")
+        self.assertTrue(e.rt.wait_idle(sid, 15))
+        tools = [a["payload"]["tool"] for a in e.events(sid, ("tool_result",))]
+        self.assertEqual(tools, ["kb_list", "kb_open"])
+        self.assertIn(SOP, str(e.mock.calls[0]))
+
+    def test_overview_does_not_override_tool_permissions(self):
+        e, sid = self.with_library([{"content": "当前无法查看资料库。"}])
+        e.rt.store.set_tool_setting("kb_list", "deny")
+        e.rt.send_message(sid, "差旅管理办法讲了些什么？")
+        self.assertTrue(e.rt.wait_idle(sid, 15))
+        self.assertFalse(e.events(sid, ("tool_result",)))
+
+    def test_delegate_returns_findings_in_last_slot_instead_of_browsing_other_folders(self):
+        seen = []
+        def last(messages, tools):
+            seen.append((str(messages), bool(tools)))
+            return ({"tool_calls": [("list_dir", {"path": "."})]} if tools else
+                    {"content": "已查差旅制度，资料未提供补助金额。"})
+
+        e, sid = self.with_library([
+            {"tool_calls": [("spawn_agent", {"task": "从资料库核对出差补助标准，说明检索缺口。"})]},
+            {"tool_calls": [("kb_search", {"query": "员工出差补助"})]},
+            {"tool_calls": [("kb_open", {"doc": SOP})]},
+            last, {"content": "现有资料中未查到出差补助。"}], budgets={"sub_agent_steps": 3})
+        e.rt.send_message(sid, "分头核对差旅规定中的补助。")
+        self.assertTrue(e.rt.wait_idle(sid, 15))
+        self.assertEqual([t for _, t in seen], [False])
+        self.assertIn("未查到", seen[0][0])
+        child = e.rt.store.one("SELECT id,status FROM sessions WHERE parent_id=?", (sid,))
+        self.assertEqual(child["status"], "done")
+        self.assertEqual([t["payload"]["tool"] for t in e.events(child["id"], ("tool_result",))],
+                         ["kb_search", "kb_open"])
+        self.assertIn("未提供补助金额", str(e.events(sid, ("tool_result",))))
+
+
+@unittest.skipUnless(HAS_LG, LG_SKIP)
+class GraphBoundedResearch(BoundedResearch):
+    lg = True
+
+
 class Budgets(Case):
+    def test_overview_guidance_precedes_fact_lookup_for_parent_and_child(self):
+        for part in (modes.HSPACE_SECTION, modes.sub_head("hspace", "- 围绕交给你的问题去查")):
+            self.assertIn("kb_list", part)
+            self.assertIn("kb_open", part)
+            self.assertLess(part.index("kb_list"), part.index("kb_search"))
+
     """小型机的指标（docs/两种模式.md 第 7 节）。"""
 
     def test_tool_defs_and_prompt(self):

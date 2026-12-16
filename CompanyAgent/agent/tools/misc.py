@@ -5,8 +5,9 @@ from . import tool, S, A, O, ToolError
 from ..store import new_id, now
 
 
-@tool("todo_write", "写下或更新本任务的计划清单。三步以上的任务先列计划；每完成一步就更新一次（传完整清单）",
-      {"items": A("计划项", O({"text": S("内容"), "status": S("状态", ["pending", "doing", "done"])}))}, risk="none")
+@tool("todo_write", "三步以上先列计划，每完成一步传完整清单更新",
+      {"items": A("计划项", O({"text": S("内容"), "status": S("状态", ["pending", "doing", "done"])}))}, risk="none",
+      output=S(""))
 def todo_write(ctx, items):
     ctx.rt.update_session_meta(ctx.sid, todo=items)
     ctx.emit("todo", {"items": items})
@@ -14,18 +15,20 @@ def todo_write(ctx, items):
     return "当前计划：\n" + "\n".join("%s %s" % (mark[i["status"]], i["text"]) for i in items)
 
 
-@tool("ask_user", "判断不了又不能做错、或需要用户做决定时提问（能判断的不要问）。给 2 到 4 个选项",
-      {"question": S("问题，一句话"), "options": A("可选答案", {"type": "string"})}, required=["question"], risk="none")
+@tool("ask_user", "仅问重要决定，能判断的不要问。给2到4个选项",
+      {"question": S("问题，一句话"), "options": A("可选答案", {"type": "string"})}, required=["question"], risk="none",
+      output=O({"answer": S("")}))
 def ask_user(ctx, question, options=None):
     return {"answer": ctx.ask(question, options or [])}
 
 
-@tool("memory", "管理长期记忆：记下一条、改写一条或删掉一条。只在用户明确要求记住，或说出了以后一直适用的身份、偏好、约定时使用",
-      {"action": S("add 新记一条；replace 改写已有的一条；remove 删掉一条", ["add", "replace", "remove"]),
-       "target": S("user：关于用户本人和公司，所有工作区通用；workspace：只和当前工作区有关", ["user", "workspace"]),
-       "content": S("add、replace 时必填：要记下的内容，一句话"),
-       "old_text": S("replace、remove 时必填：要改或要删的那一条里的一小段原文，能唯一认出它")},
-      required=["action", "target"], risk="memory")
+@tool("memory", "只记用户明确要求或长期适用的身份、偏好、约定",
+      {"action": S("", ["add", "replace", "remove"]),
+       "target": S("user 跨工作区通用，workspace 仅本工作区", ["user", "workspace"]),
+       "content": S("新增、改写时填一句话"),
+       "old_text": S("改写、删除时填能唯一定位的原文片段")},
+      required=["action", "target"], risk="memory",
+      output=O({"ok": {"type":"boolean"}, "action": S(""), "target": S("")}))
 def memory(ctx, action, target, content=None, old_text=None):
     from .. import memory as mem
     try:
@@ -40,7 +43,8 @@ def memory(ctx, action, target, content=None, old_text=None):
 
 @tool("schedule_create", "创建定时任务：到点自动新开一个任务并执行给定的指令",
       {"prompt": S("到点要执行的指令，写完整，届时没有当前对话的上下文"),
-       "when": S('时间规则：“每天 09:00”“每周一 09:00”“每30分钟”“每2小时”或“2026-12-01 09:00”')}, risk="memory")
+       "when": S('时间规则：“每天 09:00”“每周一 09:00”“每30分钟”“每2小时”或“2026-12-01 09:00”')}, risk="memory",
+      output=O({"created": {"type":"boolean"}, "id": S(""), "next_run": S("")}))
 def schedule_create(ctx, prompt, when):
     from ..scheduler import next_run
     try:
@@ -69,7 +73,8 @@ def _skill_page(text, page):
     return text[(page - 1) * SKILL_PAGE:page * SKILL_PAGE], page, total
 
 
-@tool("skill_load", "读取一个技能的完整说明。任务和某个技能相关时，先读它再动手", {"name": S("技能名")}, risk="none", sub_ok=True)
+@tool("skill_load", "有相关技能时先读其完整说明", {"name": S("技能名")}, risk="none", sub_ok=True,
+      output=S(""))
 def skill_load(ctx, name):
     """name 可以只是技能名；也可以是「技能名/文件路径」读它带的文件，后面加 #2 读第 2 页
     （不另加参数：这个工具常驻，定义的字数顶着上限，见 tests/test_toolsets.py）。"""
@@ -120,7 +125,8 @@ SKILL_BODY_CHARS = 6000
       {"name": S("技能名：小写英文字母、数字、短横线，2 到 40 个字符，例如 monthly-reconcile"),
        "description": S("一句话：这个技能管什么事，用户说什么话的时候该用"),
        "body": S("技能正文（Markdown）：适用场景、步骤、每步要检查什么、成品长什么样。写给以后的自己看，不要写这一次的具体数字和文件名")},
-      required=["name", "description", "body"], risk="skill")
+      required=["name", "description", "body"], risk="skill",
+      output=O({"saved": {"type": "boolean"}, "name": S("")}))
 def skill_save(ctx, name, description, body):
     """存到 <数据目录>/skills/<name>/SKILL.md。规格见 docs/记忆设计.md 9.1；规则都在 agent/skills.py 的 save_skill。"""
     from .. import skills as skmod
@@ -138,7 +144,8 @@ def skill_save(ctx, name, description, body):
       {"name": S("技能名"),
        "old_text": S("正文里要改的那一段原文，照抄（要在正文里只出现一次）"),
        "new_text": S("换成什么。要加一步，就把前后那一句连同新的一步一起写上")},
-      required=["name", "old_text", "new_text"], risk="skill")
+      required=["name", "old_text", "new_text"], risk="skill",
+      output=O({"patched": {"type": "boolean"}, "name": S("")}))
 def skill_patch(ctx, name, old_text, new_text):
     """版本 27（照 Hermes 的 skill_manage patch）。规则在 agent/skills.py 的 patch_skill。"""
     from .. import skills as skmod
@@ -236,7 +243,8 @@ def _install_display(ctx, args):
 @tool("skill_install", "安装别人写好的技能（SKILL.md 格式的技能包）。先只填 source 看里面有哪些，问过用户要哪几个，再带上 skills 安装",
       {"source": S("来源：GitHub 仓库（owner/repo）或网址，SKILL.md 或 zip 的网址，或这台电脑上的文件夹路径。不知道地址就问用户，不要猜"),
        "skills": A("要装的技能名；不填就只列出来。全部装填 [\"*\"]", {"type": "string"})},
-      required=["source"], risk=_install_risk, display=_install_display)
+      required=["source"], risk=_install_risk, display=_install_display,
+      output=S(""))
 def skill_install(ctx, source, skills=None):
     if ctx.is_sub:
         raise ToolError("子代理不能安装技能")
@@ -275,7 +283,8 @@ def skill_install(ctx, source, skills=None):
 
 
 @tool("skill_search", "到网上找别人写好的技能：按关键词搜技能目录和 GitHub，列出技能、所在仓库、装过多少次。找到后用 skill_install 安装",
-      {"query": S("搜索词。用英文关键词更准，例如 excel、powerpoint、meeting notes")}, risk="external")
+      {"query": S("搜索词。用英文关键词更准，例如 excel、powerpoint、meeting notes")}, risk="external",
+      output=S(""))
 def skill_search(ctx, query):
     if ctx.is_sub:
         raise ToolError("子代理不能找技能、装技能")
@@ -291,7 +300,8 @@ def skill_search(ctx, query):
       {"task": S("只有一件事时用：子任务说明——要查什么、要什么形式的结论。写完整，子代理看不到当前对话"),
        "tasks": A("几件事分头做时用：每一项是一份完整的子任务说明（要查什么、要什么形式的结论；子代理看不到当前对话，也互相看不到）",
                   {"type": "string"})},
-      required=[], risk="read")
+      required=[], risk="read",
+      output=O({"report": S(""), "reports": A("", {"type": "object"})}, []))
 def spawn_agent(ctx, task=None, tasks=None):
     """一个：{"report": 结论}。几个（版本 26，照 Hermes 的 delegate_task(tasks=[…])）：{"reports": [{task, status, report}, …]}，顺序和 tasks 一样。"""
     if ctx.is_sub:
@@ -310,5 +320,24 @@ def spawn_agent(ctx, task=None, tasks=None):
     done = sum(1 for r in reports if r["status"] == "done")
     out = {"reports": reports}
     if done < len(reports):
+        from .. import completion, delegation
+        if delegation.groups_for(ctx):
+            # 只展示可信状态，避免把模型报错、主机信息或文件内容带回任务卡。
+            reason = ""
+            for marker, label in (("步数用尽", "已到步数上限"), (completion.ITEM_GAP, completion.ITEM_GAP),
+                                  (completion.REPEATED_CALL, completion.REPEATED_CALL)):
+                indices = [str(i) for i, row in enumerate(reports, 1)
+                           if row["status"] != "done" and marker in (row.get("report") or "")]
+                if indices:
+                    reason += "第 %s 组%s。" % ("、".join(indices), label)
+            raise delegation.Deferred(
+                "分组核对尚未完成，已保留 %d/%d 组结果。%s输入“继续”只处理未完成的组。" % (done, len(reports), reason))
         out["note"] = "%d 个里有 %d 个没有得出结论，看各自的 status 和 report；需要的话换个说法重派那几个。" % (len(reports), len(reports) - done)
+    from .. import delegation
+    groups = delegation.groups_for(ctx)
+    if groups:
+        # 不重复传原任务提示。每一组的报告和分配范围都须交回主模型。
+        key = "items" if delegation.numbered(groups) else "files"
+        out["reports"] = [{key: group, "status": r["status"], "report": r["report"]}
+                          for group, r in zip(groups, reports)]
     return out

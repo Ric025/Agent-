@@ -53,6 +53,10 @@ class Contents(unittest.TestCase):
 
     def test_program_parts(self):
         rels = [r.replace(os.sep, "/") for r, _ in build.app_files()]
+        for path in ("agent/native/worker.py", "agent/native/acceptance.py", "agent/native/office.py",
+                     "agent/native/controls.py", "agent/native/win32.py", "agent/native/fixture_window.py",
+                     "windows-acceptance.bat"):
+            self.assertIn(path, rels)
         for must in ("agent/scriptguard/run.py", "agent/egress.py", "agent/ocr.py", "agent/doctext.py", "agent/oldformats.py"):   # 版本 33
             self.assertIn(must, rels)
         for must in ("agent/__main__.py", "agent/appwin.py", "agent/templates.json", "ui/index.html", "ui/app.js", "ui/starting.html",
@@ -97,6 +101,7 @@ class Contents(unittest.TestCase):
     def test_self_test_imports_cover_requirements(self):
         """自检时要导入的模块：清单里每个依赖至少有一个对应的（漏了的话，安装包里缺了它也发现不了）。"""
         want = {"langchain": "langchain", "langchain-core": "langchain_core", "langgraph": "langgraph",
+                "pywin32": "win32gui", "uiautomation": "uiautomation", "pillow": "PIL",
                 "langgraph-checkpoint-sqlite": "langgraph.checkpoint.sqlite", "langchain-openai": "langchain_openai",
                 "langchain-mcp-adapters": "langchain_mcp_adapters", "httpx": "httpx", "openpyxl": "openpyxl", "python-docx": "docx",
                 "python-pptx": "pptx", "pypdf": "pypdf", "numpy": "numpy", "playwright": "playwright.sync_api", "chromadb": "chromadb",

@@ -3,16 +3,17 @@
 一圈：读任务和事件 → 有待处理的工具调用就逐个处理（校验、批准、执行、记结果）→
 否则组装上下文问模型 → 把回复写进账本 → 回到开头。"""
 from __future__ import annotations
-import json, os, threading, time
+import json, threading, time
 from . import context, hooks, policy
-from .llm import Cancelled, LLMError
+from .llm import Cancelled, LLMError, OpenAIClient, RETRY_HINTS
 from .store import digest_of, new_id
-from .tools import ToolError, validate, available, to_text, REGISTRY, unknown_args_text
+from .tools import available, to_text
+from . import toolbatch, toolflow
 from .tools import fix_args as toolfix
 
 UNKNOWN_TEXT = "此动作在执行中途程序中断，结果未知。不要重做。先核实现场（例如检查文件是否已经生成），或者询问用户。"
 VOID_TEXT = "未执行：用户更改了要求"
-OVERFLOW_NOTE = "模型服务说这次的内容装不下，已经按它实际能装的大小（%s 个 token）重新整理，再试一次。"
+OVERFLOW_NOTE = "模型服务说这次的内容装不下，已将本次上下文预算调整为 %s 个 token，整理后再试一次。"
 CANCEL_TEXT = "未执行：用户取消了任务"
 DISABLED_TEXT = "这个工具已被管理员或用户禁用。"
 DENIED_TEXT = "用户拒绝了这个操作。不要换一种方式重试，问用户想怎么做。"
@@ -72,6 +73,8 @@ class Ctx:
         self.mode = modes.of_session(runner.store, runner.sid)      # 对话的模式（docs/两种模式.md 1.3）
         self.call_id = None
         self.action_id = None
+        from .doctext import PDFLayoutCache
+        self.pdf_layout_cache = PDFLayoutCache()
 
     def emit(self, etype, payload):
         return self.rt.emit(self.sid, etype, payload)
@@ -128,16 +131,31 @@ def action_for(store, sid, call_id):
     return store.action(r["id"]) if r else None
 
 
+def result_fields(extra, image):
+    """动作提交到结果事件落盘之间，重启也能拿回同一批原图，不用再次截图或读文件。"""
+    if not image:
+        return extra
+    imgs = [i for i in (image if isinstance(image, (list, tuple)) else [image]) if i]
+    fields = dict(extra or {})
+    if imgs:
+        fields["image"] = imgs[0]
+    if len(imgs) > 1:
+        fields["images"] = imgs
+    return fields
+
+
 def write_result(rt, sid, call, ok, content, action_id=None, tool=None, truncated=False, image=None, extra=None):
     p = {"call_id": call["id"], "action_id": action_id, "tool": tool or call.get("name"), "ok": bool(ok), "content": content}
+    if p["tool"] == "run_code" and action_id and not ok:
+        from .tools.ptc import close_pending
+        close_pending(rt, sid, action_id)
+    if call.get("parent_action_id"):
+        p["parent_action_id"] = call["parent_action_id"]
+    code = toolflow.result_code(ok, content)
+    p.update(code=code, retryable=toolflow.retryable(p["tool"], code))
     if truncated:
         p["truncated"] = True
-    if image:
-        imgs = [i for i in (image if isinstance(image, (list, tuple)) else [image]) if i]
-        if imgs:
-            p["image"] = imgs[0]  # 截图（data URL）：只有最近一次给模型看（context.project_events）
-        if len(imgs) > 1:
-            p["images"] = imgs    # 版本 34：读文件一次可以带几张（扫描件的几页、文档里的几张图）
+    extra = result_fields(extra, image)
     if extra:
         for k, v in extra.items():        # 工具给界面的结构化数据（kb_search 的 hits、display 等，docs/两种模式.md 3.1）
             p.setdefault(k, v)
@@ -146,6 +164,9 @@ def write_result(rt, sid, call, ok, content, action_id=None, tool=None, truncate
 
 def with_display(payload, tool, ctx, args):
     """tool_started 和 approval_requested 里加一个给界面用的 display（docs/操控电脑.md 2.4）。"""
+    if payload.get("risk") == "original":
+        from .tools.fs import original_snapshot
+        payload["original_snapshot"] = original_snapshot(ctx, payload["tool"], args)
     d = tool.display_of(ctx, args) if tool is not None and hasattr(tool, "display_of") else None
     if d:
         payload["display"] = d
@@ -174,7 +195,7 @@ def _args_digest(args):
 # ---------------- 执行循环 ----------------
 
 class Runner:
-    def __init__(self, rt, sid, llm, sub=False, ctl=None, counters=None):
+    def __init__(self, rt, sid, llm, sub=False, ctl=None, counters=None, *, program=None):
         self.rt, self.store, self.cfg = rt, rt.store, rt.cfg
         self.sid, self.llm, self.sub = sid, llm, sub
         self.ctl = ctl or sid           # 暂停、取消标志看哪个任务（子代理跟随主任务）
@@ -188,6 +209,15 @@ class Runner:
             p = self.store.session(s["parent_id"])
             self.parent_rev = p["revision"] if p else None
         self.ctx = Ctx(self)
+        self.ctx.read_scope = tuple(s["meta"].get("auto_files") or ()) if sub else ()
+        self.ctx.text_only = bool(sub and s["meta"].get("auto_items"))
+        if program is not None:
+            # 仅复用单步工具的检查、批准、停止和记账。程序不创建子会话、不调模型、不扩大工具范围。
+            outer, bindings = program
+            self.ctx.program_parent = outer.action_id
+            self.tools = {name: outer.runner.tools[name] for name in bindings}
+            self.toolset, self.guard = outer.runner.toolset, outer.runner.guard
+            return
         # 系统提示在一次运行中保持不变。工具清单（Manus 的经验：中途变化会让模型困惑、缓存失效）只在加载新的一组时变
         # （docs/借鉴开源项目.md 3.4）：self.tools 是这次能用的全部工具（校验、执行都按它），
         # 给模型看的是 self.toolset.visible()（按需加载时是带上的那几组 + tool_load）
@@ -198,7 +228,7 @@ class Runner:
         self.toolset = toolsets.Toolset(rt, sid, self.ctx.mode, list(self.tools.values()), sub=sub)
         if self.toolset.lazy:
             self.tools[toolsets.TOOL_LOAD] = self.toolset.load_tool()
-        self.guard = toolsets.LoopGuard(0 if sub else toolsets.guard_limit(self.cfg))
+        self.guard = toolsets.LoopGuard(toolsets.guard_limit(self.cfg))
         if not sub and counters is not None and hasattr(counters, "toolset"):
             counters.toolset = self.toolset          # /状态 读运行中的那一份
         self.system = context.system_prompt(rt, self.ws, sub, mode=self.ctx.mode)
@@ -294,7 +324,7 @@ class Runner:
             return ("done", None)
         c = self.counters
         if self.sub:
-            max_steps = int(context.limit_of(self.budget("sub_agent_steps")) or 10)     # 子代理一直有上限
+            max_steps = int(context.limit_of(self.budget("sub_agent_steps")))
         else:
             # 版本 33：默认不限（0）。设了上限时，深入研究的那一轮翻倍（docs/两种模式.md 9.4）
             max_steps = context.step_limit(self.budget("max_steps"), context.turn_is_deep(events))
@@ -309,40 +339,156 @@ class Runner:
 
     # ---- 问模型 ----
     def think(self, rev):
+        from .cancellation import ModelCancel
         if not self.sub:
             self._new_turn()
-        ev = threading.Event()
+        ev = ModelCancel()
         lv = self.live()
         with self.rt.cv:
             if self.rt.closing or lv.cancel or lv.pause:
                 return None
-            lv.llm_cancel = ev
+            lv.register_model(ev, self.sub)
         try:
-            events = self.store.events(self.sid)
+            from . import completion, delegation, reading
+            standalone = completion.isolated_reply(self.ctx)
             try:
-                messages = self.build(events, ev)
+                messages = ([{"role": "system", "content": self.system}, {"role": "user", "content": standalone}]
+                            if standalone else self.build(self.store.events(self.sid), ev))
             except LLMError as e:
                 if e.kind != "no_vision":
                     raise
                 return self._tell(rev, str(e))
             # 片段不落账、没有序号。带上"这次调用开始时账本写到了第几条"，界面装载对话时
             # 如果已经装进了这次调用的最终回答，就能认出这些片段是过时的，不会把同一段话再显示一遍
-            base = self.store.last_seq()
+            from .llm import ChatResult
+            retries, resized, auto, meta = {}, False, None, None
+            planned = None if standalone else delegation.propose(self.ctx, self.tools, "arguments")
+            from . import scanread
+            scan = None if planned or standalone else scanread.plan(self.ctx, self.tools, messages[-3:])
+            guidance, direct = ("", False) if planned or standalone or scan else delegation.guidance(self.ctx)
+            plan_hint = (delegation.pending_read_plan(self.ctx)
+                         if not (planned or standalone or scan or guidance) and "todo_write" in self.tools else "")
+            delivery = "" if planned or standalone or scan else completion.delivery_report_hint(self.ctx)
+            closed = direct
+            final_scan = False
             try:
-                try:
-                    res = self.llm.chat(messages, tools=self.specs or None,
-                                        on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
-                                        cancel=ev, max_tokens=None)        # 写多少由模型自己的大小定（capability.output_of）
-                except LLMError as e:
-                    if e.kind != "context" or getattr(e, "window", None) is None:
-                        raise
-                    # 模型服务说装不下（版本 22）：上限已经记下，按新的预算重建消息（会压缩）再试一次
-                    self.rt.emit(self.sid, "notice", {"text": OVERFLOW_NOTE % format(int(e.window), ",")})
-                    messages = self.build(self.store.events(self.sid), ev)
-                    base = self.store.last_seq()
-                    res = self.llm.chat(messages, tools=self.specs or None,
-                                        on_delta=lambda t: self.rt.emit(self.sid, "assistant_delta", {"text": t, "base": base}, store=False),
-                                        cancel=ev, max_tokens=None)        # 写多少由模型自己的大小定（capability.output_of）
+                while True:
+                    if planned:
+                        call, meta = planned
+                        res = ChatResult(tool_calls=[call], finish="tool_calls")
+                        break
+                    if scan and scan.final_hint:
+                        messages = [*messages[:-1], {"role": "user", "content": scan.final_hint}]
+                        final_scan, scan = True, None
+                    request = messages
+                    if retries or guidance:
+                        prompt = messages[0]["content"] + "\n" + ("\n".join(retries.values()) if retries else guidance)
+                        request = [dict(messages[0], content=prompt), *messages[1:]]
+                    report_only, no_tools = reading.report_mode(closed, direct, retries, isolated=bool(standalone))
+                    if final_scan or delivery:
+                        report_only = no_tools = True
+                    plan_only = plan_hint and not report_only
+                    if plan_only:
+                        request = [*request, {"role": "user", "content": plan_hint}]
+                    elif report_only and not final_scan and (hint := delivery or delegation.report_hint(self.ctx, closed, retries)):
+                        request = [*request, {"role": "user", "content": hint}]
+                    if scan:
+                        request, no_tools = scan.request(), True
+                    try:
+                        from . import persistent
+
+                        # 重连复用未提交的请求，新草稿使用重连事件之后的序号。
+                        def infer(request=request, no_tools=no_tools, internal=bool(scan),
+                                  hold=reading.hold_draft(self.ctx)):
+                            base = self.store.last_seq()
+                            active = True
+                            gate = threading.Lock()
+
+                            def send_delta(text):
+                                # 丢弃已停止、已返回或被重试替换的那次调用的迟到片段。
+                                with gate:
+                                    if active and not internal and not hold and not ev.is_set():
+                                        self.rt.emit(self.sid, "assistant_delta", {"text": text, "base": base}, store=False)
+
+                            try:
+                                specs = [] if no_tools else self.specs
+                                if plan_only:
+                                    specs = [s for s in specs if s["function"]["name"] == "todo_write"]
+                                return self.llm.chat(
+                                    request, tools=specs or None,
+                                    on_delta=send_delta, cancel=ev, max_tokens=None,
+                                    **({"vision_ctx": self.ctx, "page_batch": internal}
+                                       if isinstance(self.llm, OpenAIClient) else {}))
+                            finally:
+                                with gate:
+                                    active = False
+                        res = persistent.infer(self.ctx, infer, ev) if isinstance(self.llm, OpenAIClient) else infer()
+                    except scanread.Rebatch as smaller:
+                        scan.shrink(smaller.args[0])
+                        self.rt.emit(self.sid, "model_retry", {"reason": "page_rebatch"}, revision=rev)
+                        continue
+                    except LLMError as e:
+                        if (getattr(e, "window_exhausted", False) and not (standalone or resized or retries
+                                or scan or report_only or ev.is_set())):
+                            # HTTP 200 也可能只留下几百个输出 token。按安全切点压缩，避免重发同一段历史。
+                            resized = True
+                            messages = self.build(self.store.events(self.sid), ev, overflow=True)
+                        if scan:
+                            scan = None
+                            guidance, direct = delegation.guidance(self.ctx)
+                            closed = direct
+                        if e.kind in RETRY_HINTS and e.kind not in retries and not ev.is_set():
+                            retries[e.kind] = RETRY_HINTS[e.kind]
+                            self.rt.emit(self.sid, "model_retry", {"reason": e.kind}, revision=rev)
+                            continue
+                        if standalone or resized or e.kind != "context" or getattr(e, "window", None) is None:
+                            raise
+                        resized = True
+                        self.rt.emit(self.sid, "notice", {"text": OVERFLOW_NOTE % format(int(e.window), ",")})
+                        messages = self.build(self.store.events(self.sid), ev, overflow=True)
+                        continue
+                    if (self.sub and not self.ctx.read_scope and not self.ctx.text_only and not report_only) or ev.is_set():
+                        break
+                    if scan:
+                        if self.store.session(self.sid)["revision"] != rev:
+                            return None
+                        sent_images = getattr(res, "sent_images", None)
+                        accepted = scan.answer(res.content, res.tool_calls, "arguments", self.ctx, self.tools,
+                                               sent_images=sent_images, usage=res.usage)
+                        if accepted is scanread.MORE:
+                            continue
+                        if accepted:
+                            res.content, call, meta = accepted
+                            res.tool_calls = [call] if call else []
+                            break
+                        self.rt.emit(self.sid, "model_retry", {"reason": scan.retry_reason(self.ctx, sent_images),
+                                                              "usage": res.usage}, revision=rev)
+                        scan = None
+                        guidance, direct = delegation.guidance(self.ctx)
+                        closed = direct
+                        continue
+                    if direct and not retries and not res.tool_calls and not (res.content or "").strip():
+                        # 有的兼容端在历史含工具、收尾请求却不带工具定义时返回空串。保留上下文恢复定义。
+                        direct = False
+                        self.rt.emit(self.sid, "model_retry", {"reason": "empty_final", "usage": res.usage}, revision=rev)
+                        continue
+                    if self.store.session(self.sid)["revision"] != rev:
+                        return None
+                    res.content, auto, note, meta = reading.check_reply(
+                        self.ctx, res.content, res.tool_calls, self.tools, retries, "arguments",
+                        report_only=report_only, isolated=bool(standalone), plan_tool="todo_write" if plan_only else None)
+                    if not note:
+                        if auto:
+                            res.content, res.tool_calls = "", [auto]
+                        break
+                    if meta.get("review_plan"):
+                        plan_hint = completion.delivery_plan_hint(self.ctx)
+                    retries[meta["reason"]] = note
+                    self.rt.emit(self.sid, "model_retry", {**meta, "usage": res.usage}, revision=rev)
+            except completion.Unfinished as exc:
+                if self.store.session(self.sid)["revision"] != rev or ev.is_set():
+                    return None
+                return ("paused", completion.blocked(self.ctx, exc))
             except (Cancelled, LLMError):
                 raise
             except Exception as e:
@@ -359,8 +505,7 @@ class Runner:
             return ("paused", "模型不可用：%s" % e)
         finally:
             with self.rt.cv:
-                if lv.llm_cancel is ev:
-                    lv.llm_cancel = None
+                lv.unregister_model(ev)
         self._notes()
         # 判断"要求变了没有"和写入回复放在同一把锁里，避免和用户插话交错
         with self.rt.cv:
@@ -375,12 +520,15 @@ class Runner:
                     self.rt.emit(self.sid, "error", {"text": "模型连续返回空回复"})
                     return ("paused", "连续失败")
                 return None
-            for c in res.tool_calls or []:
+            proposed = reading.expand_reads(res.tool_calls, "arguments", self.rt, sid=self.sid)
+            for c in proposed:
                 if isinstance(c, dict) and isinstance(c.get("arguments"), dict):
                     c["arguments"] = toolfix(c.get("name"), c["arguments"])
-            calls = self._unique_ids(res.tool_calls, self.store.events(self.sid))
+            calls = self._unique_ids(proposed, self.store.events(self.sid, types=("assistant_message",)))
             self.rt.emit(self.sid, "assistant_message",
-                         {"content": res.content or "", "tool_calls": calls, "usage": res.usage, "endpoint": res.endpoint},
+                         {"content": res.content or "", "tool_calls": calls, "usage": res.usage, "endpoint": res.endpoint,
+                          **({"route": res.route} if getattr(res, "route", None) else {}),
+                          **(meta if meta and "reason" not in meta else {})},
                          revision=rev)
             self.counters.steps += 1
         return None
@@ -394,12 +542,17 @@ class Runner:
 
     def _tell(self, rev, text):
         """程序自己能判断的事（需要看图而没有模型能看）：不发请求，直接用原话告诉用户（docs/操控电脑.md 1.3、7.3）。"""
-        from . import capability
-        fb = capability.FALLBACK.get("image_input", "")
+        from . import capability, filecontext
+        request = filecontext.employee_request(self.store, self.sid, self.store.last_seq() + 1)
+        if request and request.get("files") not in (None, "", "[]"):
+            fb = "附件中的原图尚未全部核实。请切换到能读图的服务后重新核对。"
+        else:
+            fb = capability.FALLBACK.get("image_input", "")
         with self.rt.cv:
             if self.store.session(self.sid)["revision"] != rev:
                 return None
-            self.rt.emit(self.sid, "assistant_message", {"content": text + fb, "tool_calls": [], "usage": {}, "endpoint": ""},
+            self.rt.emit(self.sid, "assistant_message", {"content": text + fb, "tool_calls": [], "usage": {},
+                                                        "endpoint": "", "local_reply": True},
                          revision=rev)
         return None
 
@@ -412,17 +565,17 @@ class Runner:
         out = []
         for c in calls:
             c = dict(c)
-            if not c.get("id") or c["id"] in seen:
+            if not c.get("id") or c["id"] in seen or str(c["id"]).startswith("ptc_"):
                 c["id"] = new_id("call_")
             seen.add(c["id"])
             out.append(c)
         return out
 
-    def build(self, events, cancel):
+    def build(self, events, cancel, *, overflow=False):
         """组装消息；超出预算时先压缩再组装。预算按这一次实际会用的端点算（docs/操控电脑.md 7.3）。
         需要看图而没有任何端点能看：最新一条用户发言带图时抛 LLMError(no_vision)，更早的图换成文字。"""
         fixed = context.estimate([{"role": "system", "content": self.system}]) + context.estimate_tools(self.specs)
-        msgs = self._vision_filter(context.project(events))
+        msgs = self._vision_filter(context.project(events, view_ctx=self.ctx))
         system = [{"role": "system", "content": self.system}]
         plan = getattr(self.llm, "plan", None)
         ep = plan(system + msgs, self.specs or None) if callable(plan) else None
@@ -443,10 +596,17 @@ class Runner:
                 raise
             self.rt.compact_finish(self.sid, done)
             if done:
-                msgs = self._vision_filter(context.project(self.store.events(self.sid)))
-        elif fixed + context.estimate(msgs) > budget:
-            if context.compress(self.rt, self.sid, self.llm, budget - fixed, cancel) is not None:
-                msgs = self._vision_filter(context.project(self.store.events(self.sid)))
+                msgs = self._vision_filter(context.project(self.store.events(self.sid), view_ctx=self.ctx))
+        elif (overflow or fixed + context.estimate(msgs, ep) > budget
+              or context.reported_floor(self.store, self.sid, ep, msgs) > budget):
+            # 服务端已拒绝这份历史。密集编号的实际 token 数可能仍远高于本地估值，
+            # 即使新预算大于估值，也要按安全切点整理后再试。
+            room = budget - fixed
+            if overflow or (len(msgs) >= 3 and msgs[-1].get("role") == msgs[-2].get("role") == "tool"):
+                # 上次批读的实测输入已经触发整理，不能再按偏小的本地估值只压缩用户原话。
+                room = max(800, min(room, context.estimate(msgs, ep)))
+            if context.compress(self.rt, self.sid, self.llm, room, cancel, ep=ep) is not None:
+                msgs = self._vision_filter(context.project(self.store.events(self.sid), view_ctx=self.ctx))
         return system + msgs
 
     def _vision_filter(self, msgs):
@@ -460,6 +620,9 @@ class Runner:
         if capability.last_user_has_images(msgs):
             order, why = caps.candidates(need_vision=True)
             if not order:
+                last = next(m for m in reversed(msgs) if m.get("role") == "user")
+                if not self.rt.cfg.get("model", "local_ocr", default=True) or not capability.inline_allowed(last["content"]):
+                    raise LLMError(capability.NO_OCR_NOTE, "no_vision")
                 got = capability.read_images(msgs)      # 版本 33：模型看不了图 → 本机文字识别把图里的字读出来，接着做
                 if got is None:
                     raise LLMError(why, "no_vision")
@@ -484,11 +647,19 @@ class Runner:
                     store.audit(sid, a, "作废", "用户更改了要求")
                 write_result(rt, sid, c, False, VOID_TEXT, a["id"] if a else None)
             return None
+        handled, status = toolbatch.run(self, pend, amsg["revision"] or 0)
+        if handled:
+            return status
         # 2. 账本里已有这个调用的动作：多半是重启后接着做
         a = action_for(store, sid, call["id"])
         if a:
+            from . import delegation
+            if a["state"] == "running":
+                from .tools.office_checkpoint import reconcile
+                a = reconcile(self.ctx, a, call)
             st = a["state"]
-            if st == "running" and a["tool"] in REENTRANT:
+            if st == "running" and (a["tool"] in REENTRANT or toolflow.can_reenter(self, a, call)
+                                    or toolbatch.interrupted_read(self, a, call)):
                 store.set_action(a["id"], "approved")
                 return self.execute(store.action(a["id"]), call, "恢复后继续")
             if st in ("running", "unknown"):
@@ -499,7 +670,7 @@ class Runner:
                 return self.after(False)
             if st in ("done", "failed"):
                 r = a["result"] or {}
-                write_result(rt, sid, call, r.get("ok", st == "done"), r.get("content", ""), a["id"], truncated=r.get("truncated"),
+                write_result(rt, sid, call, r.get("ok", st == "done"), toolflow.restored_text(r), a["id"], truncated=r.get("truncated"),
                              extra=r.get("extra"))
                 return None
             if st == "denied":
@@ -516,25 +687,9 @@ class Runner:
         # 3. 校验
         tool = self.tools.get(call.get("name"))
         args = call.get("arguments")
-        err = None
-        if not tool:
-            err = "没有这个工具：%s。可用的工具有：%s" % (call.get("name"), "、".join(self.tools))
-        elif call.get("error") or not isinstance(args, dict):
-            err = "参数解析失败：%s。请输出合法的 JSON 对象作为参数。" % (call.get("error") or "参数必须是对象")
-        else:
-            if tool.name in REGISTRY:
-                extra = [k for k in args if k not in tool.props]
-                if extra:
-                    err = unknown_args_text(tool, extra)
-            if not err:
-                try:
-                    err = validate(tool.schema(), args)
-                except Exception:
-                    err = None       # 外部连接器的参数格式可能超出我们的校验范围，交给对方校验
-                if err:
-                    err = "参数有误：%s。请改正后重试。" % err
+        err = toolflow.input_issue(self, call)
         if err:
-            write_result(rt, sid, call, False, err)
+            self.reject(call, err, amsg["revision"])
             return self.after(False)
         # 没带的工具：存在、模式和开关都允许 → 加载它所在的组，照常执行（docs/借鉴开源项目.md 3.4）
         self._touch(tool.name)
@@ -551,7 +706,7 @@ class Runner:
         from . import kb as kbm
         ro = kbm.write_violation(self.ctx, tool.name, args, risk)
         if ro:
-            write_result(rt, sid, call, False, ro)
+            write_result(rt, sid, call, False, toolflow.Issue(ro, "scope_denied"))
             return self.after(False)
         setting = store.tool_setting(tool.name)
         mode = self.cfg.get("approval_mode") or "auto"
@@ -562,11 +717,11 @@ class Runner:
         # 钩子（docs/钩子.md）：工具执行之前、批准之前。能拦下，或者要求先问用户；不能放宽
         hk = hooks.pre_tool(self.ctx, tool, args, risk, call.get("id")) if decision not in ("deny", "refuse") else None
         if hk and hk["decision"] == "deny":
-            write_result(rt, sid, call, False, hk["text"])
+            self.reject(call, toolflow.Issue(hk["text"], "hook_denied"), amsg["revision"])
             return self.after(False)
         hook_ask = bool(hk and hk["decision"] == "ask")
         if self.sub and (decision == "refuse" or hook_ask):
-            write_result(rt, sid, call, False, policy.sub_refuse_text(risk))
+            self.reject(call, toolflow.Issue(policy.sub_refuse_text(risk), "scope_denied"), amsg["revision"])
             return self.after(False)
         if hook_ask and decision == "allow":
             decision = "ask"
@@ -578,11 +733,18 @@ class Runner:
             write_result(rt, sid, call, False, DISABLED_TEXT, a["id"])
             return None
         if decision == "ask":
-            store.set_action(a["id"], "awaiting")
             req = {"action_id": a["id"], "call_id": call["id"], "tool": tool.name, "args": args, "risk": risk}
+            if call.get("parent_action_id"):
+                req["parent_action_id"] = call["parent_action_id"]
             if hook_ask:
                 req["hook"] = {"name": hk["hook"], "reason": hk["reason"]}      # 批准卡片上写明是哪条钩子要求先问
-            rt.emit(sid, "approval_requested", with_display(req, tool, self.ctx, args))
+            display = with_display(req, tool, self.ctx, args)
+            with rt.cv:
+                if rt.action_disabled(a):
+                    write_result(rt, sid, call, False, DISABLED_TEXT, a["id"])
+                    return None
+                store.set_action(a["id"], "awaiting")
+                rt.emit(sid, "approval_requested", display)
             return self.wait_approval(store.action(a["id"]), call)
         store.set_action(a["id"], "approved")
         return self.execute(store.action(a["id"]), call, "自动放行")
@@ -592,12 +754,17 @@ class Runner:
         if name != "tool_load" and not self.sub:
             self.toolset.ensure(name)
 
+    def reject(self, call, message, revision):
+        from .readledger import reject_read
+        a = reject_read(self.store, self.sid, revision or 0, call, message)
+        write_result(self.rt, self.sid, call, False, message, a["id"] if a else None)
+
     def _blocked(self, call, name, args, n):
         """拦下重复的调用：给模型一条结果，记 loop_guard 事件。被拦之后又发同样的调用：停下来问用户。"""
         from . import toolsets
         again = self.guard.block(call["id"], name, args)
         self.rt.emit(self.sid, "loop_guard", {"tool": name, "count": n, "call_id": call["id"]})
-        write_result(self.rt, self.sid, call, False, toolsets.GUARD_TEXT)
+        self.reject(call, toolsets.GUARD_TEXT, self.store.session(self.sid)["revision"])
         if again:
             self.notice(toolsets.GUARD_STOP_TEXT)
             return ("paused", toolsets.GUARD_REASON)
@@ -633,9 +800,11 @@ class Runner:
         finally:
             self.counters.waited += time.time() - t0
         if cur["state"] == "denied":
-            store.audit(self.sid, cur, "用户拒绝", "未执行")
+            by_user = self._was_user_denied(cur)
+            if by_user:
+                store.audit(self.sid, cur, "用户拒绝", "未执行")
             self.set_status("running")
-            write_result(rt, self.sid, call, False, denied_text(cur.get("risk")), cur["id"])
+            write_result(rt, self.sid, call, False, denied_text(cur.get("risk")) if by_user else DISABLED_TEXT, cur["id"])
             return None
         self.set_status("running")
         return self.execute(cur, call, "用户批准")
@@ -648,13 +817,16 @@ class Runner:
             store.set_action(a["id"], "voided")
             store.audit(sid, a, decision, "作废")
             return None
-        if a["digest"] != digest_of(a["tool"], a["args"], a["revision"]) or a["tool"] != call.get("name"):
+        if a["digest"] != digest_of(a["tool"], a["args"], a["revision"]) or a["tool"] != call.get("name") or a["args"] != call.get("arguments"):
             store.set_action(a["id"], "voided")
             store.audit(sid, a, decision, "作废：批准内容不一致")
             write_result(rt, sid, call, False, MISMATCH_TEXT, a["id"])
             return None
         tool = self.tools.get(a["tool"])
         if tool is None:
+            if rt.action_disabled(a):
+                write_result(rt, sid, call, False, DISABLED_TEXT, a["id"])
+                return None
             store.set_action(a["id"], "failed", {"ok": False, "content": "这个工具现在不可用"})
             write_result(rt, sid, call, False, "这个工具现在不可用", a["id"])
             return self.after(False)
@@ -670,55 +842,48 @@ class Runner:
                 store.audit(sid, a, decision, "作废：执行前情况有变")
                 write_result(rt, sid, call, False, DRIFT_TEXT, a["id"])
                 return self.after(False)
-        store.set_action(a["id"], "running")       # 先落盘"正在做"，崩溃后据此判断结果未知
-        rt.emit(sid, "tool_started", with_display({"action_id": a["id"], "call_id": call["id"], "tool": a["tool"], "args": args},
-                                                  tool, self.ctx, args))
+        # 审批、钩子、风险复核都可能耗时。开始执行的分界点必须和员工停止共用一把锁。
+        with rt.cv:
+            if self._check_flags() or store.session(sid)["revision"] != a["revision"]:
+                return None
+            start = rt.start_tool_action(a, sub=self.sub)
+            if start != "allow":
+                write_result(rt, sid, call, False, DISABLED_TEXT if start == "deny" else DRIFT_TEXT, a["id"])
+                return None
+        started = {"action_id": a["id"], "call_id": call["id"], "tool": a["tool"], "args": args}
+        if call.get("parent_action_id"):
+            started["parent_action_id"] = call["parent_action_id"]
+        rt.emit(sid, "tool_started", with_display(started, tool, self.ctx, args))
         self.ctx.call_id, self.ctx.action_id = call["id"], a["id"]
-        limit = context.result_chars(self.cfg, rt)
-        if hasattr(tool, "display") and tool.display is not None:
-            limit = max(limit, 60000)     # 页面概况自己按预算裁剪过，这里不再截
-        truncated = False
+        from . import delegation
         image = None
         extra = None
         try:
-            result = tool.handler(self.ctx, **args)
+            from . import cancellation
+            result = cancellation.invoke(tool.handler, self.ctx, args, tool=tool)
             image = getattr(result, "images", None) or getattr(result, "image", None)
             extra = getattr(result, "extra", None)
-            text, truncated = to_text(result, limit)
-            if truncated:
-                full, _ = to_text(result, 1 << 60)
-                text += "\n（结果过长已截断，完整内容在 %s，需要时用 read_file 读取）" % self._save_full(a["id"], full)
+            text = to_text(result, 1 << 60)[0]
             ok = True
+        except delegation.Deferred as e:
+            store.set_action(a["id"], "approved")
+            self.notice(str(e))
+            return ("paused", "有分组待继续")
         except Interrupt as e:
             if e.kind == "pause" or (e.kind == "stale" and not self.sub):
                 store.set_action(a["id"], "approved")   # 等人的工具没有副作用，恢复后重新进入
             return None
-        except (ToolError, policy.PathError) as e:
-            ok, text = False, str(e)
         except Shutdown:
             raise
         except Exception as e:
-            ok, text = False, "工具内部错误：%s: %s" % (type(e).__name__, e)
+            if stop := toolflow.interrupted_child_read(self, a, e):
+                if stop == "shutdown":
+                    raise Shutdown() from None
+                raise Interrupt(stop) from None
+            ok, text = False, toolflow.failure(e)
         finally:
             self.ctx.call_id = self.ctx.action_id = None
-        if ok:
-            text += hooks.post_tool(self.ctx, tool, args, text, call["id"])     # 钩子补充给模型的话接在结果后面
-        text = rt.mq.record_action_result(self.ctx, a["id"], call["id"], ok, text, truncated, extra)
-        write_result(rt, sid, call, ok, text, a["id"], truncated=truncated, image=image if ok else None,
-                     extra=extra if ok else None)
-        self.guard.record(a["tool"], args, ok, text)
-        if ok and a["tool"] == "skill_load":
-            self.toolset.after_skill_load((args or {}).get("name"))
-        store.audit(sid, store.action(a["id"]), decision, "成功" if ok else "失败", ("%s → %s" % (_args_digest(args), text[:150])))
-        return self.after(ok)
-
-    def _save_full(self, aid, full):
-        d = os.path.join(self.ws["path"], policy.INTERNAL_DIR, "scratch", self.sid)
-        os.makedirs(d, exist_ok=True)
-        p = os.path.join(d, aid + ".txt")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(full)
-        return policy.relpath(self.ws["path"], p)
+        return toolflow.commit(self, a, call, decision, ok, text, image=image, extra=extra)[1]
 
     def after(self, ok):
         """记连续失败次数，到上限就停下来问人。"""

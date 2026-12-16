@@ -42,17 +42,18 @@ class MessageQueue:
         self.rt = rt
 
     # ---- 读 ----
-    def rows(self, sid):
-        return self.rt.store.q("SELECT id, payload, created FROM message_queue WHERE session_id=? ORDER BY created, rowid", (sid,))
+    def rows(self, sid, *, snapshot=None):
+        store = self.rt.store if snapshot is None else snapshot
+        return store.q("SELECT id, payload, created FROM message_queue WHERE session_id=? ORDER BY created, rowid", (sid,))
 
     def count(self, sid):
         r = self.rt.store.one("SELECT COUNT(*) AS n FROM message_queue WHERE session_id=?", (sid,))
         return int(r["n"]) if r else 0
 
-    def items(self, sid):
+    def items(self, sid, *, snapshot=None):
         """给界面的：[{id, text, files, images, skill, deep, created}]，按发的顺序。"""
         out = []
-        for r in self.rows(sid):
+        for r in self.rows(sid, snapshot=snapshot):
             try:
                 p = json.loads(r["payload"])
             except ValueError:
@@ -69,7 +70,7 @@ class MessageQueue:
     def set_steer(self, sid, qid, on=True):
         """把排着的一条改成"插话"（或改回排队）。带附件、技能的不能插。返回改没改成。"""
         with self.rt.cv:
-            if on and self.rt.handoff_seq(sid):
+            if on and (self.rt.handoff_seq(sid) or self.rt.is_stopping(sid)):
                 return False
             r = self.rt.store.one("SELECT id, payload FROM message_queue WHERE session_id=? AND id=?", (sid, qid))
             if not r:
@@ -94,7 +95,8 @@ class MessageQueue:
         events = []
         with rt.cv:
             with rt.store.tx():
-                if ok and not ctx.is_sub and not rt.handoff_seq(sid):
+                if (ok and not ctx.is_sub and not getattr(ctx, "program_parent", None)
+                        and not rt.handoff_seq(sid) and not rt.is_stopping(sid)):
                     for row in self.rows(sid):
                         p = json.loads(row["payload"])
                         if not p.get("steer"):
@@ -104,7 +106,10 @@ class MessageQueue:
                 if events:
                     code = steer_code(rt.cfg.home, ctx.ws["id"])
                     text += "\n\n" + STEER_HEAD % code + "\n" + "\n".join(e["payload"]["text"] for e in events) + "\n" + STEER_TAIL
-                result = {"ok": ok, "content": text, "truncated": truncated}
+                from .toolflow import result_code, retryable
+                code = result_code(ok, text)
+                result = {"ok": ok, "content": text, "truncated": truncated, "code": code,
+                          "retryable": False if ok else retryable(rt.store.action(action_id)["tool"], code)}
                 if ok and extra:
                     result["extra"] = extra
                 rt.store.set_action(action_id, "done" if ok else "failed", result)
@@ -182,7 +187,7 @@ class MessageQueue:
         auto=True（上一轮刚结束时自动调的）：只有上一轮正常做完才接着发。返回交出去的那条的 id，没交就是 None。"""
         rt = self.rt
         with rt.cv:
-            if rt.closing or rt.handoff_seq(sid):
+            if rt.closing or rt.handoff_seq(sid) or rt.is_stopping(sid):
                 return None
             s = rt.store.session(sid)
             if not s:
@@ -209,7 +214,7 @@ class MessageQueue:
         rt = self.rt
         with rt.cv:
             r = rt.store.one("SELECT id, payload FROM message_queue WHERE session_id=? AND id=?", (sid, qid))
-            if not r or rt.closing or rt.handoff_seq(sid):
+            if not r or rt.closing or rt.handoff_seq(sid) or rt.is_stopping(sid):
                 return False
             self._deliver_row(sid, r)
             return True

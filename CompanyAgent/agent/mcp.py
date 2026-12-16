@@ -3,11 +3,13 @@
 启动子进程，按行收发 JSON-RPC：initialize → notifications/initialized → tools/list → tools/call。
 读线程按 id 把响应交给等待的请求；每个请求最多等 30 秒。"""
 from __future__ import annotations
-import json, os, re, subprocess, threading
+import json, os, re, subprocess, threading, time
+import queue
 from collections import deque
 from .tools import Tool, ToolError
 
 PROTOCOL_VERSION = "2025-06-18"
+INTERRUPTED = "已中断等待本次连接器请求，外部处理结果未知。请先核实，不要直接重做。"
 
 
 class MCPError(Exception):
@@ -29,7 +31,8 @@ class MCPClient:
         self._pending = {}
         self._next = 0
         self._lock = threading.Lock()
-        self._wlock = threading.Lock()
+        # 一个进程只有一个写线程。共享服务不读管道时，请求线程仍能响应取消和超时。
+        self._out = queue.Queue(maxsize=64)
         self._stderr = deque(maxlen=20)
         self._dead = False
         self._threads = []
@@ -42,6 +45,7 @@ class MCPClient:
         except OSError as e:
             raise MCPError("无法启动 %s：%s" % (self.command[0], e))
         self._threads = [threading.Thread(target=self._read, daemon=True, name="mcp-" + self.name),
+                         threading.Thread(target=self._write, daemon=True, name="mcp-write-" + self.name),
                          threading.Thread(target=self._drain, daemon=True, name="mcp-err-" + self.name)]
         for t in self._threads:
             t.start()
@@ -63,11 +67,8 @@ class MCPClient:
         p = self.proc
         if p is None:
             return
-        try:
-            if p.stdin:
-                p.stdin.close()
-        except Exception:
-            pass
+        self._dead = True
+        self._fail_all("连接器已关闭")
         try:
             p.terminate()
             p.wait(2)
@@ -79,13 +80,12 @@ class MCPClient:
                 pass
         for t in self._threads:
             t.join(1)
-        for f in (p.stdout, p.stderr):
+        for f in (p.stdin, p.stdout, p.stderr):
             try:
                 if f:
                     f.close()
             except Exception:
                 pass
-        self._fail_all("连接器已关闭")
 
     # ---- 收发 ----
     def _read(self):
@@ -128,6 +128,10 @@ class MCPClient:
             pass
 
     def _fail_all(self, why):
+        try:
+            self._out.put_nowait(None)
+        except queue.Full:
+            pass  # 取下一项前会看到 _dead。
         with self._lock:
             slots = list(self._pending.values())
             self._pending.clear()
@@ -135,13 +139,54 @@ class MCPClient:
             s["why"] = why
             s["ev"].set()
 
-    def _send(self, obj, quiet=False):
-        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    def _write(self):
         try:
-            with self._wlock:
-                self.proc.stdin.write(data)
+            while not self._dead:
+                item = self._out.get()
+                if item is None or self._dead:
+                    return
+                rid, data = item
+                if rid is not None:
+                    with self._lock:
+                        slot = self._pending.get(rid)
+                        if slot is None or time.monotonic() >= slot["deadline"]:
+                            continue
+                        if slot["cancel"] is not None and slot["cancel"].is_set():
+                            continue
+                        data = slot.pop("out")
+                        slot["sending"] = True
+                        del slot
+                # 进程用无缓冲管道。大请求一次 write 可能只接受前一段。
+                view = memoryview(data)
+                while view:
+                    n = self.proc.stdin.write(view)
+                    if not n:
+                        raise OSError("管道已关闭")
+                    view = view[n:]
                 self.proc.stdin.flush()
-        except (OSError, ValueError, AttributeError) as e:
+                del view, data, item
+        except (OSError, ValueError, AttributeError):
+            self._dead = True
+            self._fail_all("无法写入连接器管道，结果未知。请核实后再试。")
+
+    def _send(self, obj, quiet=False, rid=None):
+        try:
+            data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+            if self._dead or self.proc is None:
+                raise OSError("进程已关闭")
+            if rid is not None:
+                # 队列只留请求号，用户停止时清掉 pending 即可释放并作废未下发的内容。
+                with self._lock:
+                    slot = self._pending.get(rid)
+                    if slot is None:
+                        return
+                    slot["out"] = data
+                data = None
+            self._out.put_nowait((rid, data))
+        except queue.Full:
+            if not quiet:
+                raise MCPError("连接器「%s」发送队列已满，本次请求未发出。" % self.name) from None
+        except (OSError, TypeError, ValueError, AttributeError) as e:
             if not quiet:
                 raise MCPError("连接器「%s」不可用：%s" % (self.name, e))
 
@@ -149,27 +194,42 @@ class MCPClient:
         t = " | ".join(x for x in list(self._stderr)[-3:] if x)
         return ("（%s）" % t[:300]) if t else ""
 
-    def request(self, method, params=None, timeout=None):
+    def request(self, method, params=None, timeout=None, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise MCPError("已停止，未发送连接器请求。")
         if self._dead:
             raise MCPError("连接器「%s」已退出%s" % (self.name, self._tail()))
+        deadline = time.monotonic() + (timeout or self.timeout)
         with self._lock:
             self._next += 1
             rid = self._next
-            slot = {"ev": threading.Event(), "msg": None}
+            slot = {"ev": threading.Event(), "msg": None, "deadline": deadline, "cancel": cancel, "sending": False}
             self._pending[rid] = slot
         msg = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
         try:
-            self._send(msg)
+            self._send(msg, rid=rid)
         except MCPError:
             with self._lock:
                 self._pending.pop(rid, None)
             raise
-        if not slot["ev"].wait(timeout or self.timeout):
-            with self._lock:
-                self._pending.pop(rid, None)
-            raise MCPError("连接器「%s」响应超时（%d 秒）" % (self.name, timeout or self.timeout))
+        while not slot["ev"].is_set():
+            left = deadline - time.monotonic()
+            if left <= 0 or (cancel is not None and cancel.is_set()):
+                with self._lock:
+                    pending = self._pending.pop(rid, None)
+                if pending is None:
+                    # 读线程已接到结果，正在唤醒本线程。
+                    slot["ev"].wait(.1)
+                    break
+                if method == "tools/call" and pending["sending"]:
+                    self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                "params": {"requestId": rid, "reason": "interrupted"}}, quiet=True)
+                if cancel is not None and cancel.is_set():
+                    raise MCPError(INTERRUPTED)
+                raise MCPError("连接器「%s」响应超时（%g 秒）" % (self.name, timeout or self.timeout))
+            slot["ev"].wait(min(left, .05) if cancel is not None else left)
         m = slot["msg"]
         if m is None:
             raise MCPError("连接器「%s」：%s%s" % (self.name, slot.get("why") or "没有响应", self._tail()))
@@ -195,8 +255,8 @@ class MCPClient:
                 break
         return out
 
-    def call_tool(self, name, arguments):
-        r = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+    def call_tool(self, name, arguments, *, cancel=None):
+        r = self.request("tools/call", {"name": name, "arguments": arguments or {}}, cancel=cancel)
         parts = []
         for c in r.get("content") or []:
             t = c.get("type")
@@ -252,7 +312,7 @@ class MCPHttpClient(MCPClient):
     def close(self):
         self._dead = True
 
-    def _post(self, msg, timeout=None):
+    def _post(self, msg, timeout=None, cancel=None):
         import urllib.error, urllib.request
         head = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION, "User-Agent": "CompanyAgent-mcp/1"}
@@ -261,7 +321,8 @@ class MCPHttpClient(MCPClient):
             head["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(self.url, data=json.dumps(msg).encode("utf-8"), headers=head, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+            from .modelprotocol import opener
+            with opener({"internal": False}, cancel).open(req, timeout=timeout or self.timeout) as r:
                 sid = r.headers.get("Mcp-Session-Id")
                 if sid:
                     self.session_id = sid
@@ -298,7 +359,9 @@ class MCPHttpClient(MCPClient):
             raise MCPError("连接器「%s」没有给出这次请求的结果" % self.name)
         return m
 
-    def request(self, method, params=None, timeout=None):
+    def request(self, method, params=None, timeout=None, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise MCPError("已停止，未发送连接器请求。")
         if self._dead:
             raise MCPError("连接器「%s」已经断开" % self.name)
         with self._lock:
@@ -307,7 +370,18 @@ class MCPHttpClient(MCPClient):
         msg = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
-        m = self._post(msg, timeout)
+        try:
+            m = self._post(msg, timeout, cancel)
+        except MCPError:
+            if method != "tools/call" or cancel is None or not cancel.is_set():
+                raise
+            # 中断流式 HTTP 不能证明服务端已停止。通知只指向这一个普通工具请求。
+            try:
+                self._post({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                            "params": {"requestId": rid, "reason": "interrupted"}}, timeout=.5)
+            except MCPError:
+                pass
+            raise MCPError(INTERRUPTED) from None
         if "error" in m:
             err = m["error"] or {}
             raise MCPError("连接器「%s」报错：%s" % (self.name, (err.get("message") if isinstance(err, dict) else None) or err))
@@ -368,8 +442,12 @@ def wrap_tools(server, client, rt=None):
 def _handler(client, orig):
     # 第一个位置参数是 ctx；用 *pos 接收，避免和工具自己的参数名冲突
     def handler(*pos, **args):
+        from .cancellation import tool_request
         try:
-            return client.call_tool(orig, args)
+            with tool_request(pos[0] if pos else None) as cancel:
+                if cancel is None:
+                    return client.call_tool(orig, args)
+                return client.call_tool(orig, args, cancel=cancel)
         except MCPError as e:
             raise ToolError(str(e))
     return handler

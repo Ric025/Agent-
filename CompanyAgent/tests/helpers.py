@@ -101,9 +101,12 @@ class Env:
         return p
 
     def own(self, rel):
-        import time, uuid
+        import hashlib, time, uuid
+        with open(os.path.join(self.root, rel), "rb") as f:
+            data = f.read()
         self.rt.store.x("INSERT INTO artifacts(id,session_id,workspace_id,path,version,hash,size,note,created) VALUES(?,?,?,?,?,?,?,?,?)",
-                        ("f_" + uuid.uuid4().hex[:12], "", self.ws["id"], rel.replace(os.sep, "/"), 1, "", 0, "测试", time.time()))
+                        ("f_" + uuid.uuid4().hex[:12], "", self.ws["id"], rel.replace(os.sep, "/"), 1,
+                         hashlib.sha256(data).hexdigest()[:16], len(data), "测试", time.time()))
 
     def read(self, rel):
         with open(os.path.join(self.root, rel), encoding="utf-8") as f:

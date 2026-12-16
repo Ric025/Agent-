@@ -137,12 +137,20 @@ class Races(Case):
         self.assertEqual([x["payload"]["content"] for x in e.events(sid, ("assistant_message",))], ["真正的回答"])
 
     def test_concurrent_tasks(self):
-        e = self.env([], mock=MockLLM([{"content": "", "tool_calls": [("list_dir", {"path": "."})]}, {"content": "完"}] * 20, delay=0.01))
-        # 共用一个假模型：脚本按到达顺序弹出，所以只检查每个任务都正常结束
+        # 共享服务按本次请求的进度作答。并发顺序不能破坏某个任务的调用与回复配对。
+        def answer(messages, tools):
+            user = next(m["content"] for m in messages if m["role"] == "user")
+            if any(m["role"] == "tool" for m in messages):
+                return {"content": "完成 " + user}
+            return tc(("list_dir", {"path": "."}))
+        e = self.env([], mock=MockLLM([answer] * 18, delay=0.01))
         sids = [e.start("任务 %d" % i) for i in range(6)]
-        for sid in sids:
+        for i, sid in enumerate(sids):
             self.assertTrue(e.rt.wait_idle(sid, 10))
-            self.assertIn(e.status(sid), ("done",))
+            self.assertEqual(e.status(sid), "done")
+            self.assertEqual([a["tool"] for a in e.rt.store.actions(sid)], ["list_dir"])
+            self.assertEqual(e.events(sid, ("assistant_message",))[-1]["payload"]["content"], "完成 任务 %d" % i)
+        self.assertEqual(len(e.mock.calls), 12)
 
 
 if __name__ == "__main__":

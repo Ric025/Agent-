@@ -61,6 +61,8 @@ class FakeOpenAI:
                 body = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
+                if code in (429, 503) and getattr(fake, "retry_after", None) is not None:
+                    self.send_header("Retry-After", str(fake.retry_after))
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -99,14 +101,23 @@ class FakeOpenAI:
                     chunks = []
                     if msg.get("content"):
                         chunks.append({"choices": [{"index": 0, "delta": {"content": msg["content"]}}]})
+                    for fragment in msg.get("_fragments", []):
+                        chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": fragment}}]})
                     for i, tc in enumerate(msg.get("tool_calls") or []):
                         chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [dict(tc, index=i)]}}]})
-                    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                   "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
-                    raw = "".join("data: %s\n\n" % json.dumps(c, ensure_ascii=False) for c in chunks) + "data: [DONE]\n\n"
+                    if msg.get("_usage_only"):
+                        chunks.append({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}})
+                    end = msg.get("_finish", "stop")
+                    if end is not None:
+                        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": end}],
+                                       "usage": msg.get("_usage", {"prompt_tokens": 1, "completion_tokens": 1})})
+                    raw = "".join("data: %s\n\n" % json.dumps(c, ensure_ascii=False) for c in chunks)
+                    if msg.get("_done", True):
+                        raw += "data: [DONE]\n\n"
                     self.send(200, raw=raw.encode("utf-8"), ctype="text/event-stream")
                 else:
-                    self.send(200, {"choices": [{"index": 0, "message": msg, "finish_reason": "stop"}], "usage": {}})
+                    self.send(200, {"choices": [{"index": 0, "message": msg,
+                                                "finish_reason": msg.get("_finish", "stop")}], "usage": {}})
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True

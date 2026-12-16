@@ -94,6 +94,7 @@ class CheckEnv(unittest.TestCase):
         self.assertIn(p.returncode, (0, 1), p.stderr.decode("utf-8", "replace"))
         d = json.loads(p.stdout.decode("utf-8"))
         titles = [s["title"] for s in d["sections"]]
+        self.assertIn("Windows 桌面", titles)
         for t in ("电脑", "Python", "依赖", "执行内核", "模型和服务", "操作网页"):
             self.assertIn(t, titles)
         feats = {x["name"]: x for x in d["features"]}

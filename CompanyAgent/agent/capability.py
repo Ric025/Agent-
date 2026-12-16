@@ -10,7 +10,7 @@
 优先级：端点自己的 caps > 全局 model.caps > 探测结果 > 未知。探测结果存在账本的 meta 里，键里带端点地址和模型名。
 只用标准库。"""
 from __future__ import annotations
-import base64, json, re, socket, struct, threading, time, urllib.error, urllib.request, zlib
+import base64, http.client, json, re, socket, struct, threading, time, urllib.error, urllib.request, zlib
 
 CAPS = ("tools", "vision", "pointing")
 FEATURES = (("image_input", "看图片附件"), ("browser", "操作网页"), ("browser_vision", "看网页截图"),
@@ -23,6 +23,7 @@ FALLBACK = {"desktop": "网页上的事可以改用「操作网页」来做。",
             "image_input": "可以把图里的内容用文字发来，或者上传文档。"}
 OCR_VIA = "本机文字识别"     # 模型看不了图、本机有文字识别时，"看图片附件"由它顶上：图先认成字再给模型
 PROBE_TIMEOUT = 10
+INTERNAL_PROBE_TIMEOUT = 30  # 自部署服务在排队或首次加载时，推理可能比 /models 慢得多
 VISION_PROBE_TIMEOUT = 30   # 第一次看图要加载视觉部分，比普通请求慢
 WATCH_SECONDS = 60          # 后台每隔多久看一眼各端点在不在线
 META_PREFIX = "caps:"
@@ -44,6 +45,8 @@ def model_reason(fid, cap, multi, need_ctx=None):
         return "当前模型的上下文太小（至少要 %dK），无法使用「%s」。" % (k, name)
     if cap == "combo":
         return "接入的模型没有一个能同时满足「%s」的全部要求，无法使用。" % name
+    if cap == "outside":
+        return "「资料不外传」开着，没有获准使用的模型，无法使用「%s」。" % name
     return "%s%s，无法使用「%s」。" % ("接入的模型都" if multi else "当前模型", _cap_words(cap), name)
 
 
@@ -61,6 +64,16 @@ def setting_reason(fid):
 
 def ep_key(ep):
     return "%s|%s" % (str(ep.get("base_url") or "").rstrip("/"), ep.get("model") or "")
+
+
+def use_catalog(ep):
+    """模型服务没报上下文大小、设置里也没填时，按不按模型名认（agent/modelinfo.py）。
+    版本 37：默认认，自己部署的也一样——版本 35、36 对自己部署的默认不认，服务不报时就落到 32,768，
+    大模型读文件又变得一次只读一点。认出来的数不是"服务报的"：来源记 known，太大的先按 model.context_use_max 用，
+    装不下时从报错里学到真正的上限；服务一旦报了就按服务的。这个模型明确选了"仅按服务或手填"（false）的不认。"""
+    if isinstance(ep.get("context_from_name"), bool):
+        return ep["context_from_name"]
+    return True
 
 
 def ep_name(ep, i=0):
@@ -104,6 +117,11 @@ class Capabilities:
         if not eps and self.mock():
             return [dict(DEMO_ENDPOINT)]      # 演示模型不用配地址；程序默认一条模型都不预填（版本 34），这里给它一条看得见的
         return eps
+
+    def _allowed(self, ep):
+        """仅本机演示占位符没有服务地址。网络请求仍由 egress.current_endpoint 单独校验。"""
+        from . import egress
+        return (self.mock() and ep == DEMO_ENDPOINT) or egress.endpoint_allowed(ep, self.cfg)
 
     def multi(self):
         return len(self.endpoints()) > 1
@@ -152,7 +170,7 @@ class Capabilities:
         det = int(det) if isinstance(det, (int, float)) and not isinstance(det, bool) and det >= CTX_FLOOR else None
         learned = st.get("context_source") == "error"
         known = None
-        if isinstance(ep, dict) and self.auto():
+        if isinstance(ep, dict) and self.auto() and use_catalog(ep):
             from . import modelinfo
             known = modelinfo.known_context(ep.get("model"))
         if own is not None:
@@ -178,26 +196,61 @@ class Capabilities:
         return self.context_plan(ep)["window"]
 
     def image_limit(self, ep):
-        """这个模型一次请求最多带几张图：模型服务报过"图片太多"就按它说的，否则 IMAGE_LIMIT。"""
-        v = self.stored(ep).get("image_limit") if isinstance(ep, dict) else None
-        return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else IMAGE_LIMIT
+        """手写的是请求上限，服务实际接受得更少时按较小值分批。"""
+        if not isinstance(ep, dict):
+            return IMAGE_LIMIT
+        configured = ep.get("max_images")
+        ceiling = configured if type(configured) is int and configured > 0 else IMAGE_LIMIT
+        learned = self.stored(ep).get("image_limit")
+        return min(ceiling, learned) if type(learned) is int and learned >= 0 else ceiling
+
+    def visual_endpoint(self):
+        """选能处理本次图片的端点来算预算，首选的纯文本模型可能有完全不同的窗口。"""
+        order, _ = self.candidates(need_vision=True, need_tools=True)
+        return self.endpoints()[order[0]] if order else self.front()
+
+    def _picture_budget(self, ep, allowance):
+        from . import context
+        window = self.window(ep)
+        per_picture = context.image_tokens(ep)
+        count = window // allowance
+        if per_picture > context.IMAGE_TOKENS and isinstance(ep, dict):
+            # 继续给正文和工具留出原有余量，图片预算只会把原来的批量调小。
+            room = window - self.output_of(ep) - 1024
+            count = min(count, room // (per_picture + allowance - context.IMAGE_TOKENS))
+        return min(self.image_limit(ep), max(1, count))
+
+    def batch_images(self, ep=None):
+        ep = ep if isinstance(ep, dict) else self.visual_endpoint()
+        return self._picture_budget(ep, 4000)
+
+    def request_image_limit(self, ep):
+        """直接粘贴的原图也遵守显式的单图预算。没有手填时沿用网关上限。"""
+        from . import context
+        if context.image_tokens(ep) > context.IMAGE_TOKENS:
+            return self.batch_images(ep)
+        return self.image_limit(ep)
+
+    def scan_pages(self, ep):
+        """独立逐页抄录无需携带全部历史。给每页留出图片、正文和输出的空间。"""
+        return min(self.batch_images(ep), 8, max(1, self.window(ep) // 8192), max(1, self.output_of(ep) // 192))
 
     def view_count(self, ep=None):
         """读文件一次带几张图给模型看：最多 VIEW_IMAGES 张；上下文小的少带（每 16K 一张，至少 1 张）；
         不超过模型服务一次收的张数。"""
-        ep = ep if isinstance(ep, dict) else self.front()
-        try:
-            w = int(self.window(ep))
-        except Exception:
-            w = 32768
-        lim = self.image_limit(ep) if isinstance(ep, dict) else IMAGE_LIMIT
-        return max(1, min(VIEW_IMAGES, lim, w // 16000))
+        ep = ep if isinstance(ep, dict) else self.visual_endpoint()
+        return max(1, min(VIEW_IMAGES, self._picture_budget(ep, 16000)))
 
     def learn_image_limit(self, ep, said=None, sent=0):
         """模型服务说图片太多：记下上限（它说了数就用它的；没说就比这次带的少一半，最少 1）。返回记下的数。"""
         n = said if isinstance(said, int) and said >= 0 else max(1, int(sent or 2) // 2)
-        self.save(ep, {"image_limit": n})
-        return n
+        with self.lock:
+            # 并行批次的失败可能乱序返回。较早发出的请求不能抬高刚收紧的上限。
+            learned = self.stored(ep).get("image_limit")
+            if type(learned) is int and learned >= 0:
+                n = min(learned, n)
+            self.save(ep, {"image_limit": n})
+            return self.image_limit(ep)
 
     def output_of(self, ep, asked=None):
         """这个模型一次最多让它写多少 token（agent/context.py 的 max_output）。"""
@@ -207,7 +260,7 @@ class Capabilities:
 
     def front(self):
         """排在最前面、活着的端点（没有端点时 None）：没指定端点的地方按它的上下文算。"""
-        eps = self.endpoints()
+        eps = [e for e in self.endpoints() if self._allowed(e)]
         live = [e for e in eps if self.is_alive(e) is not False] or eps
         return live[0] if live else None
 
@@ -246,7 +299,7 @@ class Capabilities:
         mockv = {"tools": True, "vision": False, "pointing": False}
         out = {"name": ep_name(ep, i), "model": ep.get("model") or "", "alive": self.is_alive(ep)}
         from . import egress
-        if not egress.endpoint_allowed(ep, self.cfg):
+        if not self._allowed(ep):
             out["outside"] = True           # 在公司外面，「资料不外传」开着：不用它（设置页上写明）
             out["outside_host"] = egress.host_of(ep.get("base_url"))
         src = {}
@@ -261,8 +314,14 @@ class Capabilities:
                 out[c], src[c] = _norm_cap(c, probed[c]), "probe"
             else:
                 out[c], src[c] = None, "unknown"
+        if probed.get("image_limit") == 0 and probed.get("vision") is False:
+            # 真请求被服务拒收，允许下一次成功的看图探测解除，避免继续按配置发图。
+            out["vision"], src["vision"] = False, "probe"
+            out["pointing"], src["pointing"] = False, "probe"
         plan = self.context_plan(ep)
         out["context"] = plan["window"]
+        out["batch_images"] = self.batch_images(ep) if out["vision"] is True else None
+        out["view_count"] = self.view_count(ep) if out["batch_images"] else None
         cd = probed.get("context_detected")
         out["context_detected"] = int(cd) if isinstance(cd, (int, float)) and not isinstance(cd, bool) else None
         out["context_source"] = plan["source"]            # config / clamped / detected / error / known / default
@@ -289,6 +348,7 @@ class Capabilities:
     def summary(self, models=None):
         """7.5 节的 model：tools、vision、pointing 任一个端点有就算有；context 取排在最前面、活着的端点的。"""
         models = self.models() if models is None else models
+        models = [m for m in models if not m.get("outside")]
         if not models:
             ctx = int(self.cfg.get("model", "context_window", default=32768) or 32768)
             return {"tools": None, "vision": None, "pointing": None, "context": ctx, "context_detected": None,
@@ -334,8 +394,10 @@ class Capabilities:
         if fid == "browser_vision":
             return ["tools", "vision"], MIN_CONTEXT["browser_vision"]
         if fid == "desktop":
+            from . import desktop
+            driver = desktop.current()
             req = ["tools"]
-            if self.cfg.get("desktop", "require_vision", default=True) is not False:
+            if not getattr(driver, "structured", False) and self.cfg.get("desktop", "require_vision", default=True) is not False:
                 req += ["vision", "pointing"]
             return req, MIN_CONTEXT["desktop"]
         return [], 0
@@ -343,8 +405,11 @@ class Capabilities:
     def _model_check(self, fid, models):
         """返回 (ok, unknown, via, 失败的那一项)。"""
         req, min_ctx = self.needs(fid)
-        live = [m for m in models if m["alive"] is not False]
-        pool = live or models           # 全都连不上时按全部端点算，免得掉线时功能状态来回变
+        allowed = [m for m in models if not m.get("outside")]
+        if models and not allowed:
+            return False, False, "", "outside"
+        live = [m for m in allowed if m["alive"] is not False]
+        pool = live or allowed         # 暂时掉线可以重试，已禁用的端点不能贡献能力。
         unknown_hit = None
         for m in pool:
             if m["context"] < min_ctx:
@@ -374,14 +439,16 @@ class Capabilities:
         for fid, name in FEATURES:
             st = {"id": fid, "name": name, "ok": True, "unknown": False, "reason_kind": "", "reason": "", "via": "",
                   "fallback": ""}
-            if fid in ("browser", "browser_vision") and self.cfg.get("browser", "enabled", default=True) is False:
+            if fid == "desktop" and self.cfg.get("desktop", "enabled", default=True) is False:
+                st.update(ok=False, reason_kind="setting", reason=setting_reason(fid))
+            elif fid in ("browser", "browser_vision") and self.cfg.get("browser", "enabled", default=True) is False:
                 st.update(ok=False, reason_kind="setting", reason=setting_reason("browser"))
             elif fid == "browser_vision" and not out["browser"]["ok"]:
                 b = out["browser"]
                 st.update(ok=False, reason_kind=b["reason_kind"], reason=b["reason"])
             else:
                 ok, unk, via, miss = self._model_check(fid, models)
-                if not ok and fid == "image_input" and _ocr_ready():
+                if not ok and fid == "image_input" and self.cfg.get("model", "local_ocr", default=True) and _ocr_ready():
                     st.update(via=OCR_VIA, by_ocr=True)        # 版本 33：照常收图，图里的字本机认出来给模型
                 elif not ok:
                     _, min_ctx = self.needs(fid)
@@ -446,10 +513,9 @@ class Capabilities:
         """这个功能实际会用哪个端点：它的上下文（页面概况的预算按它算）。"""
         f = self.feature(fid)
         for i, ep in enumerate(self.endpoints()):
-            if ep_name(ep, i) == f.get("via"):
+            if ep_name(ep, i) == f.get("via") and self._allowed(ep):
                 return self.context_of(ep)
-        eps = self.endpoints()
-        return self.context_of(eps[0]) if eps else int(self.cfg.get("model", "context_window", default=32768) or 32768)
+        return self.window()
 
     # ---- 每次调模型时选端点（7.3） ----
     def qualifies(self, ep, i, vision=False, tools=False):
@@ -460,7 +526,7 @@ class Capabilities:
             return False
         return True
 
-    def candidates(self, need_tools=False, need_vision=False, size=0, sticky=0, max_output=None):
+    def candidates(self, need_tools=False, need_vision=False, size=0, sticky=0, max_output=None, images=0):
         """按优先顺序给出这次请求可以用的端点下标：活着、够格（看图是硬条件，工具调用尽量满足）、装得下。
         sticky：这次运行已经换到的端点，只往后（往上）换。返回 (下标列表, 不够格的原因)。"""
         eps = self.endpoints()
@@ -468,7 +534,7 @@ class Capabilities:
             return [], ""
         # 版本 33「资料不外传」：地址在公司外面的模型不用（对话里有文件、资料库的内容，不能发出去）
         from . import egress
-        allowed = [i for i, ep in enumerate(eps) if egress.endpoint_allowed(ep, self.cfg)]
+        allowed = [i for i, ep in enumerate(eps) if self._allowed(ep)]
         if not allowed:
             return [], egress.OUTSIDE_MODEL % (egress.host_of(eps[0].get("base_url")) or "地址没填")
         live = [i for i in allowed if self.is_alive(eps[i]) is not False] or allowed
@@ -480,11 +546,19 @@ class Capabilities:
             tl = [i for i in pool if self.qualifies(eps[i], i, tools=True)]
             pool = tl or pool
         # 装不装得下：每个模型按它自己一次写多少算（版本 34；以前一律按 4096）
-        fits = [i for i in pool if self.context_of(eps[i]) - (max_output or self.output_of(eps[i])) - 1024 >= size] if size else pool
+        from . import context
+
+        def fits_request(ep):
+            # size 已按默认图片开销估算。候选服务的视觉编码方式可能不同。
+            adjusted = size + images * (context.image_tokens(ep) - context.IMAGE_TOKENS)
+            return self.context_of(ep) - (max_output or self.output_of(ep)) - 1024 >= adjusted
+
+        fits = [i for i in pool if fits_request(eps[i])] if size else pool
         base = fits or pool
         up = [i for i in base if i >= sticky]
         first = (up or base)[0]
-        rest = [i for i in pool if i != first]
+        # 备用端点也先选装得下的。只有已经没有这种端点时才尝试压缩到小窗口。
+        rest = [i for i in base if i != first] + [i for i in pool if i not in base]
         return [first] + rest, ""
 
     def outside_skipped(self):
@@ -526,7 +600,10 @@ class Capabilities:
 
     def correct(self, ep, cap, value, sid=None):
         """运行中纠正：真把图发给模型而服务回了"不支持图像"之类的 4xx，就把看图改记成否，并在对话里说明。"""
-        self.save(ep, {cap: value, "probed_at": self.stored(ep).get("probed_at") or time.time()})
+        changes = {cap: value, "probed_at": self.stored(ep).get("probed_at") or time.time()}
+        if cap == "vision" and value is False:
+            changes.update(image_limit=0, pointing=False)
+        self.save(ep, changes)
         if sid:
             self.rt.emit(sid, "notice", {"text": "模型「%s」实际不支持看图，已记下，以后不再把图片发给它。" % ep_name(ep)})
 
@@ -541,9 +618,11 @@ class Capabilities:
             t = threading.Thread(target=self._probe_one, args=(ep, force), daemon=True, name="probe")
             t.start()
             threads.append(t)
-        end = time.time() + (timeout or PROBE_TIMEOUT * 4 + 5)
+        # 同一端点顺序探测工具（至多两次）、看图和定位。界面传入的短等待仍优先。
+        longest = max((_probe_timeout(ep, self.cfg) for ep in eps), default=PROBE_TIMEOUT)
+        end = time.monotonic() + (timeout or 5 + 3 * longest + VISION_PROBE_TIMEOUT)
         for t in threads:
-            t.join(max(0.0, end - time.time()))
+            t.join(max(0.0, end - time.monotonic()))
         return self.report()
 
     def _probe_one(self, ep, force=True):
@@ -554,6 +633,9 @@ class Capabilities:
             self._probe_locked(ep, force)
 
     def _probe_locked(self, ep, force):
+        from . import egress
+        if not egress.current_endpoint(ep, self.cfg):
+            return
         try:
             st0 = self.stored(ep)
             stale = bool(st0.get("probed_at")) and st0.get("probe_version") != PROBE_VERSION
@@ -561,7 +643,7 @@ class Capabilities:
                 j = ping(ep)
                 self.mark_alive(ep, j is not None)
                 if j:
-                    v = context_from_models(j, ep.get("model"))
+                    v = context_from_models(j, ep.get("model"), exact=ep.get("internal", True))
                     old = self.stored(ep)
                     was = old.get("context_detected") or 0
                     if v and v[0] != was and (old.get("context_source") != "error" or v[0] < was):
@@ -575,6 +657,12 @@ class Capabilities:
                 # 老办法探出来的结果（版本 34 之前）：看图那一项可能是误判的"否"，这次没探出个所以然也不留着
                 res.setdefault("vision", None)
                 res.setdefault("image_limit", None)
+            if res.get("vision") is True and st0.get("image_limit") == 0:
+                res["image_limit"] = None
+            if (res.get("alive") and ep.get("internal", True) and not res.get("context_detected")
+                    and st0.get("context_source") in ("models", "vllm")):
+                # 自部署网关换了映射。完整探测不再给出对应上限，不沿用上次服务的窗口。
+                res.update(context_detected=None, context_source=None, context_margin=0)
             if res.get("context_detected") is not None and res["context_detected"] == self.stored(ep).get("context_detected"):
                 res.pop("context_margin", None)        # 上限没变：按报错留的余量接着用
             self.mark_alive(ep, res.pop("alive"))
@@ -744,6 +832,7 @@ def _ocr_ready():
 
 READ_NOTE = "图片里的字（本机识别出来的，可能有个别错字）"
 _read_cache = {}
+_read_lock = threading.Lock()
 
 
 def image_text(url):
@@ -753,15 +842,16 @@ def image_text(url):
     if not ocr.available():
         return None
     k = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()
-    if k not in _read_cache:
-        try:
-            data = base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else None
-            _read_cache[k] = ocr.recognize(data) if data else ""
-        except Exception:
-            _read_cache[k] = ""
-        if len(_read_cache) > 200:
-            _read_cache.pop(next(iter(_read_cache)))
-    return _read_cache[k]
+    with _read_lock:
+        if k not in _read_cache:
+            try:
+                data = base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else None
+                _read_cache[k] = ocr.recognize(data) if data else ""
+            except Exception:
+                return ""
+            if len(_read_cache) > 200:
+                _read_cache.pop(next(iter(_read_cache)))
+        return _read_cache[k]
 
 
 def image_note(url):
@@ -770,6 +860,31 @@ def image_note(url):
     if t is None:
         return None
     return "[%s：\n%s\n]" % (READ_NOTE, t) if t.strip() else "[一张图片：现在用的模型看不了图，本机也没有从图里认出文字]"
+
+
+NO_OCR_NOTE = "当前没有可用的看图模型，这次按你的要求不使用本机文字识别。"
+
+
+def inline_allowed(parts):
+    """只在员工附图上回退。历史网页截图及工具已处理的图都不二次识别。"""
+    from .context import VIEW_CAPTION
+    from .reading import no_ocr
+    texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
+    return not (texts and texts[0] in (VIEW_CAPTION, "（上面那一步的截图）")) and not no_ocr("\n".join(texts))
+
+
+def text_parts(parts):
+    """把本轮可识别的图片换成文字，不改变原对话。"""
+    allowed = inline_allowed(parts)
+    out = []
+    for p in parts:
+        if isinstance(p, dict) and p.get("type") in ("image_url", "image"):
+            ref = p.get("image_url")
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            note = image_note(url) if allowed and isinstance(url, str) and url.startswith("data:image/") else None
+            p = {"type": "text", "text": note or "[图片已省略]"}
+        out.append(p)
+    return out
 
 
 def read_images(messages):
@@ -782,14 +897,7 @@ def read_images(messages):
     for m in messages:
         c = m.get("content")
         if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
-            parts = []
-            for p in c:
-                if isinstance(p, dict) and p.get("type") == "image_url":
-                    url = (p.get("image_url") or {}).get("url") or ""
-                    parts.append({"type": "text", "text": image_note(url) or "[图片已省略]"})
-                else:
-                    parts.append(p)
-            m = dict(m, content=parts)
+            m = dict(m, content=text_parts(c))
         out.append(m)
     return out
 
@@ -801,12 +909,17 @@ _NO_VISION = re.compile(
     r"(does not|doesn't|do not|don't|not) (currently )?support(ed)? (image|vision|multimodal|multi-modal|visual)"
     r"|(image|vision|multimodal|multi-modal)( input| inputs| content)?( is| are)? not (supported|enabled|available)"
     r"|not a (multimodal|multi-modal|vision)|text[- ]only"
-    r"|content must be a string|expected (a )?string"
+    r"|content must be a string|content.{0,12}expected (a )?string"
     r"|unknown variant .?image_url|invalid (content )?type.{0,20}image_url"
     r"|不支持(图|视觉|多模态)|无法(处理|识别|理解)图|[仅只]支持(文本|文字)", re.I)
 _TOO_MANY = re.compile(
     r"at most (\d+) image|(?:maximum|max)(?:imum)?(?: number)? of (\d+) image|up to (\d+) image|limit of (\d+) image"
-    r"|too many images|最多.{0,8}?(\d+)\s*张|图片(数量)?(过多|太多|超过)", re.I)
+    r"|(?:maximum|max)(?: number)? of images?(?: per (?:request|prompt))?\s*(?:is|:|=)\s*(\d+)"
+    r"|only (\d+) images? (?:are |is )?(?:supported|allowed|accepted)(?: per (?:request|prompt))?"
+    r"|最多.{0,8}?(\d+)\s*张", re.I)
+_IMAGE_FORMAT = re.compile(
+    r"image/[\w.+-]+|image (?:file )?(?:format|encoding|resolution|dimensions|mime type)|"
+    r"图片(?:的)?(?:格式|尺寸|编码|分辨率)|图像(?:的)?(?:格式|尺寸|编码|分辨率)", re.I)
 DEMO_ENDPOINT = {"name": "演示模型", "base_url": "", "model": "", "api_key": "", "internal": True}
 IMAGE_LIMIT = 10            # 一次请求默认最多带这么多张图（模型服务报"图片太多"时按它说的数改记）
 VIEW_IMAGES = 6             # 读文件一次最多带这么多张图（PDF 的几页、文档里的几张图）
@@ -819,7 +932,11 @@ def image_error(text):
     m = _TOO_MANY.search(t)
     if m:
         n = next((int(g) for g in m.groups() if g and g.isdigit()), None)
-        return ("too_many", n)
+        return ("unsupported", None) if n == 0 else ("too_many", n)
+    if re.search(r"too many images|图片(?:数量)?(?:过多|太多|超过)", t, re.I):
+        return ("too_many", None)
+    if _IMAGE_FORMAT.search(t):
+        return None
     if _NO_VISION.search(t):
         return ("unsupported", None)
     return None
@@ -834,25 +951,32 @@ def count_images(messages):
     return n
 
 
-def fit_images(messages, limit, note="[这张图省略了：这个模型一次最多看 %d 张，留的是最近的]"):
+LIMIT_NOTE = "[这张图省略了：这个模型一次最多看 %d 张，留的是最近的。未见的图不能当作已看，需要时分批重读。]"
+
+
+def fit_parts(parts, left, limit, latest, note=LIMIT_NOTE):
+    """视觉端点超额时明确标记省略，不擅自启动识别，保留账本中的原图。"""
+    out = []
+    for p in reversed(parts):
+        if isinstance(p, dict) and p.get("type") in ("image_url", "image"):
+            if left > 0:
+                left -= 1
+            else:
+                p = {"type": "text", "text": note % limit}
+        out.append(p)
+    return list(reversed(out)), left
+
+
+def fit_images(messages, limit, note=LIMIT_NOTE):
     """一次请求里的图不超过 limit 张：留最近的，更早的换成一句话。没超过原样返回。"""
     if limit is None or count_images(messages) <= limit:
         return messages
     left, out = max(0, int(limit)), []
-    for m in reversed(messages):
+    for i, m in enumerate(reversed(messages)):
         c = m.get("content") if isinstance(m, dict) else None
         if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
-            parts = []
-            for p in reversed(c):
-                if isinstance(p, dict) and p.get("type") == "image_url":
-                    if left > 0:
-                        left -= 1
-                        parts.append(p)
-                    else:
-                        parts.append({"type": "text", "text": note % limit})
-                else:
-                    parts.append(p)
-            m = dict(m, content=list(reversed(parts)))
+            parts, left = fit_parts(c, left, limit, i == 0 and m.get("role") == "user", note)
+            m = dict(m, content=parts)
         out.append(m)
     return list(reversed(out))
 
@@ -898,8 +1022,8 @@ def square_png():
 
 
 def _opener(ep):
-    return urllib.request.build_opener(urllib.request.ProxyHandler({})) if ep.get("internal", True) \
-        else urllib.request.build_opener()
+    from .modelprotocol import opener
+    return opener(ep)
 
 
 def _headers(ep):
@@ -909,12 +1033,16 @@ def _headers(ep):
     return h
 
 
-def ping(ep, timeout=5):
+def ping(ep, timeout=5, *, report_http=False):
     """GET {base_url}/models。连得上返回 JSON（dict），连不上返回 None。"""
     req = urllib.request.Request(str(ep.get("base_url") or "").rstrip("/") + "/models", headers=_headers(ep))
     try:
-        raw = _opener(ep).open(req, timeout=timeout).read()
+        with _opener(ep).open(req, timeout=timeout) as response:
+            raw = response.read()
     except urllib.error.HTTPError as e:
+        e.close()
+        if report_http:
+            return e.code
         return {} if e.code < 500 else None       # 服务在，只是不给列表；5xx 当作不在线
     except Exception:
         return None
@@ -938,19 +1066,29 @@ def _chat(ep, cfg, messages, tools=None, tool_choice=None, max_tokens=200, timeo
             body["tool_choice"] = tool_choice
     if ep.get("kind", "vllm") == "vllm" and cfg.get("model", "thinking") is not None:
         body["chat_template_kwargs"] = {"enable_thinking": bool(cfg.get("model", "thinking"))}
-    req = urllib.request.Request(str(ep.get("base_url") or "").rstrip("/") + "/chat/completions",
-                                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=_headers(ep))
+    from . import egress, modelprotocol
+    from .llm import LLMError
+    # 独立的设置页试连可以指向尚未保存的新模型。现有端点的后台探测在目标撤销后不得重试。
+    registered = egress.current_endpoint(ep, cfg)
+    def check():
+        if not egress.endpoint_allowed(ep, cfg) or (registered and not egress.current_endpoint(ep, cfg)):
+            raise _Unreachable("模型设置或资料外传权限已变化，已停止探测。")
     try:
-        resp = _opener(ep).open(req, timeout=timeout or PROBE_TIMEOUT)
-        j = json.loads(resp.read().decode("utf-8", "replace"))
+        with modelprotocol.open_chat(cfg, ep, body, _headers(ep), _opener(ep), timeout or PROBE_TIMEOUT, check) as resp:
+            j = json.loads(resp.read().decode("utf-8", "replace"))
         return 200, ((j.get("choices") or [{}])[0].get("message") or {})
+    except LLMError as exc:
+        if getattr(exc, "status_code", None) in (429, 503):
+            return exc.status_code, ""  # 同一服务仍在限流，不能据此改写已识别的能力。
+        raise
     except urllib.error.HTTPError as e:
         try:
-            detail = e.read().decode("utf-8", "replace")[:500]
+            with e:
+                detail = e.read(4096).decode("utf-8", "replace")[:500]
         except Exception:
             detail = ""
         return e.code, detail
-    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
         raise _Unreachable(str(e))
     except ValueError:
         return 200, {}
@@ -960,13 +1098,22 @@ PROBE_TOOL = [{"type": "function", "function": {"name": "get_time", "description
                                                   "parameters": {"type": "object", "properties": {}, "required": []}}}]
 
 
+def _probe_timeout(ep, cfg):
+    limit = INTERNAL_PROBE_TIMEOUT if ep.get("internal", True) else PROBE_TIMEOUT
+    configured = cfg.get("model", "timeout", default=limit) if cfg is not None else limit
+    return min(limit, configured) if type(configured) in (int, float) and configured > 0 else limit
+
+
 def probe_tools(ep, cfg):
+    from .modelprotocol import tools_unsupported
     msgs = [{"role": "user", "content": "现在几点？请调用工具 get_time 查询。"}]
     for choice in (None, "required"):
-        code, r = _chat(ep, cfg, msgs, PROBE_TOOL, choice)
+        code, r = _chat(ep, cfg, msgs, PROBE_TOOL, choice, timeout=_probe_timeout(ep, cfg))
         if code == 200 and isinstance(r, dict) and r.get("tool_calls"):
             return True
-        if code >= 500:
+        if tools_unsupported(code, r):
+            return False
+        if code != 200:
             return None
     return False
 
@@ -983,11 +1130,11 @@ def probe_vision(ep, cfg):
     # 版本 33：字数给到 400、等 30 秒。原来只给 50 个字、等 10 秒：会思考的多模态模型把字数花在思考上，
     # 正文是空的，就被当成"不能看图"，于是程序叫用户"把图里的内容用文字发来"。
     code, r = _chat(ep, cfg, msgs, max_tokens=400, timeout=VISION_PROBE_TIMEOUT)
-    if 400 <= code < 500:
+    if code in (400, 415, 422) and image_error(r) == ("unsupported", None):
         return False
     if code != 200 or not isinstance(r, dict):
         return None
-    red = lambda a: "红" in a or "red" in a.lower()
+    red = lambda a: "红" in a or re.search(r"\bred\b", a, re.I) is not None
     content = str(r.get("content") or "")
     if red(content) or red(str(r.get("reasoning_content") or r.get("reasoning") or "")):
         return True
@@ -1016,9 +1163,9 @@ def probe_pointing(ep, cfg):
     msgs = [{"role": "user", "content": [
         {"type": "text", "text": "图里有一个红色方块，回答它中心点的坐标，格式 x,y。图片宽 256、高 256，左上角是 0,0"},
         {"type": "image_url", "image_url": {"url": data_url(square_png())}}]}]
-    code, r = _chat(ep, cfg, msgs, max_tokens=60)
+    code, r = _chat(ep, cfg, msgs, max_tokens=60, timeout=_probe_timeout(ep, cfg))
     if code != 200:
-        return False if 400 <= code < 500 else None
+        return False if code in (400, 415, 422) and image_error(r) == ("unsupported", None) else None
     return classify_point(parse_point(str((r or {}).get("content") or "") if isinstance(r, dict) else ""))
 
 
@@ -1028,7 +1175,8 @@ USE_MAX = 262144              # 自动认出来的上下文大小最多按这么
 # 探测办法的版本。存下来的结果版本不对就整个重探一遍——以前是"探过一次就再也不探"，
 # 老办法误判成"不能看图"的模型，改了探测办法也一直是"不能"。
 #   2（版本 34）：看图探测放宽（版本 33）；"不支持图片"的报错认得更准；记每次请求最多带几张图
-PROBE_VERSION = 2
+#   3：限流和不兼容的参数不能证明缺少视觉或工具，旧的阴性缓存重新确认。
+PROBE_VERSION = 3
 MARGIN_STEP = 0.15            # 服务说装不下、但上限没比我们用的小：每次多留这么多
 MAX_MARGIN = 0.45
 # /v1/models 的条目里可能出现的键（Hermes 的 _CONTEXT_LENGTH_KEYS 里"实际生效"的那几个；训练上限 n_ctx_train 之类不认）
@@ -1036,7 +1184,11 @@ CTX_KEYS = ("max_model_len", "context_length", "context_window", "max_context_le
 
 
 def _pos_int(v):
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= CTX_FLOOR else None
+    if isinstance(v, str) and re.fullmatch(r"[0-9]{1,10}", v.strip()):
+        v = int(v.strip())
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return v if type(v) is int and CTX_FLOOR <= v <= 2**31 - 1 else None
 
 
 def _entry_context(d):
@@ -1050,7 +1202,7 @@ def _entry_context(d):
     return None
 
 
-def context_from_models(j, model):
+def context_from_models(j, model, *, exact=False):
     """从 GET /models 的回答里找上下文大小。返回 (数, 来源) 或 None。
     先找名字对得上的那一条；对不上时，只有所有条目报的是同一个数才用（一台 vLLM 上的几个别名）。"""
     data = j.get("data") if isinstance(j, dict) else None
@@ -1060,15 +1212,18 @@ def context_from_models(j, model):
             got = _entry_context(d)
             if got:
                 return got
+    if exact or (model and any(d.get("id") == model for d in entries)):
+        return None          # 同名条目没给窗口，不借用另一个模型的上限。
     found = [g for g in (_entry_context(d) for d in entries) if g]
-    if found and len({g[0] for g in found}) == 1:
+    if found and len(found) == len(entries) and len({g[0] for g in found}) == 1:
         return found[0]
     return None
 
 
 def _get_json(ep, url, timeout=3):
     try:
-        raw = _opener(ep).open(urllib.request.Request(url, headers=_headers(ep)), timeout=timeout).read(2_000_000)
+        with _opener(ep).open(urllib.request.Request(url, headers=_headers(ep)), timeout=timeout) as response:
+            raw = response.read(2_000_000)
         j = json.loads(raw.decode("utf-8", "replace"))
         return j if isinstance(j, dict) else None
     except Exception:
@@ -1103,10 +1258,11 @@ def native_context(ep):
 
 
 OVERFLOW_HINTS = ("context_length_exceeded", "maximum context length", "context length", "context window", "context size",
-                  "too many tokens", "prompt is too long", "input is too long", "exceeds the model", "exceed context",
+                  "too many tokens", "prompt is too long", "input is too long", "max_model_len", "max_context_length", "exceed context",
                   "max_tokens is too large", "reduce the length")
-OVERFLOW_LIMITS = (r"maximum context length (?:is|of) ([\d,]+)", r"context size \(([\d,]+) tokens\)", r'"n_ctx":\s*(\d+)',
-                   r"context (?:window|length|size)(?: of| is|:)? ([\d,]+)", r"max(?:imum)? (?:of )?([\d,]+) tokens")
+OVERFLOW_LIMITS = (r'max_(?:model_len|context_length)"?\s*[:=]\s*"?(\d[\d,]*)',
+                   r"maximum context length (?:is|of) (\d[\d,]*)", r"context size \((\d[\d,]*) tokens\)", r'"n_ctx":\s*(\d+)',
+                   r"context (?:window|length|size)(?: of| is|:)? (\d[\d,]*)", r"max(?:imum)? (?:of )?(\d[\d,]*) tokens")
 
 
 def parse_overflow(code, detail):
@@ -1120,7 +1276,7 @@ def parse_overflow(code, detail):
     for pat in OVERFLOW_LIMITS:
         m = re.search(pat, low)
         if m:
-            v = _pos_int(int(m.group(1).replace(",", "")))
+            v = _pos_int(m.group(1).replace(",", ""))
             if v:
                 return {"limit": v}
     return {"limit": None}
@@ -1138,7 +1294,7 @@ def probe_endpoint(ep, cfg):
     if j is None:
         return out
     out["alive"] = True
-    got = context_from_models(j, ep.get("model")) or (native_context(ep) if ep.get("internal", True) else None)
+    got = context_from_models(j, ep.get("model"), exact=ep.get("internal", True)) or (native_context(ep) if ep.get("internal", True) else None)
     if got:
         out["context_detected"], out["context_source"] = got
         out["context_margin"] = 0          # 重新探到了：之前按报错留的余量作废
@@ -1147,16 +1303,22 @@ def probe_endpoint(ep, cfg):
         if t is not None:
             out["tools"] = t
         try:
-            v = probe_vision(ep, cfg)
+            own = ep.get("caps") if isinstance(ep.get("caps"), dict) else {}
+            glob = cfg.get("model", "caps") if cfg is not None else None
+            vision = own.get("vision", glob.get("vision") if isinstance(glob, dict) else None)
+            v = False if vision is False else probe_vision(ep, cfg)
         except _Unreachable:
             v = None                # 看图那一下超时：不知道能不能看，但端点本身是通的（上面的工具探测刚过）
         if v is not None:
             out["vision"] = v
         if v:
-            p = probe_pointing(ep, cfg)
+            try:
+                p = probe_pointing(ep, cfg)
+            except _Unreachable:
+                p = None  # 已收到看图回复，单独的坐标定位超时只表示定位能力未知。
             if p is not None:
                 out["pointing"] = p
-        else:
+        elif v is False:
             out["pointing"] = False
     except _Unreachable:
         out["alive"] = False

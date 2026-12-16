@@ -5,6 +5,7 @@
     python tests/run_all.py --only lg_,appwin  只跑名字里带这些字的
     python tests/run_all.py --skip panel_drag  不跑名字里带这些字的
     python tests/run_all.py --timeout 900      一个文件最长跑多久（秒）
+    python tests/run_all.py --case-details     汇总中列出单项名称、结果和耗时
 
 一个测试文件一个进程：哪个卡住了只算它自己超时，不连累别的。每个文件的输出在 tests/results/run/<名字>.log，
 汇总在 tests/results/run/summary.json。退出码：0 全部通过，1 有没通过或超时的。
@@ -37,11 +38,54 @@ def parse(text):
             "bad": ["%s (%s)" % b for b in bad]}
 
 
-def run_one(name, timeout, env):
+def case_runner(**options):
+    """逐项状态直接取自 unittest。汇总不存异常栈、子用例参数和跳过原因。"""
+    import unittest
+
+    class Cases(unittest.TextTestResult):
+        def startTestRun(self):
+            super().startTestRun()
+            self.cases = []
+
+        def startTest(self, test):
+            super().startTest(test)
+            self.started = time.perf_counter()
+
+        def stopTest(self, test):
+            ms = round((time.perf_counter() - self.started) * 1000, 2)
+            status = "passed"
+            for kind, events in (("error", self.errors), ("failed", self.failures),
+                                 ("expected_failure", self.expectedFailures), ("skipped", self.skipped)):
+                if any(getattr(t, "test_case", t) is test for t, _ in events):
+                    status = kind
+                    break
+            if test in self.unexpectedSuccesses:
+                status = "unexpected_success"
+            self.cases.append({"id": test.id(), "status": status, "ms": ms})
+            super().stopTest(test)
+
+    return unittest.TextTestRunner(resultclass=Cases, **options)
+
+
+def case_main(name, path):
+    import unittest
+    program = unittest.main(module=None, argv=["unittest", name], testRunner=case_runner(), exit=False)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(program.result.cases, f, ensure_ascii=False)
+    return 0 if program.result.wasSuccessful() else 1
+
+
+def run_one(name, timeout, env, case_details=False):
     log = os.path.join(OUT, name + ".log")
+    command = [sys.executable, "-m", "unittest", name]
+    if case_details:
+        details = os.path.abspath(os.path.join(OUT, name + ".cases.json"))
+        if os.path.exists(details):
+            os.remove(details)
+        command = [sys.executable, "-c", "import run_all,sys;sys.exit(run_all.case_main(*sys.argv[1:]))", name, details]
     t = time.time()
     with open(log, "w", encoding="utf-8", errors="replace") as f:
-        p = subprocess.Popen([sys.executable, "-m", "unittest", name], cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(command, cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
         try:
             code = p.wait(timeout)
             timed_out = False
@@ -56,6 +100,13 @@ def run_one(name, timeout, env):
         r = parse(f.read())
     r.update(name=name, seconds=round(time.time() - t, 1), exit=code, timeout=timed_out)
     r["ok"] = r["ok"] and code == 0 and not timed_out
+    if case_details:
+        try:
+            with open(details, encoding="utf-8") as f:
+                r["cases"] = json.load(f)
+            r["ok"] = r["ok"] and len(r["cases"]) == r["ran"]
+        except (OSError, ValueError):
+            r.update(ok=False, cases=[])
     return r
 
 
@@ -63,6 +114,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=max(1, min(4, os.cpu_count() or 2)))
     ap.add_argument("--only", default="")
+    ap.add_argument("--case-details", action="store_true")
     ap.add_argument("--skip", default="")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--details", type=int, default=0, help="最后把没通过的测试的出错信息打印出来，每个文件最多这么多行（0 不打印）")
@@ -81,7 +133,7 @@ def main(argv=None):
                 if not todo:
                     return
                 name = todo.pop(0)
-            r = run_one(name, a.timeout, env)
+            r = run_one(name, a.timeout, env, a.case_details)
             with lock:
                 results.append(r)
                 mark = "通过" if r["ok"] else ("超时" if r["timeout"] else "没过")

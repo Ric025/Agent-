@@ -16,6 +16,79 @@ PW_SKIP = "没有安装 playwright"
 
 
 class Pure(unittest.TestCase):
+    def test_resized_cast_checks_jpeg_before_replacing_the_frame(self):
+        # 实际遇到的过渡帧：CDP 已报新视口，JPEG 仍可能是旧比例，或少了底部 87 像素。
+        from unittest.mock import Mock
+        driver = bmod.PlaywrightDriver(None, None)
+        driver.headless = True
+        driver.responsive = lambda t: True
+        page = Mock(viewport_size={"width": 1300, "height": 900})
+        page.is_closed.return_value = False
+        cdp = page.context.new_cdp_session.return_value
+        cdp.send.return_value = {"windowId": 1}
+        received = []
+        self.assertTrue(driver.cast({"page": page}, lambda data, meta: received.append(data), (1300, 900)))
+        event, push = cdp.on.call_args.args
+        self.assertEqual(event, "Page.screencastFrame")
+        sizes = {b"old": (1300, 873), b"full": (1300, 900), b"late": (1300, 813),
+                 b"scaled": (650, 450), b"rounded": (649, 449), b"narrow": (612, 450)}
+        with patch("agent.ocr.image_size", side_effect=sizes.__getitem__):
+            for i, data in enumerate(sizes):
+                push({"sessionId": i, "metadata": {"deviceWidth": 1300, "deviceHeight": 900},
+                      "data": base64.b64encode(data).decode("ascii")})
+        self.assertEqual(received, [b"full", b"scaled", b"rounded"])
+        self.assertEqual([c.args[1]["sessionId"] for c in cdp.send.call_args_list
+                          if c.args[0] == "Page.screencastFrameAck"], list(range(len(sizes))))
+
+    def test_reconnect_ignores_late_frames_and_retries_only_while_waiting(self):
+        # 静止页面或第一帧被裁切后，只有面板有人看才短暂重订阅。绝不轮询网页截图。
+        from unittest.mock import Mock
+        manager = bmod.BrowserManager(None)
+        sid = "local"
+        tab = manager.tabs[sid] = bmod.Tab(sid, {})
+        driver = manager.driver = Mock(spec=["cast", "uncast", "pump"])
+        driver.cast.return_value = True
+        manager.watch(sid)
+        manager.set_size(sid, 1280, 860)
+        with patch("agent.browser.time.monotonic") as clock:
+            clock.return_value = 100.0
+            manager._tick()
+            first = driver.cast.call_args.args[1]
+            manager.set_size(sid, 1320, 960)
+            manager.set_size(sid, 1280, 860)
+            first(b"old", {})
+            self.assertNotIn(sid, manager.frames)
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 1)
+            second = driver.cast.call_args.args[1]
+            # 不误断其它时候的流；同一尺寸只有一次无首帧重试。
+            clock.return_value = 100.35
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 1)
+            clock.return_value = 103.0
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 2)
+            second(b"late", {})
+            self.assertNotIn(sid, manager.frames)
+            current = driver.cast.call_args.args[1]
+            clock.return_value = 150.0
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 2)
+            current(b"current", {})
+            self.assertEqual(manager.frames[sid]["jpeg"], b"current")
+            manager.set_size(sid, 1290, 868)
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 3)
+            driver.cast.call_args.args[1](b"ready", {})
+            clock.return_value = 170.0
+            manager._tick()
+            self.assertEqual(driver.uncast.call_count, 3)
+            manager.unwatch(sid)
+            driver.reset_mock()
+            manager._tick()
+            driver.cast.assert_not_called()
+            self.assertIs(manager.tabs[sid], tab)
+
     def test_normalize(self):
         n = bmod.normalize_user_url
         self.assertEqual(n("https://oa.example.com/x"), "https://oa.example.com/x")
@@ -147,6 +220,28 @@ class Panel(ApiCase):
         self.assertEqual(self.req("POST", "/api/browser/input", {"session_id": self.sid, "kind": "click", "x": 0.5, "y": 0.5})[0], 409)
         self.assertEqual(self.req("GET", "/api/browser/state?session_id=nope")[0], 404)
 
+    def test_static_panel_can_reacquire_first_frame_after_sizes_bounce(self):
+        # 连续两次布局发生在同一次服务刷新内。缓存已被撤掉，浏览器看到的最终大小却没变。
+        t = self.m.open(self.sid, self.site.url("/table"))
+        self.m.set_size(self.sid, 1280, 860)
+        self.watch()
+        first = self.m.wait_frame(self.sid, 0, 6)
+        self.assertIsNotNone(first)
+        self.page_eval("window.panelTestValue = 42")
+        time.sleep(.4)
+
+        def resize(d):
+            self.m.set_size(self.sid, 1300, 900)
+            self.m.set_size(self.sid, 1280, 860)
+            self.assertNotIn(self.sid, self.m.frames)
+
+        self.m.call(resize)
+        frame = self.m.wait_frame(self.sid, first["seq"], 5)
+        self.assertIsNotNone(frame, "面板换回原尺寸后静止网页没有新帧")
+        self.assertEqual((frame["w"], frame["h"]), (1280, 860))
+        self.assertIs(self.m.tab(self.sid), t)
+        self.assertEqual(self.page_eval("window.panelTestValue"), 42)
+
     def test_frames_click_and_refs_dropped(self):
         t = self.m.open(self.sid, self.site.url("/"))
         self.assertTrue(self.m.driver.headless)                 # 面板模式：不开窗口
@@ -189,12 +284,24 @@ class Panel(ApiCase):
         self.assertEqual(self.m.call(lambda d: self.m.tab(self.sid).handle["page"].viewport_size), {"width": 1024, "height": 1463})
         st, b = self.req("POST", "/api/browser/size", {"session_id": self.sid, "width": 1300, "height": 900})
         self.assertEqual(b, {"width": 1300, "height": 900})                       # 够宽：一比一
-        self.assertTrue(wait_until(lambda: self.m.frames[self.sid].get("w") == 1300, 10))
+        self.assertTrue(wait_until(lambda: self.m.frames.get(self.sid, {}).get("w") == 1300, 10))
         # 点的位置按新的大小换算
         x, y = self.center("text=费用报销")
         self.inp(kind="click", x=x, y=y)
         self.assertTrue(wait_until(lambda: self.state()["url"].endswith("/form"), 10))
         self.assertEqual(self.req("POST", "/api/browser/size", {"session_id": self.sid, "width": 5, "height": 900})[0], 400)
+
+    def test_new_size_retires_the_old_cached_frame(self):
+        self.m.open(self.sid, self.site.url("/"))
+        tab = self.m.tab(self.sid)
+        self.m._frame(self.sid, b"old", {"deviceWidth": 1280, "deviceHeight": 860}, tab)
+        self.assertEqual(self.m.frames[self.sid]["jpeg"], b"old")
+        self.m.set_size(self.sid, 700, 1000)
+        self.assertNotIn(self.sid, self.m.frames)
+        self.m._frame(self.sid, b"new", {"deviceWidth": 1024, "deviceHeight": 1463}, tab, (1024, 1463))
+        self.m._frame(self.sid, b"late", {"deviceWidth": 1280, "deviceHeight": 860}, tab)
+        self.m.set_size(self.sid, 700, 1000)
+        self.assertEqual(self.m.frames[self.sid]["jpeg"], b"new")
 
     def test_small_button_at_bottom_of_resized_frame(self):
         self.m.open(self.sid, self.site.url("/"))
@@ -321,6 +428,109 @@ class Panel(ApiCase):
             self.assertTrue(wait_until(lambda: self.page_eval("window.ups") == 2, 5))
         self.assertEqual(drag("dragend", "lost-end"), 409)
 
+    def test_navigation_drag_cleanup_cannot_swallow_the_next_press(self):
+        # 故意延长忽略输入的窗口。旧网页清理尚在响应时，下一次按下不能看似成功却丢在中途。
+        from playwright.sync_api import CDPSession
+        self.m.open(self.sid, self.site.url("/"))
+        self.watch()
+        page = self.m.tab(self.sid).handle["page"]
+        send = CDPSession.send
+        delayed = []
+
+        def hold(session, method, params=None):
+            result = send(session, method, params)
+            if method == "Input.setIgnoreInputEvents" and params["ignore"] and not delayed:
+                delayed.append(True)
+                page.wait_for_timeout(900)
+            return result
+
+        with patch.object(CDPSession, "send", hold):
+            self.assertEqual(self.inp(kind="dragstart", drag_id="previous", x=.82, y=.76)[0], 200)
+            self.page_eval("() => { setTimeout(() => location.assign('/form'), 10); }")
+            self.assertTrue(wait_until(lambda: self.state()["url"].endswith("/form"), 5))
+            self.page_eval("""() => {
+                window.pointers = [];
+                for (const k of ['pointerup', 'pointerdown'])
+                    document.addEventListener(k, () => window.pointers.push(k));
+            }""")
+            self.assertEqual(self.inp(kind="dragend", drag_id="previous", x=.82, y=.76)[0], 409)
+            self.assertEqual(self.inp(kind="dragstart", drag_id="new", x=.82, y=.76)[0], 200)
+            self.assertEqual(self.page_eval("window.pointers"), ["pointerdown"])
+            self.m.unwatch(self.sid)
+            self.m.watch(self.sid)
+            self.assertEqual(self.page_eval("window.pointers"), ["pointerdown", "pointerup"])
+
+    def test_disconnect_during_a_failed_ping_releases_before_next_move(self):
+        self.m.open(self.sid, self.site.url("/"))
+        self.watch()
+        self.page_eval("""() => {
+            window.ups = 0;
+            document.addEventListener('pointerup', () => ++window.ups);
+            document.addEventListener('mousemove', e => { window.buttons = e.buttons; });
+        }""")
+        self.assertEqual(self.inp(kind="dragstart", drag_id="stale", x=.5, y=.5)[0], 200)
+        with patch.object(self.m.driver, "responsive", return_value=False):
+            self.m.unwatch(self.sid)
+        self.m.watch(self.sid)
+        self.assertEqual(self.inp(kind="move", x=.4, y=.5)[0], 200)
+        self.assertEqual(self.page_eval("[window.ups, window.buttons]"), [1, 0])
+        self.assertEqual(self.inp(kind="dragend", drag_id="stale", x=.7, y=.5)[0], 409)
+
+    def test_failed_mouse_release_is_cleared_before_the_next_move(self):
+        from playwright.sync_api import Mouse
+        self.m.open(self.sid, self.site.url("/form"))
+        self.watch()
+        self.page_eval("""() => {
+            window.ups=0; window.activations=0; window.buttons=-1;
+            addEventListener('mouseup',()=>window.ups++);
+            addEventListener('click',()=>window.activations++);
+            addEventListener('mousemove',e=>window.buttons=e.buttons);
+        }""")
+        original = Mouse.up
+        for i, (kind, delivered) in enumerate((("dragend", False), ("dragcancel", False),
+                                                ("dragend", True), ("dragcancel", True)), 1):
+            with self.subTest(kind=kind, delivered=delivered):
+                # 分开模拟松开请求丢失和仅回执丢失。不能给网页重复发送鼠标事件。
+                self.page_eval("() => { window.ups=0; window.activations=0; window.buttons=-1; }")
+
+                def failed_up(mouse, *args, **kwargs):
+                    if delivered:
+                        original(mouse, *args, **kwargs)
+                    raise RuntimeError("模拟松开失败")
+
+                pos = dict(drag_id="fault%d" % i, x=.72, y=.63)
+                self.assertEqual(self.inp(kind="dragstart", **pos)[0], 200)
+                with patch.object(Mouse, "up", failed_up):
+                    self.assertEqual(self.inp(kind=kind, **pos)[0], 409)
+                    self.assertEqual(self.inp(kind="move", x=.74, y=.62)[0], 409)
+                self.assertEqual(self.inp(kind="move", x=.68, y=.64)[0], 200)
+                self.assertEqual(self.page_eval("[window.ups, window.buttons, window.activations]"),
+                                 [int(delivered), 0, 0])
+                self.assertEqual(self.inp(kind="dragend", **pos)[0], 409)
+                self.assertFalse(self.m.call(lambda d: bool(self.m.tab(self.sid).handle.get("drag"))))
+
+    def test_failed_cancel_channel_retries_without_blocking_frames(self):
+        from playwright.sync_api import BrowserContext
+        self.m.open(self.sid, self.site.url("/form"))
+        self.watch()
+        self.page_eval("() => { window.buttons=-1; addEventListener('mousemove',e=>window.buttons=e.buttons); }")
+        self.assertEqual(self.inp(kind="dragstart", drag_id="lost", x=.7, y=.6)[0], 200)
+
+        def delayed(driver):
+            handle = self.m.tab(self.sid).handle
+            handle["drag"]["cancel_pending"] = True
+            with patch.object(BrowserContext, "new_cdp_session", side_effect=RuntimeError("模拟清理通道断开")) as cdp:
+                with self.assertRaises(bmod.BrowserError):
+                    driver.expire_drag(handle, background=True)
+                driver.expire_drag(handle, background=True)
+                self.assertEqual(cdp.call_count, 1)
+                self.assertTrue(handle["drag"]["cancel_pending"])
+
+        self.m.call(delayed)
+        self.assertEqual(self.inp(kind="move", x=.71, y=.62)[0], 200)
+        self.assertEqual(self.page_eval("window.buttons"), 0)
+        self.assertEqual(self.inp(kind="dragend", drag_id="lost", x=.71, y=.62)[0], 409)
+
     def test_drag_html_card_and_select_text(self):
         self.m.open(self.sid, self.site.url("/"))
         self.watch()
@@ -382,6 +592,7 @@ class Panel(ApiCase):
         th.start()
         self.assertTrue(wait_until(lambda: (self.state().get("dialog") or {}).get("type") == "confirm", 10), self.state())
         self.assertEqual(self.state()["dialog"]["message"], "确定要群发通知吗？")
+        first = self.state()["dialog"]
         # 弹框在事件流里也推了一次（不写账本）
         self.assertFalse(self.e.rt.store.events(self.sid, types=("browser_view",)))
         st, b = self.req("POST", "/api/browser/dialog", {"session_id": self.sid, "accept": True})
@@ -395,8 +606,17 @@ class Panel(ApiCase):
         th = threading.Thread(target=lambda: clicks.append(self.inp(kind="click", x=x, y=y)[0]))
         th.start()
         self.assertTrue(wait_until(lambda: (self.state().get("dialog") or {}).get("type") == "confirm", 10))
-        self.req("POST", "/api/browser/dialog", {"session_id": self.sid, "accept": False})
-        th.join(10)
+        second = self.state()["dialog"]
+        try:
+            self.assertEqual(first["message"], second["message"])
+            self.assertNotEqual(first["dialog_id"], second["dialog_id"])
+            self.assertEqual(self.req("POST", "/api/browser/dialog", {
+                "session_id": self.sid, "accept": True, "dialog_id": first["dialog_id"]}), (200, {"ok": False}))
+            self.assertEqual(self.state()["dialog"], second)
+        finally:
+            self.req("POST", "/api/browser/dialog", {"session_id": self.sid, "accept": False,
+                                                      "dialog_id": second.get("dialog_id")})
+            th.join(10)
         self.assertTrue(wait_until(lambda: self.page_eval("document.getElementById('r').textContent") == "没有发送", 10))
 
     def test_exclusive_dialog_survives_disconnect_and_blocks_handback(self):

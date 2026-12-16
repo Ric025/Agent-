@@ -14,7 +14,8 @@
 钩子以你的身份运行，等同于你自己在终端里敲的命令，所以只能写在本机的设置里（数据目录的 settings.json、项目目录的 site.json、
 设置页），公司共享目录不能下发，Agent 自己也改不了这两个文件。"""
 from __future__ import annotations
-import collections, copy, fnmatch, hashlib, json, os, queue, re, shlex, signal, subprocess, sys, threading, time, traceback
+import collections, copy, fnmatch, hashlib, json, os, queue, re, shlex, subprocess, sys, threading, time, traceback
+from . import cancellation
 from secrets import token_hex
 
 # 时机：名字、哪一类、match 匹配的是什么
@@ -185,25 +186,11 @@ def matches(rule, subject):
 
 # ---------------- 跑一条命令 ----------------
 
-def _kill_tree(p):
-    try:
-        if os.name == "posix":
-            os.killpg(p.pid, signal.SIGKILL)
-        else:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except Exception:
-        try:
-            p.kill()
-        except Exception:
-            pass
-
-
 def _text(b):
     return (b or b"").decode("utf-8", "replace")[:OUT_CHARS]
 
 
-def run_command(rule, payload, env=None, cwd=None):
+def run_command(rule, payload, env=None, cwd=None, should_stop=None):
     """跑一条钩子命令。返回 {"code", "stdout", "stderr", "ms", "error"}；error 非空表示没跑成（超时、启动不了）。
     命令是字符串时交给系统的 shell；是列表时直接执行（不经过 shell）。这次的情况只从标准输入给，
     绝不拼进命令里（里面有模型写的内容，拼进去就成了命令注入）。"""
@@ -217,11 +204,13 @@ def run_command(rule, payload, env=None, cwd=None):
         if v is not None:
             full_env[k] = str(v)
     data = json.dumps(payload, ensure_ascii=True, default=str).encode("ascii")
-    kw = {"start_new_session": True} if os.name == "posix" else {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    kw = cancellation.child_options()
     if not (cwd and os.path.isdir(cwd)):
         cwd = os.path.expanduser("~")
     t0 = time.time()
     res = {"code": None, "stdout": "", "stderr": "", "ms": 0, "error": ""}
+    if should_stop is not None and should_stop():
+        return dict(res, error="操作已中断，未启动钩子。", cancelled=True)
     try:
         p = subprocess.Popen(cmd, shell=shell, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              cwd=cwd, env=full_env, **kw)
@@ -229,17 +218,19 @@ def run_command(rule, payload, env=None, cwd=None):
         res["error"] = "启动不了：%s" % e
         return res
     try:
-        out, err = p.communicate(data, timeout=timeout)
+        out, err = cancellation.communicate(p, data, timeout, should_stop)
         res.update(code=p.returncode, stdout=_text(out), stderr=_text(err))
-    except subprocess.TimeoutExpired:
-        _kill_tree(p)               # 连同它启动的子进程一起关掉，不然管道关不上
+    except (subprocess.TimeoutExpired, cancellation.Cancelled) as exc:
+        cancellation.kill_child(p)
         try:
             out, err = p.communicate(timeout=3)
         except Exception:
             out, err = b"", b""
         res.update(stdout=_text(out), stderr=_text(err), error="超过 %s 秒没有跑完，已经停掉" % ("%g" % timeout))
+        if isinstance(exc, cancellation.Cancelled):
+            res.update(cancelled=True, error="钩子运行已中断。")
     except Exception as e:
-        _kill_tree(p)
+        cancellation.kill_child(p)
         res["error"] = "运行出错：%s" % e
     res["ms"] = int((time.time() - t0) * 1000)
     return res
@@ -398,11 +389,14 @@ class Hooks:
                 "CA_PYTHON": sys.executable, "CA_APP_DIR": getattr(self.rt, "app_dir", None),
                 "CA_HOOK_TEST": "1" if test else None}
 
-    def run(self, rule, payload, subject=""):
+    def run(self, rule, payload, subject="", ctx=None):
         """跑一条、记一笔。返回 interpret 的结果。"""
         payload = dict(payload, hook=rule.get("name") or "")
-        res = run_command(rule, payload, self.env(rule, payload), payload.get("workspace"))
+        stop = (lambda: cancellation.stopped(ctx)) if ctx is not None else None
+        res = run_command(rule, payload, self.env(rule, payload), payload.get("workspace"), stop)
         o = interpret(rule, res)
+        if res.get("cancelled"):
+            o.update(decision="deny", reason=res["error"], cancelled=True)
         self.record(rule, payload.get("event"), subject, res, o)
         return o
 
@@ -447,7 +441,7 @@ class Hooks:
         payload.update(tool=name, args=args if isinstance(args, dict) else {}, risk=risk, sub_agent=sub, call_id=call_id)
         got = None
         for r in rules:
-            o = self.run(r, payload, name)
+            o = self.run(r, payload, name, ctx)
             reason = o["reason"] or NO_REASON
             if o["decision"] == "deny":
                 got = {"decision": "deny", "hook": r["name"], "reason": reason, "text": DENY_TEXT % (r["name"], reason)}
@@ -493,7 +487,9 @@ class Hooks:
                        call_id=call_id, ok=True, result=text[:RESULT_CHARS], result_truncated=len(text) > RESULT_CHARS)
         parts = []
         for r in rules:
-            o = self.run(r, payload, name)
+            o = self.run(r, payload, name, ctx)
+            if o.get("cancelled"):
+                break
             extra = o["context"] or (o["reason"] if o["decision"] == "deny" else "")      # 退出码 2：标准错误里的话给模型看
             if extra:
                 parts.append(CONTEXT_HEAD % r["name"] + "\n" + extra[:CONTEXT_CHARS])

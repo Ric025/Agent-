@@ -5,6 +5,7 @@ macOS 用 sysctl 和 system_profiler；Windows 用 PowerShell 的 Get-CimInstanc
 from __future__ import annotations
 import getpass, json, os, platform, shutil, subprocess, sys, time
 from . import tool
+from .. import cancellation
 
 CMD_TIMEOUT = 20
 
@@ -12,8 +13,7 @@ CMD_TIMEOUT = 20
 def _run(cmd, timeout=CMD_TIMEOUT):
     try:
         from ..instance import ps_env       # 从 PowerShell 7 的窗口里启动时，自带的 powershell 要去掉 PSModulePath 才加载得了命令
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=ps_env(),
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p = cancellation.run_local(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=ps_env())
     except (OSError, subprocess.SubprocessError):
         return ""
     return p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else ""
@@ -283,6 +283,8 @@ def collect(cfg=None):
             _windows(info)
         else:
             _linux(info)
+    except cancellation.Cancelled:
+        raise
     except Exception:
         pass
     info.setdefault("系统", "%s %s" % (platform.system(), platform.release()))
@@ -313,6 +315,9 @@ def collect(cfg=None):
     return {k: info[k] for k in order if info.get(k)}
 
 
-@tool("system_info", "查看电脑配置：系统、处理器、内存、磁盘、显卡", {}, required=[], sub_ok=True)
+@tool("system_info", "查看电脑配置：系统、处理器、内存、磁盘、显卡", {}, required=[], sub_ok=True,
+      output={"type":"object"})
 def system_info(ctx):
-    return collect(getattr(ctx, "cfg", None))
+    result = collect(getattr(ctx, "cfg", None))
+    cancellation.checkpoint()
+    return result

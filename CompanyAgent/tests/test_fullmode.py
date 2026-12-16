@@ -35,6 +35,7 @@ class FullModeTable(unittest.TestCase):
 
     FREE = ("none", "read", "create", "overwrite", "exec", "external", "memory", "web", "submit", "read_outside", "write_outside")
     STILL_ASK = {"delete": "删除（哪种批准方式都问）",
+                 "native_input": "在原生窗口点击、输入或按键（哪种批准方式都问）",
                  "original": "直接改你原有的文件（哪种批准方式都问；改之前会留旧的一份）",
                  "own_submit": "在你自己的 Chrome 里提交、发送（用的是你登录着的账号）",
                  "skill": "存、改、装技能（会影响以后所有同类任务）"}
@@ -43,7 +44,7 @@ class FullModeTable(unittest.TestCase):
         for risk in self.FREE:
             self.assertEqual(policy.decide(risk, "full"), "allow", risk)
 
-    def test_the_four_things_that_still_ask(self):
+    def test_the_things_that_still_ask(self):
         for risk in self.STILL_ASK:
             self.assertEqual(policy.decide(risk, "full"), "ask", risk)
         self.assertEqual(set(policy.ALWAYS_ASK) | {"skill"}, set(self.STILL_ASK))
@@ -191,6 +192,24 @@ class SaveCopy(FakeHome, Case):
         self.assertTrue(os.path.isfile(os.path.join(self.desktop, "2026", "三季度报告.md")))
         r = self.run_tool(path="报告.md", to=os.path.join(self.fake_home, "Documents") + "/")
         self.assertTrue(os.path.isfile(os.path.join(self.fake_home, "Documents", "报告.md")))
+
+    def test_external_copy_is_not_confirmed_after_the_employee_replaced_it(self):
+        import json
+        from agent import completion
+        self.start()
+        rt = self.e.rt
+        start = rt.emit(self.sid, "user_message", {"text": "另存为桌面/报告.md"})["seq"]
+        a = rt.store.add_action(self.sid, 1, "s", "save_copy", {"path": "报告.md", "to": "桌面"}, "write_outside")
+        receipt = self.run_tool(path="报告.md", to="桌面")
+        body = json.dumps(receipt, ensure_ascii=False)
+        rt.mq.record_action_result(self.ctx, a["id"], "s", True, body, False, getattr(receipt, "extra", None))
+        rt.emit(self.sid, "tool_result", {"tool": "save_copy", "action_id": a["id"], "call_id": "s",
+                                          "ok": True, "content": body})
+        self.assertEqual(completion._files(self.ctx, start), {receipt["saved"]})
+        self.assertEqual(completion._issues(self.ctx, {"seq": start, "text": "另存为桌面/报告.md"}, "已生成"), [])
+        with open(receipt["saved"], "w", encoding="utf8") as out:
+            out.write("员工手稿")
+        self.assertFalse(completion._files(self.ctx, start))
 
     def test_never_overwrites(self):
         self.start()

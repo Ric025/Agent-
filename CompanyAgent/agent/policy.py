@@ -11,16 +11,17 @@ RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": 
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
               "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
               "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件",
-              "write_outside": "存到文件夹外面"}
+              "write_outside": "存到文件夹外面", "native_input": "操作当前桌面控件"}
 # · write_outside 把工作区里的文件另存一份到工作区以外（版本 34，save_copy）：每步都问、自动都问，全放行直接存。
 #   只能存到放文档的地方，见 outside_target
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
+WINDOWS = os.name == "nt"
 
 
 # 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
 # original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
 # 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
-ALWAYS_ASK = ("delete", "own_submit", "original")
+ALWAYS_ASK = ("delete", "own_submit", "original", "native_input")
 
 
 def always_asks(risk):
@@ -55,17 +56,19 @@ def drifted(risk_then, risk_now, mode="auto", setting=None):
     return risk_now != risk_then and decide(risk_now, mode, setting) != "allow"
 
 
+def setting_allows(setting, risk):
+    return setting == "allow" or (setting == "allow_inside" and risk == "read")
+
+
 def decide(risk, mode="auto", setting=None):
     """返回 allow | ask | deny。删除永远要问；技能除非设成总是允许，否则也要问。"""
     if setting == "deny":
         return "deny"
     if risk == "skill":
         return "allow" if setting == "allow" else "ask"
-    if risk == "own_submit":
-        return "ask"            # 版本 30：在你自己的 Chrome 里提交、发送、上传，任何批准方式下都先问（用的是你登录着的账号）
-    if risk in ("delete", "original"):
+    if risk in ALWAYS_ASK:
         return "ask"
-    if setting == "allow":
+    if setting_allows(setting, risk):
         return "allow"
     if setting == "ask":
         return "ask"
@@ -130,10 +133,56 @@ class PathError(Exception):
     pass
 
 
+def check_windows_path(path):
+    """在查询文件系统前检查模型给的路径。Windows 3.11 环境没有 os.path.isreserved。允许常规 UNC 共享。"""
+    raw = path.replace("\\", "/")
+    if raw.startswith(("//./", "//?/", "/??/")):
+        raise PathError("不能操作设备路径，请指定普通文件或目录")
+    if len(raw) > 1 and raw[1] == ":" and raw[0].isascii() and raw[0].isalpha():
+        if raw[2:3] != "/":
+            raise PathError("请写完整盘符路径或工作区相对路径")
+        raw = raw[2:]
+    for name in raw.split("/"):
+        if name in ("", ".", ".."):
+            continue
+        if name.endswith((" ", ".")) or any(c in ':*?"<>|' or ord(c) < 32 for c in name):
+            raise PathError("Windows 文件名含有保留字符或数据流，请指定普通文件或目录")
+        stem = name.partition(".")[0].rstrip(" ").upper()
+        if stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or (
+                len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3] in "0123456789¹²³"):
+            raise PathError("不能把 Windows 设备名称作为文件名")
+
+
+def new_folder_path(parent, name, home):
+    """校验一个新目录名。界面显式选择上级，工具先用 resolve 限定在当前工作区。"""
+    if (not isinstance(name, str) or not name.strip() or name != name.strip() or len(name) > 255
+            or name in (".", "..") or "/" in name or "\\" in name or name.casefold() == INTERNAL_DIR):
+        raise PathError("请填写一个文件夹名称，不要包含路径、首尾空格或保留目录名。")
+    check_windows_path(name)  # 项目可能在 Windows 和 macOS 之间拷贝
+    if not isinstance(parent, str) or not parent.strip() or "\0" in parent:
+        raise PathError("请先选择上级文件夹。")
+    parent = os.path.expanduser(parent)
+    if WINDOWS:
+        check_windows_path(parent)
+    if not os.path.isabs(parent) or (WINDOWS and not os.path.splitdrive(parent)[0]):
+        raise PathError("上级文件夹需要完整路径。")
+    parent = os.path.realpath(parent)
+    if not os.path.isdir(parent):
+        raise PathError("上级文件夹不存在或无法访问，请重新选择。")
+    dest = os.path.join(parent, name)  # 末段不 realpath，已有链接也必须被 mkdir 拒绝
+    rel = _parts_under(parent, os.path.realpath(home))
+    if (is_secret(parent) or is_secret(dest) or INTERNAL_DIR in parent.replace("\\", "/").casefold().split("/")
+            or (rel is not None and (not rel or rel[0] != "files"))):
+        raise PathError("不能在凭据或程序数据目录内创建文件夹，请换一个位置。")
+    return dest
+
+
 def resolve(root, rel, write=False):
     """把模型给的路径解析成工作区内的绝对路径。符号链接和 .. 逃逸会被拒绝。"""
     if not isinstance(rel, str) or not rel.strip():
         raise PathError("路径不能为空")
+    if WINDOWS:
+        check_windows_path(rel)
     rel = rel.strip().replace("\\", "/")
     realroot = os.path.realpath(root)
     cand = rel if os.path.isabs(rel) else os.path.join(realroot, rel)
@@ -145,7 +194,7 @@ def resolve(root, rel, write=False):
     if not inside:
         raise PathError("路径在工作区之外：%s" % rel)
     parts = os.path.relpath(real, realroot).replace("\\", "/").split("/")
-    if write and parts and parts[0] == INTERNAL_DIR:
+    if write and parts and parts[0].casefold() == INTERNAL_DIR:
         raise PathError("不能改动 %s 目录" % INTERNAL_DIR)
     return real
 
@@ -258,3 +307,12 @@ def relpath(root, path):
     两边都先化成真实路径再算：工作区的路径里有符号链接（macOS 的 /tmp、/var）、Windows 的短文件名（RUNNER~1）时，
     只化一边会算出一串 ../../ 来（版本 32 在 Windows 上第一次跑测试时发现）。"""
     return os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace("\\", "/")
+
+
+def workspace_relpath(root, path):
+    """显示已授权的读取位置。工作区外或 Windows 跨盘、跨共享目录时返回 None，不在这里授予权限。"""
+    try:
+        rel = relpath(root, path)
+    except ValueError:
+        return None
+    return None if rel == ".." or rel.startswith("../") or os.path.isabs(rel) else rel

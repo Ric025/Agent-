@@ -13,7 +13,7 @@ Hermes 是多家搜索加自建 SearXNG，没配钥匙时退到 DuckDuckGo；Dee
 from __future__ import annotations
 import html, json, re, urllib.parse
 
-from . import skillhub
+from . import netcancel, skillhub
 
 PROVIDERS = ("auto", "duckduckgo", "searxng", "tavily", "brave")
 DDG_URL = "https://html.duckduckgo.com/html/"            # 测试里换成本机地址
@@ -42,7 +42,7 @@ def _plain_get(url):
     """公司自己搭的搜索服务：多半在内网、走明文 http，所以不走"只认 https"的那套。地址是用户或公司自己填的。"""
     import urllib.error, urllib.request
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
+        with netcancel.build_opener().open(urllib.request.Request(url, headers=UA), timeout=20) as r:
             return r.read(2 * 1024 * 1024)
     except urllib.error.HTTPError as e:
         raise SearchError("搜索服务回了一个错误（http %d）" % e.code)
@@ -72,7 +72,7 @@ def _post(url, hosts, headers, data):
     req = urllib.request.Request(url, data=json.dumps(data).encode("utf-8"), method="POST",
                                  headers=dict(UA, **dict({"Content-Type": "application/json"}, **headers)))
     for ctx in skillhub._ssl_contexts():
-        opener = urllib.request.build_opener(skillhub._Redirects(hosts), urllib.request.HTTPSHandler(context=ctx))
+        opener = netcancel.build_opener(skillhub._Redirects(hosts), tls_context=ctx)
         try:
             with opener.open(req, timeout=20) as r:
                 return r.read(2 * 1024 * 1024)

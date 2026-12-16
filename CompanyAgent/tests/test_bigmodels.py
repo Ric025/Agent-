@@ -55,8 +55,11 @@ def image_urls(messages):
 class KnownModels(unittest.TestCase):
     def test_names(self):
         K = modelinfo.known_context
-        for name in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4-Pro", "deepseek_v4_flash"):
+        for name in ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4-Pro", "deepseek_v4_flash",
+                     "DeepSeek-V4.1-Flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek_v4_pro_20261017"):
             self.assertEqual(K(name), 1_000_000, name)
+        for name in ("deepseek-v4.1-flash-ocr", "deepseek-v4.1-flash-next", "deepseek-v4.1-flash-1017-lora", "my-deepseek-v4.1-flash"):
+            self.assertIsNone(K(name), name)          # 版本 37：只多认"末尾一串数字"这一种后缀
         self.assertEqual(K("deepseek-chat"), 128_000)
         self.assertEqual(K("gpt-5.6"), 1_050_000)
         self.assertEqual(K("gpt-4o-mini"), 128_000)

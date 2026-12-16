@@ -398,24 +398,76 @@ SNAPSHOT_HEAD = ("# 记忆\n下面是以前记下的内容，每次任务开始�
 PROFILE_HEAD = "## 画像（从以往的对话里推断的，不是用户说的，可能不准；和用户这次说的、做的不一样时，以这次为准）"
 
 
+def prompt_entries(store, cfg, ws_id, target):
+    """预算调小或撤销后保留原数据。注入时优先采用员工亲自改过的条目，然后按最近更新时间。"""
+    budget = _budget(cfg, target)
+    return _select(store, ws_id, target, entries(store, ws_id, target), budget)
+
+
+def _select(store, ws_id, target, items, budget):
+    if _used(items) <= budget:
+        return items
+    manual = {r["memory_id"] for r in store.q(
+        "SELECT memory_id FROM memory_log WHERE workspace_id IS ? AND origin='user' AND undone=0",
+        (_ws_of(target, ws_id),))}
+    picked, total = set(), 0
+    for e in sorted(items, key=lambda x: (x["id"] in manual, x["updated"] or 0), reverse=True):
+        cost = estimate_text(e["text"])
+        if round(total + cost) <= budget:
+            picked.add(e["id"])
+            total += cost
+    return [e for e in items if e["id"] in picked]
+
+
+def changed_later(store, ws_id, target, action, content, old_text, until, sid):
+    """旧回顾不能复活已删除或被替换的文字，也不能盖掉更新的事实或画像。调用者持有 store.lock。"""
+    if until is None or target not in ALL_TARGETS:
+        return False
+    if action in ("add", "replace") and isinstance(content, str):
+        previous = store.q("SELECT CASE WHEN undone=1 THEN after ELSE before END AS text FROM memory_log "
+                           "WHERE workspace_id IS ? AND ts>? AND (op IN ('remove','replace') OR undone=1)",
+                           (_ws_of(target, ws_id), until))
+        key = _norm(content)
+        if key and any(r["text"] and _norm(r["text"]) == key for r in previous):
+            return True
+    if action not in ("replace", "remove") or not isinstance(old_text, str) or not old_text.strip():
+        return False
+    try:
+        cur = find(store, ws_id, target, old_text)
+    except MemoryError:
+        return False
+    if (cur["updated"] or cur["created"] or 0) <= until:
+        return False
+    # 同一任务分段回顾可以在下一段修正自己的结论。以最后一次写入为准，包括员工在两次调用之间的编辑。
+    log = store.one("SELECT origin,session_id,undone FROM memory_log WHERE memory_id=? ORDER BY id DESC LIMIT 1", (cur["id"],))
+    return not (log and not log["undone"] and log["origin"] == "review" and log["session_id"] == sid)
+
+
 def snapshot(store, cfg, ws_id):
-    if not settings(cfg)["enabled"]:
+    prefs = settings(cfg)
+    if not prefs["enabled"]:
         return ""
-    parts = []
-    for target in TARGETS:
-        if target == "workspace" and not ws_id:
-            continue
-        items = entries(store, ws_id, target)
-        if not items:
-            continue
-        u = usage(store, cfg, ws_id, target)
-        title = "## 关于用户（所有工作区通用，已用 %d%%）" % u["pct"] if target == "user" else "## 本工作区笔记（已用 %d%%）" % u["pct"]
-        parts.append(title + "\n" + "\n".join("- " + e["text"] for e in items))
-    # 画像（版本 27）：推断出来的，单独一节，写明不是用户说的
-    if settings(cfg)["profile"]:
-        items = entries(store, ws_id, PROFILE)
-        if items:
-            parts.append(PROFILE_HEAD + "\n" + "\n".join("- " + e["text"] for e in items))
+    parts, shown = [], set()
+    # 各作用域只读一遍，避免回顾线程更新时正文和用量取自不同版本。
+    with store.lock:
+        for target in ALL_TARGETS:
+            if (target == "workspace" and not ws_id) or (target == PROFILE and not prefs["profile"]):
+                continue
+            rows = entries(store, ws_id, target)
+            budget = prefs[target + "_budget"]
+            if target == PROFILE:
+                # 先排除本轮已展示的原文再算画像预算。保留大小写、标点不同的编号，不改动存储数据。
+                rows = [e for e in rows if e["text"] not in shown]
+            items = _select(store, ws_id, target, rows, budget)
+            if not items:
+                continue
+            if target == PROFILE:
+                title = PROFILE_HEAD
+            else:
+                pct = int(round(_used(rows) * 100.0 / budget))
+                title = ("## 关于用户（所有工作区通用，已用 %d%%）" if target == "user" else "## 本工作区笔记（已用 %d%%）") % pct
+                shown.update(e["text"] for e in items)
+            parts.append(title + "\n" + "\n".join("- " + e["text"] for e in items))
     if not parts:
         return ""
     return SNAPSHOT_HEAD + "\n\n" + "\n\n".join(parts)

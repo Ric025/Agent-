@@ -8,9 +8,11 @@
 别家的做法：Hermes 的 checkpoints（影子 git 仓库，/rollback）、Goose 的文件改动回退、Claude Code 的 /rewind。
 我们已经在逐个文件地留旧版本，就在这上面做，不引入 git。"""
 from __future__ import annotations
-import os, re, shutil, time
+import hashlib, os, re, shutil, stat, tempfile, time
+from contextlib import contextmanager
 
 from . import policy
+from .cancellation import checkpoint
 
 STAMP = re.compile(r"^(?P<name>.+)\.(?P<stamp>\d{8}-\d{6})$")
 KINDS = (("versions", "version"), ("trash", "deleted"))      # 目录 → 这一份是怎么来的
@@ -96,7 +98,131 @@ class NoVersion(Exception):
     pass
 
 
-def restore(root, rel, vid=None, backup=None):
+@contextmanager
+def staged(target):
+    """先在同目录的独占临时文件写好，不占用用户可能已有的同名文件。"""
+    folder = os.path.dirname(target)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".agent-", suffix=os.path.splitext(target)[1], dir=folder)
+    os.close(fd)
+    try:
+        yield tmp
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def copy_to_stage(src, tmp):
+    """只写调用方的临时副本。每一块都能停止，调用方负责清理临时文件。"""
+    checkpoint()
+    digest = hashlib.sha256()
+    with open(src, "rb") as source, open(tmp, "wb") as dest:
+        while True:
+            checkpoint()
+            block = source.read(1 << 18)
+            if not block:
+                break
+            dest.write(block)
+            digest.update(block)
+    checkpoint()
+    return digest.hexdigest()
+
+
+def _place_new(tmp, target, *, atomic):
+    """在同目录交付，若员工已创建同名文件，不能覆盖。这里只处理已完成的暂存文件。"""
+    checkpoint()
+    if os.name == "nt":
+        os.rename(tmp, target)  # Windows 若目标已出现则 FileExistsError
+        return
+    try:
+        os.link(tmp, target)  # POSIX 的 rename 会覆盖已存在的文件
+    except FileExistsError:
+        raise
+    except OSError:
+        if atomic:
+            raise  # 原生 Office 成品要求整份交付
+        # 部分移动盘不支持硬链接。保留普通文件原来的独占创建，开始交付后不在半途退出。
+        with open(tmp, "rb") as source:
+            checkpoint()
+            with open(target, "xb") as dest:
+                shutil.copyfileobj(source, dest, 1 << 18)
+        shutil.copystat(tmp, target)
+    else:
+        os.unlink(tmp)
+
+
+def copy_new(src, dst):
+    """独占创建，返回实际复制出去的内容摘要，避免事后把别人的修改登记成自己的。"""
+    checkpoint()
+    with staged(dst) as tmp:
+        digest = copy_to_stage(src, tmp)
+        _place_new(tmp, dst, atomic=False)
+    shutil.copystat(src, dst)
+    return digest
+
+
+def stamp(st):
+    """读取文件会改变访问时间，不影响内容和身份。"""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink
+
+
+def install(tmp, target, backup, *, require_existing=False, verify_staged=None):
+    """先留旧版本，替换前再确认原件没有被改动或调换。新建时独占目标。"""
+    # 生成、备份及回读后都可能收到停止。最后一次检查紧贴交付动作。
+    # 文件一旦安装，必须继续登记回执，以免恢复时误认为从未写入。
+    checkpoint()
+    try:
+        before = os.stat(target, follow_symlinks=False)
+    except FileNotFoundError:
+        if require_existing:
+            raise NoVersion("等待批准的原件已不在，未重新创建。请核对路径后另存。")
+        try:
+            if verify_staged is not None:
+                verify_staged(tmp)
+            _place_new(tmp, target, atomic=verify_staged is not None)
+        except FileExistsError:
+            raise NoVersion("目标文件已出现，未覆盖。请另存一份。")
+        return None
+    if not stat.S_ISREG(before.st_mode):
+        raise NoVersion("不能覆盖目录、链接或特殊文件。")
+    saved = backup(target) if backup else None
+    os.chmod(tmp, stat.S_IMODE(before.st_mode))
+    if verify_staged is not None:
+        verify_staged(tmp)
+    if stamp(before) != stamp(os.stat(target, follow_symlinks=False)):
+        raise NoVersion("文件在备份时有变化，未覆盖原件。请核对后另存一份。")
+    checkpoint()
+    os.replace(tmp, target)
+    return saved
+
+
+def move_new(src, dst):
+    """普通文件挪到空位。目标若在检查后才出现也不覆盖它。"""
+    directory = os.path.isdir(src)
+    checkpoint()  # 一旦建立目标链接，就需完成这一次移动，不能遗留两个入口。
+    if directory:
+        os.rename(src, dst)
+        return
+    before = os.stat(src)
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:                # 跨盘或文件系统不支持硬链接
+        copied = copy_new(src, dst)
+        with open(src, "rb") as f:
+            current = hashlib.file_digest(f, "sha256").hexdigest()
+        if not os.path.samestat(before, os.stat(src)) or current != copied:
+            raise OSError("移动过程中源文件有变化，原文件已保留")
+    else:
+        if not os.path.samefile(src, dst):
+            raise OSError("移动过程中源文件已被换掉，原文件已保留")
+    os.unlink(src)
+
+
+def restore(root, rel, vid=None, backup=None, *, require_existing=False):
     """把 rel 恢复成 vid 那一份（不填是最近的一份）。现在这份先用 backup(path) 留一份。
     返回 {"path", "from", "kind", "at", "saved"}；saved 是现在这份留到哪儿了（没有现在这份时是 None）。"""
     target = policy.resolve(root, rel, write=True)
@@ -115,16 +241,7 @@ def restore(root, rel, vid=None, backup=None):
     base = os.path.realpath(_dir(root, sub))
     if os.path.dirname(os.path.realpath(src)) != base or not os.path.isfile(src):
         raise NoVersion("这一份旧版本不在了：%s" % pick["id"])
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = target + ".restore-tmp"
-    shutil.copy2(src, tmp)                      # 先把要恢复的那份拿到手，再去留现在这份
-    try:
-        saved = backup(target) if (backup and os.path.isfile(target)) else None
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    with staged(target) as tmp:
+        shutil.copy2(src, tmp)
+        saved = install(tmp, target, backup, require_existing=require_existing)
     return {"path": rel, "from": pick["id"], "kind": pick["kind"], "at": pick["at"], "saved": saved}

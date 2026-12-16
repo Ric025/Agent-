@@ -28,6 +28,10 @@ class BrowserPresent:
 
     def setUp(self):
         from agent import browser
+        from unittest.mock import patch
+        builtin = patch.object(desktop, "_windows", return_value=desktop.Driver())
+        builtin.start()
+        self.addCleanup(builtin.stop)
         self._orig_comp = browser.component_ok
         browser.component_ok = lambda cfg: (True, "")
         super().setUp()
@@ -217,7 +221,8 @@ class CapsApi(ApiCase):
         self.assertEqual(set(b["models"][0]), {"name", "model", "alive", "tools", "vision", "pointing", "context",
                                                "context_detected", "source", "probed_at", "context_source",
                                                "context_configured", "context_margin", "context_auto", "context_from",
-                                               "context_full", "context_capped", "context_known", "max_output"})
+                                               "context_full", "context_capped", "context_known", "max_output",
+                                               "batch_images", "view_count"})
         self.assertEqual(set(b["model"]), {"tools", "vision", "pointing", "context", "context_detected", "context_source",
                                            "source", "probed_at"})
         self.assertEqual([f["id"] for f in b["features"]], ALL_FEATURES + ["semantic_search"])
@@ -225,6 +230,36 @@ class CapsApi(ApiCase):
         st, s = self.req("GET", "/api/state")
         self.assertEqual(set(s["features"]), set(ALL_FEATURES + ["semantic_search"]))
         self.assertIs(s["features"]["image_input"], False)
+
+    def test_vision_budget_in_settings_and_independent_reading_option(self):
+        from unittest.mock import patch
+        ep = {"name": "测试", "base_url": "http://127.0.0.1:9999/v1", "model": "vl",
+              "api_key": "dummy-only-secret", "caps": {"vision": True}, "context_window": 32768}
+        self.e.cfg.update({"endpoints": [ep]})
+        caps = self.e.rt.caps
+        info = self.req("GET", "/api/capabilities")[1]["models"][0]
+        self.assertEqual((info["batch_images"], info["view_count"]), (8, 2))
+        caps.learn_image_limit(ep, 1)
+        self.assertEqual(self.req("GET", "/api/capabilities")[1]["models"][0]["batch_images"], 1)
+        with patch.object(caps, "reprobe_async") as probe:
+            for value in (0, 1, "no", None):
+                self.assertEqual(self.req("POST", "/api/settings", {"model": {"local_ocr": value}})[0], 400)
+            self.assertEqual(self.req("POST", "/api/settings", {"model": {"local_ocr": False}})[0], 200)
+            probe.assert_not_called()
+        saved = self.req("GET", "/api/settings")[1]["config"]
+        self.assertFalse(saved["model"]["local_ocr"])
+        self.assertNotIn("dummy", saved["endpoints"][0]["api_key"])
+        self.assertEqual(self.e.cfg.get("endpoints"), [ep])
+
+    def test_changing_provider_cannot_reuse_an_unrelated_masked_key(self):
+        ep = {"name": "A", "base_url": "http://127.0.0.1:9999/v1", "model": "m", "api_key": "fake-original-key"}
+        self.e.cfg.update({"endpoints": [ep]})
+        masked = self.req("GET", "/api/settings")[1]["config"]["endpoints"][0]
+        changed = dict(masked, base_url="http://127.0.0.1:9998/v1")
+        self.assertEqual(self.req("POST", "/api/settings", {"endpoints": [changed]})[0], 400)
+        self.assertEqual(self.e.cfg.get("endpoints"), [ep])
+        self.assertEqual(self.req("POST", "/api/settings", {"endpoints": [dict(changed, api_key="")]})[0], 200)
+        self.assertFalse(self.e.cfg.get("endpoints")[0]["api_key"])
 
     def test_image_message_rejected(self):
         st, s = self.req("POST", "/api/sessions", {"workspace_id": self.e.ws["id"], "text": "看图", "images": [IMG]})

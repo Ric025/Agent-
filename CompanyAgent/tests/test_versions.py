@@ -1,6 +1,7 @@
 """文件的旧版本：列出来、恢复（版本 21，agent/versions.py）。"""
 from __future__ import annotations
 import os, time, unittest
+from pathlib import Path
 
 from helpers import Case, ApiCase
 from agent import versions, toolsets
@@ -23,7 +24,7 @@ class Versions(Case):
         sid = e.start("写两次")
         self.assertTrue(e.wait_status(sid, "done", timeout=15), e.status(sid))
         p = os.path.join(root, "a", "报告.md")
-        self.assertEqual(open(p, encoding="utf-8").read(), "第二版")
+        self.assertEqual(Path(p).read_text(encoding="utf-8"), "第二版")
         vs = versions.list_versions(root, "a/报告.md")
         self.assertEqual([(v["kind"], v["size"]) for v in vs], [("version", len("第一版".encode("utf-8")))])
         files = versions.list_files(root)
@@ -31,11 +32,11 @@ class Versions(Case):
         saved = []
 
         def keep(path):
-            saved.append(open(path, encoding="utf-8").read())
+            saved.append(Path(path).read_text(encoding="utf-8"))
             return None
         r = versions.restore(root, "a/报告.md", backup=keep)
         self.assertEqual((r["path"], r["kind"]), ("a/报告.md", "version"))
-        self.assertEqual(open(p, encoding="utf-8").read(), "第一版")
+        self.assertEqual(Path(p).read_text(encoding="utf-8"), "第一版")
         self.assertEqual(saved, ["第二版"])                                   # 恢复之前，现在这份先交给 backup 留一份
         with self.assertRaises(versions.NoVersion):
             versions.restore(root, "a/没有.md")
@@ -71,7 +72,7 @@ class Versions(Case):
         self.assertIn("没有留下旧版本", res[5]["content"])
         p = os.path.join(root, "预算.md")
         self.assertTrue(os.path.isfile(p))
-        self.assertEqual(open(p, encoding="utf-8").read(), "原来的")           # 删掉的是恢复后的"原来的"，找回来的也是它
+        self.assertEqual(Path(p).read_text(encoding="utf-8"), "原来的")           # 删掉的是恢复后的"原来的"，找回来的也是它
         # 同一秒里留的几份互不覆盖（名字只精确到秒，后一份会往后挪一秒）
         kept = versions.list_versions(root, "预算.md")
         self.assertEqual(len(kept), 3, kept)
@@ -88,10 +89,10 @@ class Api(ApiCase):
         p = os.path.join(root, "计划.md")
         d = os.path.join(root, ".agent", "versions")
         os.makedirs(d)
-        open(p, "w", encoding="utf-8").write("现在的")
-        open(os.path.join(d, "计划.md.20261201-090000"), "w", encoding="utf-8").write("九点的")
-        open(os.path.join(d, "计划.md.20261201-100000"), "w", encoding="utf-8").write("十点的")
-        open(os.path.join(d, "乱七八糟"), "w").write("x")
+        Path(p).write_text("现在的", encoding="utf-8")
+        Path(d, "计划.md.20261201-090000").write_text("九点的", encoding="utf-8")
+        Path(d, "计划.md.20261201-100000").write_text("十点的", encoding="utf-8")
+        Path(d, "乱七八糟").write_text("x", encoding="utf-8")
         st, r = self.req("GET", "/api/versions?workspace=" + wid)
         self.assertEqual(st, 200, r)
         self.assertEqual([(f["path"], f["count"]) for f in r["files"]], [("计划.md", 2)])
@@ -100,9 +101,9 @@ class Api(ApiCase):
         self.assertEqual([v["id"] for v in r["versions"]], ["versions/计划.md.20261201-100000", "versions/计划.md.20261201-090000"])
         st, r = self.req("POST", "/api/versions/restore?workspace=" + wid, {"path": "计划.md", "id": "versions/计划.md.20261201-090000"})
         self.assertEqual(st, 200, r)
-        self.assertEqual(open(p, encoding="utf-8").read(), "九点的")
+        self.assertEqual(Path(p).read_text(encoding="utf-8"), "九点的")
         self.assertTrue(r["saved"])                                            # 恢复前"现在的"也留了一份
-        self.assertEqual(open(os.path.join(root, r["saved"]), encoding="utf-8").read(), "现在的")
+        self.assertEqual(Path(os.path.join(root, r["saved"])).read_text(encoding="utf-8"), "现在的")
         st, r = self.req("POST", "/api/versions/restore?workspace=" + wid, {"path": "计划.md", "id": "versions/别的文件.md.20261201-090000"})
         self.assertEqual(st, 404)
         st, r = self.req("POST", "/api/versions/restore?workspace=" + wid, {"path": "../../etc/passwd"})

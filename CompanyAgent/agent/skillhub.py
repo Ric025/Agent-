@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib, io, json, os, re, shutil, ssl, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 
 from .skills import parse as parse_skill
+from . import netcancel
 
 # ---------------- 限制 ----------------
 MAX_DOWNLOAD = 30 * 1024 * 1024      # 一次下载
@@ -244,7 +245,7 @@ def download(url, hosts, limit=MAX_DOWNLOAD, timeout=TIMEOUT, headers=None):
     req = urllib.request.Request(url, headers=head)
     data = None
     for ctx in _ssl_contexts():
-        opener = urllib.request.build_opener(_Redirects(hosts), urllib.request.HTTPSHandler(context=ctx))
+        opener = netcancel.build_opener(_Redirects(hosts), tls_context=ctx)
         try:
             with opener.open(req, timeout=timeout) as r:
                 data = r.read(limit + 1)

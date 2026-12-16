@@ -24,7 +24,8 @@ def as_langchain(kernel, t):
 def _runner(kernel, t):
     def run(**kwargs):
         # 返回完整文字；截断和"完整内容存成文件"由内核做（它知道动作 id）
-        out = t.handler(kernel.ctx, **kwargs)
+        from .. import cancellation
+        out = cancellation.invoke(t.handler, kernel.ctx, kwargs, tool=t)
         img = getattr(out, "images", None) or getattr(out, "image", None)
         if img and kernel.ctx.call_id:
             kernel.images[kernel.ctx.call_id] = img       # 截图：记进 tool_result 的 image 字段
@@ -38,13 +39,31 @@ def _runner(kernel, t):
 
 # ---------------- 连接器（MCP） ----------------
 
-def run_async(coro, timeout=None):
+def run_async(coro, timeout=None, cancel=None):
     """在当前线程里跑一个协程。我们的任务线程和 ToolNode 的工作线程里都没有事件循环。"""
     loop = asyncio.new_event_loop()
     try:
         if timeout:
             coro = asyncio.wait_for(coro, timeout)
-        return loop.run_until_complete(coro)
+        task = loop.create_task(coro)
+
+        def check():
+            if task.done():
+                return
+            if cancel.is_set():
+                task.cancel()
+            else:
+                loop.call_later(.05, check)
+
+        if cancel is not None:
+            check()
+        try:
+            return loop.run_until_complete(task)
+        except (asyncio.CancelledError, Exception):
+            if cancel is not None and cancel.is_set():
+                from ..mcp import INTERRUPTED
+                raise ToolError(INTERRUPTED) from None
+            raise
     finally:
         try:
             loop.run_until_complete(loop.shutdown_asyncgens())
@@ -125,8 +144,12 @@ def wrap_mcp(server, lc_tools, taken, timeout=60.0):
         desc = "[连接器 %s] %s" % (server, (lt.description or lt.name).strip())
 
         def handler(*pos, _lt=lt, **args):
+            from ..cancellation import tool_request
             try:
-                return _mcp_text(run_async(_lt.ainvoke(args), timeout=timeout))
+                with tool_request(pos[0] if pos else None) as cancel:
+                    if cancel is not None and cancel.is_set():
+                        raise ToolError("已停止，未发送连接器请求。")
+                    return _mcp_text(run_async(_lt.ainvoke(args), timeout=timeout, cancel=cancel))
             except ToolException as e:
                 raise ToolError("连接器「%s」报错：%s" % (server, e))
             except (asyncio.TimeoutError, TimeoutError):

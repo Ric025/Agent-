@@ -417,7 +417,30 @@ def _clip(text, cap):
     return text[:lo].rstrip() + "……"
 
 
-def expand(store, hits):
+def _hit_excerpt(text, queries):
+    """长片段也把命中的原词交给模型。只从原文截取，不把查询拼进结果。"""
+    from ..context import estimate_text
+    head = _clip(text, PART_CAP)
+    if head == text or not queries:
+        return head
+    # 优先匹配完整查询，再尝试其中的词。转义后按原文坐标截取，保留大小写和来源。
+    phrases = [q.strip() for q in queries[:3] if isinstance(q, str) and q.strip()]
+    words = [w for q in phrases for group in terms(q[:256]) for w in group if len(w) > 1]
+    for phrase in sorted(phrases, key=len, reverse=True) + sorted(set(words), key=lambda w: (-len(w), w)):
+        if len(phrase) > 256:
+            continue
+        match = re.search(re.escape(phrase), text, re.I)
+        if not match:
+            continue
+        if match.end() <= len(head) - 2:
+            return head
+        # 留出左右文与省略号的空间，避免把实际命中的词截断。
+        before = _clip(text[:match.start()][::-1], (PART_CAP - estimate_text(match[0]) - 4) / 2)[::-1]
+        return before + _clip(text[match.start():], PART_CAP - estimate_text(before))
+    return head
+
+
+def expand(store, hits, queries=()):
     """3.2：片段所在的那一节不长（不超过 600 token）而片段只是其中一部分时，直接返回整节；否则只返回片段（截到约 400）。"""
     for h in hits:
         sec = store.one("SELECT text, tokens FROM kb_sections WHERE id=?", (h["_section"],)) if h.get("_section") else None
@@ -425,7 +448,7 @@ def expand(store, hits):
             h["text"] = sec["text"]
             h["whole"] = True
         else:
-            h["text"] = _clip(h["text"], PART_CAP)
+            h["text"] = _hit_excerpt(h["text"], queries)
             h["whole"] = False
     return hits
 

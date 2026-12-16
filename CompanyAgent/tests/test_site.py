@@ -98,6 +98,29 @@ class NoSecretsInRepo(unittest.TestCase):
                     continue
         self.assertEqual(hits, [], "这些地方有不该上传的地址或路径")
 
+    def test_no_company_server_hardware(self):
+        """版本 37：公司那台模型服务器用什么显卡、模型多大，不写进要上传的文件——文档里统一说"公司 GPU 服务器"。
+        上一级的架构文档也查（只拷了 CompanyAgent 文件夹时没有它，就只查这里面的）。"""
+        import re
+        pat = re.compile("H" + "200" + "|(?<![0-9A-Za-z])7" + "00B")          # 拆开写：这个文件自己也要上传
+        paths = []
+        for root, dirs, files in os.walk(APP):
+            dirs[:] = [d for d in dirs if d not in self.SKIP_DIRS]
+            paths += [os.path.join(root, fn) for fn in files
+                      if fn not in self.SKIP_FILES and fn.endswith((".py", ".js", ".mjs", ".md", ".json", ".html", ".txt", ".bat", ".sh"))]
+        top = os.path.join(APP, "..", "Agent架构与选型.md")
+        if os.path.isfile(top):
+            paths.append(top)
+        hits = []
+        for p in paths:
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    hits += ["%s:%d %s" % (os.path.relpath(p, APP), n, m.group(0))
+                             for n, line in enumerate(f, 1) for m in [pat.search(line)] if m]
+            except OSError:
+                continue
+        self.assertEqual(hits, [], "这些地方写了公司服务器的硬件型号或规模")
+
 
 if __name__ == "__main__":
     unittest.main()

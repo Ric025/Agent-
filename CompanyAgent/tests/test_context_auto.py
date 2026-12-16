@@ -77,6 +77,165 @@ class Base(unittest.TestCase):
 
 
 class Window(Base):
+    def test_batch_floor_matches_all_tools_and_ignores_invalid_measurements(self):
+        import json
+        from copy import deepcopy
+        e = self.renv([self.fake("A", max_len=32768).endpoint()])
+        sid, ep = e.session(), e.rt.caps.front()
+        batch = []
+        calls = []
+        for i,tool in enumerate(("read_file", "excel_inspect", "excel_read")):
+            ident = f"read-{i}"
+            args = {"path":f"件{i}.xlsx"}
+            row = {**args, ("text","sheets","records")[i]:("内容" if not i else [])}
+            calls.append({"id":ident, "name":tool, "arguments":args})
+            batch.append({"role":"tool","tool_call_id":ident,"content":json.dumps(row,ensure_ascii=False)})
+        first = {"role":"assistant", "content":"", "tool_calls":[
+            {"id":c["id"],"function":{"name":c["name"],"arguments":json.dumps(c["arguments"])}}for c in calls]}
+        event = {"route":e.rt.route_info(ep),"content":"","usage":{"prompt_tokens":29936},"tool_calls":calls}
+        e.rt.emit(sid, "assistant_message", event)
+        good = [first,*batch]
+        def cost(ms,target=ep):
+            return context.reported_floor(e.rt.store,sid,target,ms)
+        self.assertEqual(cost(good),29936+context.estimate(good,ep))
+        self.assertEqual(cost(good,dict(ep,model="其他")),0)
+        self.assertEqual(cost(good,dict(ep,name="另一服务")),0)
+        for sample in (good[:-1], [first,*reversed(batch)], [first,batch[0],batch[0],batch[2]],
+                       [first,*batch[:-1],dict(batch[-1],ok=False)],
+                       [first,*batch[:-1],dict(batch[-1],content="未读")],
+                       [{"role":"user","content":[{"type":"text","text":"图片"}]},*good]):
+            self.assertEqual(cost(sample),0)
+        for name in ("write_file","excel_read"):
+            attempted=deepcopy(good)
+            attempted[0]["tool_calls"][0]["function"]["name"]=name
+            self.assertEqual(cost(attempted),0)
+        e.rt.emit(sid,"summary",{"text":"已处理","upto_seq":1})
+        self.assertEqual(cost(good),0)
+        check = lambda usage: context.output_cut_at_window(e.cfg,ep,e.rt.caps.context_plan(ep),usage)
+        self.assertTrue(check({"input_tokens":32333, "output_tokens":435}))
+        self.assertFalse(check({"prompt_tokens":9000, "completion_tokens":4096}))
+        for invalid in (None, [], {}, {"input_tokens":"32333","output_tokens":435},
+                        {"input_tokens":32768,"output_tokens":0},{"input_tokens":1,"output_tokens":32767},
+                        {"input_tokens":32000,"output_tokens":True}):
+            self.assertFalse(check(invalid))
+
+
+    def test_input_floor_follows_only_adjacent_plain_text_reads_of_the_same_file(self):
+        import json
+        e = self.renv([self.fake("A", max_len=32768).endpoint()])
+        sid, store, ep = e.session(), e.rt.store, e.rt.caps.front()
+        def pair(pos, name="原件.txt", **flags):
+            uid = "call-%d" % pos
+            data = {"path": name, "offset": pos, "text": "正文" * 1000,
+                    "total_chars": 30000, "next_offset": pos + 2000, **flags}
+            return [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": uid, "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": uid, "content": json.dumps(data, ensure_ascii=False)}]
+        previous, latest = pair(0), pair(2000)
+        event = {"route": e.rt.route_info(ep), "content": "", "usage": {"prompt_tokens": 26323},
+                 "tool_calls": [{"id": "call-2000", "name": "read_file", "arguments": {"path": "原件.txt", "offset": 2000}}]}
+        e.rt.emit(sid, "assistant_message", event)
+        good = previous + latest
+        def measured(messages):
+            return context.reported_floor(store, sid, ep, messages)
+        self.assertEqual(measured(good), 26323 + context.estimate(latest))
+        for messages in (latest, latest + previous, pair(0, "其他.txt") + latest, pair(1) + latest,
+                         pair(0, view_pages=[1]) + latest, previous + pair(2000, visual_pending=True),
+                         previous + pair(2000, omitted_chars=3), previous + [latest[0], dict(latest[1], content="失败")],
+                         previous + [latest[0], dict(latest[1], tool_call_id="other")],
+                         previous + [dict(latest[0], tool_calls=latest[0]["tool_calls"] * 2), latest[1]]):
+            self.assertEqual(measured(messages), 0)
+        self.assertEqual(context.reported_floor(store, sid, dict(ep, model="其他"), good), 0)
+        e.rt.emit(sid, "summary", {"text": "已整理", "upto_seq": 1})
+        self.assertEqual(measured(good), 0)
+
+    def test_progressive_pdf_input_floor_requires_matching_receipts_before_the_end(self):
+        """多数读段直到末页都不知道总字数，仍要在发请求前核对服务实际输入。"""
+        import json
+        e = self.renv([self.fake("A", max_len=32768).endpoint()])
+        store, ep = e.rt.store, e.rt.caps.front()
+        def trial(*, version="original", local=True, page_count=128, mismatch=False, gap=False,
+                  shortened=False, end=False, summary=False, different_model=False, empty=False):
+            sid = e.session()
+            messages = []
+            for i in (0,1):
+                cid = "read%d" % i
+                pos = i * 5000 + int(gap and i)
+                args = {"path":"上传/交接.pdf","offset":pos}
+                tool = {"id":cid, "name":"read_file", "arguments":args}
+                route = e.rt.route_info(ep)
+                if i and different_model:
+                    route["model"] = "另一模型"
+                usage = {} if empty else {"prompt_tokens": [24808,27177][i]}
+                e.rt.emit(sid, "assistant_message", {"route":route,"usage":usage,"content":"","tool_calls":[tool]})
+                data = dict(args, pages=page_count if i else 128, text=("R1 97"*1000), truncated=True, next_offset=pos+5000)
+                if i and end:
+                    if end == "tail":
+                        # 解析器进入末页时已知总字数，实际交付还有 9 个字符。
+                        data["total_chars"] = pos + 5009
+                    else:
+                        data.pop("next_offset")
+                        data.update(total_chars=pos+5000, truncated=False)
+                payload = {"call_id":cid, "tool":"read_file", "ok":True, "source_local":local,
+                           "source_version":version if i else "original","truncated":shortened,
+                           "content":json.dumps(data,ensure_ascii=False)}
+                e.rt.emit(sid,"tool_result",payload)
+                client_id = "old" if i==0 and mismatch else cid
+                messages.extend([{"role":"assistant","content":None,"tool_calls":[{"id":client_id,
+                    "function":{"name":"read_file","arguments":json.dumps(args)}}]},
+                    {"role":"tool","tool_call_id":client_id,"content":payload["content"]}])
+                if not i and summary:
+                    e.rt.emit(sid,"summary",{"text":"前文已整理","upto_seq":1})
+            return context.reported_floor(store, sid, ep, messages)
+
+        self.assertGreater(trial(),27648)
+        self.assertGreater(trial(end=True),27648)
+        self.assertGreater(trial(end="tail"),27648)
+        for args in ({"version":"different"},{"local":False},{"page_count":100},{"mismatch":True},
+                     {"gap":True},{"shortened":True},{"summary":True},{"different_model":True},{"empty":True}):
+            with self.subTest(args=args):
+                self.assertEqual(trial(**args),0)
+
+
+    def test_reported_input_applies_only_to_same_visible_text_history(self):
+        a = self.fake("A", max_len=32768)
+        e = self.renv([a.endpoint()])
+        sid = e.session()
+        store, ep = e.rt.store, e.rt.caps.front()
+        content = "已接收"
+        answer = {"role": "assistant", "content": content}
+        nxt = {"role": "user", "content": "下一批"}
+        def measured(msgs, endpoint=ep):
+            return context.reported_floor(store, sid, endpoint, msgs)
+        payload = {"content": content, "route": e.rt.route_info(ep), "usage": {"prompt_tokens": 20666}}
+        self.assertFalse(measured([answer, nxt]))
+        e.rt.emit(sid, "assistant_message", payload)
+        self.assertEqual(measured([answer, nxt]), 20666 + context.estimate([answer, nxt]))
+        self.assertEqual(measured([answer]), 20666 + context.estimate([answer]))
+        for last in (dict(answer, content="历史草稿"), dict(answer, tool_calls=[{"id":"a"}]),
+                     dict(answer, role="tool"), dict(answer, content=[])):
+            self.assertEqual(measured([last, nxt]), 0)
+        self.assertEqual(measured([answer, dict(nxt, content=[])]), 0)
+        for other in (None, dict(ep, name="其他节点"), dict(ep, model="新模型")):
+            self.assertEqual(measured([answer, nxt], other), 0)
+        e.rt.emit(sid, "summary", {"text": "已整理", "upto_seq": 1})
+        self.assertEqual(measured([answer, nxt]), 0)
+        for bad in (True, 0, -1, 40000, "20666", None):
+            e.rt.emit(sid, "assistant_message", dict(payload, usage={"prompt_tokens": bad}))
+            self.assertEqual(measured([answer, nxt]), 0)
+
+    def test_input_budget_reserves_the_actual_default_endpoints_output(self):
+        a, b = self.fake("A", max_len=1048576), self.fake("B", max_len=65536)
+        e = self.renv([a.endpoint(), b.endpoint(max_output=768)])
+        e.cfg.update({"model": {"context_use_max": 65536, "max_output": 0}})
+        cap = capability.get(e.rt)
+        self.assertEqual(cap.window(), 65536)
+        self.assertEqual(cap.output_of(cap.front()), 8192)
+        self.assertEqual(context.input_budget(e.cfg, rt=e.rt), 65536 - 8192 - 1024)
+        self.assertEqual(e.rt.context_usage(e.session())["limit"], 65536 - 8192 - 1024)
+        cap.mark_alive(a.endpoint(), False)
+        self.assertEqual(context.input_budget(e.cfg, rt=e.rt), 65536 - 768 - 1024)
+
     def test_detected_is_used(self):
         a = self.fake("A", max_len=65536)
         e = self.renv([a.endpoint()])
@@ -191,7 +350,271 @@ class Window(Base):
 
 
 class OverflowMixin:
+    def test_consecutive_file_read_uses_real_input_before_reaching_the_reserve(self):
+        self._consecutive_read("原件.txt")
+
+    def test_progressive_pdf_summarizes_at_reported_cost_without_known_total(self):
+        self._consecutive_read("原件.pdf")
+
+    def _consecutive_read(self, name):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        a = self.fake("A", max_len=32768, tools=True)
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn": "off"},
+                      budgets={"tool_result_chars": 6000})
+        sid, original = e.session(), a.answer
+        doc = Path(e.root, name)
+        if doc.suffix == ".pdf":
+            from test_kb import make_pdf
+            from agent import doctext
+            make_pdf(str(doc), [["KJXZ"*13]*6 for _ in range(128)])
+            text = doctext.read_pdf(str(doc), recognize=False).text
+        else:
+            text = "K7NQ" * 10400
+            doc.write_text(text, encoding="utf-8")
+        offsets, summaries, measured = [], [], []
+        add_event = e.rt.store.add_event
+        def record(owner, etype, payload, *args, **kwargs):
+            if (owner == sid and etype == "assistant_message" and payload.get("tool_calls")
+                    and payload["tool_calls"][0]["id"] == "read-30000"):
+                measured.append(True)
+                payload = dict(payload, usage={"prompt_tokens": 26323, "completion_tokens": 48})
+            return add_event(owner, etype, payload, *args, **kwargs)
+
+        def answer(body):
+            ms = body["messages"]
+            if "上下文交接" in str(ms[0]["content"]):
+                summaries.append(len(offsets))
+                return 200, {"role": "assistant", "content": "保留原件，按最后的 next_offset 续读到结尾。"}
+            if not body.get("stream"):
+                return original(body)
+            results = [m for m in ms if m["role"] == "tool"]
+            position = json.JSONDecoder().raw_decode(results[-1]["content"])[0].get("next_offset") if results else 0
+            if position is None or len(offsets) > 10:
+                return 200, {"role": "assistant", "content": "已见末尾。"}
+            offsets.append(position)
+            args = json.dumps({"path": name, "offset": position})
+            return 200, {"role": "assistant", "content": "", "_finish": "tool_calls", "tool_calls": [
+                {"id": "read-%d" % position, "type": "function", "function": {"name": "read_file", "arguments": args}}]}
+
+        a.answer = answer
+        with patch.object(e.rt.store, "add_event", side_effect=record):
+            events = e.say(sid, f"请从头到尾读{name}，告诉我是否看到文件尾部。")
+        self.assertEqual(measured, [True])
+        if doc.suffix == ".pdf":
+            parts = [json.loads(x["payload"]["content"]) for x in events if x["type"] == "tool_result"]
+            self.assertIsNone(parts[6].get("total_chars"))
+            self.assertEqual("".join(x["text"] for x in parts), text)
+        self.assertEqual(offsets, list(range(0, len(text), 5000)))
+        self.assertEqual(summaries, [7])
+        self.assertEqual(sum(x["type"] == "summary" for x in events), 1)
+        self.assertEqual(a.overflows, 0)
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+
     kernel = "builtin"
+
+    def test_reported_cost_plus_new_batch_triggers_before_rejection(self):
+        a = self.fake("A", max_len=32768, limit_tokens=32768, limit_chars=38000)
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn": "off"})
+        sid = e.session()
+        first = "首批材料，保留原值 438012。\n" + "R39P7A" * 5000
+        second = "第二批材料\n" + "DE7F6" * 2000
+        e.say(sid, first)
+        # 模拟服务报告。原文与下一批的字符估值相加仍低于输入预算。
+        e.rt.store.x("UPDATE events SET payload=json_set(payload,'$.usage.prompt_tokens',25700) "
+                     "WHERE session_id=? AND type='assistant_message'", (sid,))
+        usage = e.rt.context_usage(sid)
+        self.assertGreaterEqual(usage["used"], 25700)
+        self.assertLess(usage["used"], usage["limit"])
+        events = e.say(sid, second)
+        self.assertEqual(a.overflows, 0)
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        self.assertEqual(len([v for v in events if v["type"] == "summary"]), 1)
+        prompt = str(a.chats()[-1]["messages"])
+        self.assertIn("438012", prompt)
+        self.assertNotIn(first[100:], prompt)
+        self.assertIn(second[100:], prompt)
+        self.assertLess(e.rt.context_usage(sid)["used"], usage["used"])
+
+    def test_repeated_compaction_keeps_requested_literals_if_model_omits_them(self):
+        a = self.fake("A", max_len=32768, limit_tokens=32768, limit_chars=20000)
+        original = a.answer
+        def answer(body):
+            if context.COMPRESS_PROMPT in str(body["messages"][0]["content"]):
+                return 200, {"role": "assistant", "content": "本轮已记录，后续会汇总。"}
+            return original(body)
+        a.answer = answer
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn": "off"})
+        sid = e.session()
+        # 无关会话、工具回显、尚未压缩的原话都不能拼进这条摘要。
+        e.rt.emit(e.session(), "user_message", {"text": "请记住其他项目 TR-93011。"})
+        one = "报销明细 X7-318F，交付时请保留原值。"
+        two = "第二轮，请记住流水号 002754。"
+        end = "请保留尾批 691901。"
+        for line in (one, two, end):
+            events = e.say(sid, line + "\n" + "F5nA" * 3000)
+            self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        notes = [x["payload"]["text"] for x in events if x["type"] == "summary"]
+        self.assertEqual(len(notes), 2)
+        self.assertIn(one, notes[0])
+        self.assertNotIn(two, notes[0])
+        self.assertIn(one, notes[1])
+        self.assertIn(two, notes[1])
+        self.assertLess(notes[1].index(one), notes[1].index(two))
+        self.assertNotIn("TR-93011", str(notes))
+        self.assertNotIn(end, str(notes))
+        self.assertNotIn("F5nA", str(notes))
+        for value in (one, two, end):
+            self.assertEqual(str(a.chats()[-1]["messages"]).count(value), 1)
+
+    def test_overflow_below_local_estimate_summarizes_once_and_persists(self):
+        # 编号密集时，即使已留过余量，服务仍可能比本地估算先判满。
+        a = self.fake("A", max_len=32768, limit_tokens=32768, limit_chars=20000)
+        original = a.answer
+        first, second = "第一批，归档键 190382。" + "ID8Q" * 3000, "第二批，保留原键。" + "A17V" * 3000
+        def answer(body):
+            if "上下文交接" in str(body["messages"][0]["content"]) and "190382" in str(body["messages"]):
+                return 200, {"role": "assistant", "content": "第一批归档键 190382。"}
+            return original(body)
+        a.answer = answer
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn": "off"})
+        sid = e.session()
+        e.say(sid, first)
+        events = e.say(sid, second)
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        self.assertEqual(a.overflows, 1)
+        notes = [x["payload"] for x in events if x["type"] == "summary"]
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(notes[0].get("manual"))
+        self.assertIn("190382", notes[0]["text"])
+        submitted = [x["payload"]["text"] for x in events if x["type"] == "user_message"]
+        self.assertEqual(submitted, [first, second])
+        # 重建进程内的运行时，验证账本与图检查点都不会把被拒绝的旧历史带回来。
+        from agent.runtime import Runtime
+        from helpers import APP
+        e.rt.shutdown()
+        e.rt = Runtime(e.cfg, None, app_dir=APP)
+        e.rt.caps.probe_all()
+        e.say(sid, "还记得第一批吗？")
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        self.assertEqual(a.overflows, 1, "下轮又发送了被拒绝的原始历史")
+        for request in a.chats()[-2:]:
+            # 内置内核会把相邻的交接摘要与新问题并到同一条 user 消息。
+            content = "\n".join(m["content"] for m in request["messages"] if m["role"] != "system")
+            self.assertEqual(content.count(second), 1)
+            self.assertEqual(content.count(first), 0)
+            self.assertIn("190382", content)
+
+    def test_http_200_length_at_window_compacts_before_retry(self):
+        self.check_batch_window("window")
+
+    def test_output_length_alone_does_not_trigger_compaction(self):
+        self.check_batch_window("output")
+
+    def test_parallel_read_uses_last_server_input_before_another_request(self):
+        self.check_batch_window("batch")
+
+    def check_batch_window(self, kind):
+        # 复现服务返回 HTTP 200、总量刚好达到 32K 的截断。即使 JSON 恰好完整，也不能执行。
+        import json
+        from pathlib import Path
+        a = self.fake("A", max_len=32768, tools=True)
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn":"off"})
+        sid, original = e.session(), a.answer
+        root = Path(e.root)
+        docs = [f"批次{i}.txt" for i in range(4)]
+        for i, name in enumerate(docs):
+            (root/name).write_text("IDZ"+str(i)+"X7P"*600,encoding="utf-8")
+        attempts, summaries = [], []
+        def call(tool, n, **args):
+            return {"type":"function","id":"task-"+str(n),
+                    "function":{"name":tool,"arguments":json.dumps(args, ensure_ascii=False)}}
+        def answer(body):
+            ms = body["messages"]
+            if "上下文交接" in str(ms[0]["content"]):
+                summaries.append(len(str(ms)))
+                return 200, {"role":"assistant","content":"继续核对最后两件。"}
+            if not body.get("stream"):
+                return original(body)
+            attempts.append(ms)
+            n = len(attempts)
+            if n<=3:
+                ids = [n-1] if n<3 else [2,3]
+                reply = {"role":"assistant","content":"","_finish":"tool_calls","tool_calls":[
+                    call("read_file",i,path=docs[i])for i in ids]}
+                if n==3 and kind=="batch":
+                    reply["_usage"]={"prompt_tokens":29936,"completion_tokens":798,"total_tokens":30734}
+                return 200, reply
+            if n==4 and kind!="batch":
+                cost = (32333,435) if kind=="window" else (12000,4096)
+                return 200, {"role":"assistant","content":"不应保留的半条答复","_finish":"length",
+                             "_usage":{"prompt_tokens":cost[0],"completion_tokens":cost[1],"total_tokens":sum(cost)},
+                             "tool_calls":[call("write_file",5,path="不应创建.txt",content="截断动作")]}
+            return 200, {"role":"assistant","content":"已核对。"}
+        a.answer = answer
+        events = e.say(sid,"请核对批次0到批次3这四份文本。")
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        self.assertEqual(len(attempts), 4 if kind=="batch" else 5)
+        self.assertEqual(sum(x["type"]=="tool_result"for x in events),4)
+        self.assertFalse((root/"不应创建.txt").exists())
+        self.assertFalse(any("不应保留" in str(x) for x in events if x["type"]=="assistant_message"))
+        for ms in attempts:
+            self.assertFalse(context.validate_messages(ms))
+        self.assertEqual(sum(x["type"]=="summary"for x in events), int(kind!="output"))
+        latest = [m.get("tool_call_id") for m in attempts[-1] if m["role"]=="tool"]
+        self.assertEqual(latest[-2:], ["task-2","task-3"])
+        if kind=="window":
+            self.assertLess(len(str(attempts[4])),len(str(attempts[3])))
+        if kind=="batch":
+            self.assertNotIn("IDZ0X7P",str(attempts[3]))
+
+
+    def test_overflow_mid_file_retries_last_result_without_repeating_tool(self):
+        import json
+        from pathlib import Path
+        a = self.fake("A", max_len=32768, tools=True)
+        e = self.renv([a.endpoint()], kernel=self.kernel, skills={"auto_learn": "off"},
+                      budgets={"tool_result_chars": 6000})
+        sid, original = e.session(), a.answer
+        text = "A1Q9" * 4300
+        Path(e.root, "原件.txt").write_text(text, encoding="utf-8")
+        calls, attempts = [], []
+
+        def answer(body):
+            ms = body["messages"]
+            if "上下文交接" in str(ms[0]["content"]):
+                return 200, {"role": "assistant", "content": "继续读原件。"}
+            if not body.get("stream"):
+                return original(body)
+            results = [m for m in ms if m["role"] == "tool"]
+            attempts.append(ms)
+            if len(results) >= 3 and len(attempts) == 4:
+                return 400, OPENAI_ERR
+            offset = 0
+            if results:
+                offset = json.JSONDecoder().raw_decode(results[-1]["content"])[0].get("next_offset")
+                if not offset:
+                    return 200, {"role": "assistant", "content": "已看到文件尾部。"}
+            calls.append(offset)
+            args = json.dumps({"path": "原件.txt", "offset": offset})
+            return 200, {"role": "assistant", "content": "", "_finish": "tool_calls", "tool_calls": [
+                {"id": "read-%d" % offset, "type": "function", "function": {"name": "read_file", "arguments": args}}]}
+
+        a.answer = answer
+        events = e.say(sid, "请从头到尾读原件.txt，告诉我是否看到文件尾部。")
+        self.assertEqual(e.rt.store.session(sid)["status"], "done")
+        self.assertEqual(calls, [0, 5000, 10000, 15000])
+        self.assertEqual(sum(x["type"] == "tool_result" for x in events), 4)
+        self.assertEqual(sum(x["type"] == "summary" for x in events), 1)
+        self.assertEqual(len(attempts), 6)
+        for ms in attempts:
+            self.assertFalse(context.validate_messages(ms))
+        before, after = attempts[3:5]
+        self.assertEqual(after[-1]["role"], "tool")
+        self.assertEqual(before[-1], after[-1])
+        self.assertLess(len(str(after)), len(str(before)))
+        self.assertEqual(Path(e.root, "原件.txt").read_text(encoding="utf-8"), text)
 
     def run_overflow(self, style="openai"):
         # 服务端什么都不报，所以先按默认的 32768 算；其实它只装得下 8000（这里用"对话超过 5000 个字"来模拟）
@@ -232,6 +655,23 @@ class OverflowBuiltin(OverflowMixin, Base):
 @unittest.skipUnless(HAS_LG, LG_SKIP)
 class OverflowLangGraph(OverflowMixin, Base):
     kernel = "langgraph"
+
+    def test_normal_cut_does_not_summarize_only_previous_summary(self):
+        from unittest.mock import patch, Mock
+        from langchain_core.messages import HumanMessage
+        from agent.lg.middleware import LedgerSummarization, SummarizationMiddleware
+        layer = object.__new__(LedgerSummarization)
+        layer._k = Mock(sub=True)
+        layer._overflow, layer._want = False, None
+        prev = HumanMessage("旧摘要", additional_kwargs={"lc_source": "summarization"})
+        latest = HumanMessage("最新用户发言")
+        with patch.object(SummarizationMiddleware, "_determine_cutoff_index", return_value=1):
+            self.assertEqual(layer._determine_cutoff_index([prev, latest]), 0)
+            self.assertEqual(layer._determine_cutoff_index([HumanMessage("旧摘要"), latest]), 1)
+        with patch.object(SummarizationMiddleware, "_determine_cutoff_index", return_value=2):
+            self.assertEqual(layer._determine_cutoff_index([prev, latest, HumanMessage("继续")]), 2)
+        layer._overflow = True
+        self.assertEqual(layer._determine_cutoff_index([prev, latest]), 1)
 
 
 if __name__ == "__main__":

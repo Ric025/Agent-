@@ -185,6 +185,44 @@ class Writer(CardEnv):
         return wait_until(lambda: cards.counts(self.e.rt.store, self.lib["id"])["ready"] + cards.counts(
             self.e.rt.store, self.lib["id"])["failed"] >= n, 15)
 
+    def test_background_summary_matches_chat_privacy_policy(self):
+        from unittest.mock import patch
+        outside = {"base_url": "https://model-vendor.example/v1", "model": "alias", "internal": True}
+        with patch.object(cards, "_post", return_value="unexpected") as send:
+            self.e.cfg.update({"endpoints": [outside], "privacy": {"keep_inside": True}})
+            with self.assertRaises(cards.ModelDown):
+                self.w.call([{"role": "user", "content": "合成资料"}])
+            send.assert_not_called()
+            mode, reason = self.w.state()
+            self.assertEqual(mode, "extract")
+            self.assertIn("资料不外传", reason)
+
+    def test_background_summary_uses_allowed_endpoint_and_rechecks_each_retry(self):
+        from unittest.mock import patch
+        outside = {"base_url": "https://model-vendor.example/v1", "model": "alias", "internal": True}
+        allowed = self.llm.endpoint(thinking_request="deepseek_off")
+        self.e.cfg.update({"endpoints": [outside, allowed], "privacy": {"keep_inside": True}})
+        messages = [{"role": "user", "content": "合成卡片"}]
+        # 即使回归出错也不发到外部地址。
+        send = cards._post
+        def guarded(*args, **kwargs):
+            if outside in args:
+                raise RuntimeError("unexpected endpoint")
+            return send(*args, **kwargs)
+        with patch.object(cards, "_post", side_effect=guarded) as calls:
+            self.assertEqual(self.w.call(messages), REPLY)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(self.llm.requests[-1].get("thinking"), {"type": "disabled"})
+            self.assertNotIn("chat_template_kwargs", self.llm.requests[-1])
+            def revoke(body):
+                self.e.cfg.update({"endpoints": []})
+                return 400, "Unsupported parameter: 'temperature'"
+            self.llm.answer = revoke
+            before = len(self.llm.requests)
+            with self.assertRaises(cards.ModelDown):
+                self.w.call(messages)
+            self.assertEqual(len(self.llm.requests), before + 1)
+
     def test_writes_with_model(self):
         q = self.e.rt.subscribe()
         self.assertEqual(self.w.state()[0], "model")
