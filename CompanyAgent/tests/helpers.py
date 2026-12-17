@@ -22,6 +22,26 @@ from agent.context import validate_messages  # noqa: E402
 SLOW = max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
 
 
+if SLOW > 1:
+    # 浏览器测试里"等页面上出现什么、等某个请求回来"的默认时限也跟着放宽（page.set_default_timeout）。
+    # 版本 37 在 Windows 构建机上遇到：两个文件各有一个测试卡在 6、7 秒的默认时限上，重跑又过。
+    # 和上面一样，等到了就马上往下走；3 秒以下的多半是"确认它没出现"，不放宽。
+    try:
+        from playwright.sync_api import BrowserContext as _Context, Page as _Page
+    except Exception:                      # 没装 Playwright：浏览器测试自己会跳过
+        _Context = _Page = None
+
+    def _slower(original):
+        def set_default_timeout(self, timeout):
+            return original(self, timeout * SLOW if timeout and timeout >= 3000 else timeout)
+        set_default_timeout.scaled = True
+        return set_default_timeout
+
+    for _cls in (_Page, _Context):
+        if _cls is not None and not getattr(_cls.set_default_timeout, "scaled", False):
+            _cls.set_default_timeout = _slower(_cls.set_default_timeout)
+
+
 def wait_until(pred, timeout=5.0, step=0.02):
     if timeout >= 5:
         timeout *= SLOW
