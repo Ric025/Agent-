@@ -42,6 +42,16 @@ class Race(unittest.TestCase):
     def test_many_threads_resolve_a_folder_that_comes_and_goes(self):
         root = tempfile.mkdtemp(prefix="ca_test_")
         stop, refused, made = threading.Event(), [], [0]
+        real, seen = os.path.realpath, threading.local()
+
+        def recorded(path, **kw):
+            out = real(path, **kw)
+            seen.last = getattr(seen, "last", [])[-3:] + [(str(path)[-40:], str(out)[-60:])]
+            return out
+
+        watch = patch.object(policy.os.path, "realpath", recorded)
+        watch.start()
+        self.addCleanup(watch.stop)
 
         def upload():
             while not stop.is_set():
@@ -50,7 +60,7 @@ class Race(unittest.TestCase):
                     os.makedirs(target, exist_ok=True)
                     made[0] += 1
                 except policy.PathError as exc:
-                    refused.append(str(exc))
+                    refused.append((str(exc), getattr(seen, "last", None)))     # 当时 realpath 给了什么
                     return
                 except OSError:
                     pass                      # 正好被另一个线程删掉：不是这里要查的
