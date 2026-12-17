@@ -978,7 +978,9 @@ def attach_and_send(page, source, expected, out, originals):
     with page.expect_file_chooser() as chooser:
         page.locator("#plus-menu").get_by_text("上传附件", exact=True).click()
     chooser.value.set_files([str(source / name) for name in expected])
-    expect(page.locator("#home-files .att.is-done")).to_have_count(20, timeout=30000)
+    # 慢机器（Windows 构建机）上 20 个文件 30 秒传不完：时限跟着 CA_TEST_SLOW 放宽，传完了就马上往下走
+    slow = max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
+    expect(page.locator("#home-files .att.is-done")).to_have_count(20, timeout=int(30000 * slow))
     if page.locator("#home-files .att-name").all_text_contents() != [Path(x).name for x in expected]:
         raise RuntimeError("上传结果名称或顺序与原文件不符")
     if out:

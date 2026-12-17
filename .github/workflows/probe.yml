@@ -30,4 +30,4 @@ jobs:
           python -m pip install --disable-pip-version-check -q xlrd pypdfium2
           python -m playwright install chromium
       - name: 只跑上次没过的
-        run: python tests\run_all.py --jobs 2 --only case_intake,hooks,lg_browser,memory_flow,office_flow,office_recovery,read_versions,readledger,real_stress,scanread,stop_tools,test_tools --details 200
+        run: python tests\run_all.py --jobs 2 --only office_flow,stop_tools,real_stress,interrupt_socket,memory_flow,readledger --details 200

@@ -99,7 +99,7 @@ def generate(root, seed):
     summary.append(["合计", len(detail), sum(r[-1] for r in detail)])
     wb.save(root / BOOK)
     wb.close()
-    (root / RULES).write_text(rules, encoding="utf-8")
+    (root / RULES).write_text(rules, encoding="utf-8", newline="\n")   # 原样写：后面要和读回来的全文逐字比，Windows 默认会把换行写成 \r\n
     return {"seed": seed, "batch": batch_id, "minimum_cents": minimum, "rules": rules,
             "amount_unit": "分", "source": source, "detail": detail, "summary": summary}
 
