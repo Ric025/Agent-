@@ -6,7 +6,6 @@
 import os
 import tempfile
 import threading
-import time
 import unittest
 from unittest.mock import patch
 
@@ -39,50 +38,31 @@ class LongPrefix(unittest.TestCase):
 
 
 class Race(unittest.TestCase):
-    def test_many_threads_resolve_a_folder_that_comes_and_goes(self):
-        root = tempfile.mkdtemp(prefix="ca_test_")
-        stop, refused, made = threading.Event(), [], [0]
-        real, seen = os.path.realpath, threading.local()
+    def test_many_uploads_reach_a_new_workspace_at_the_same_moment(self):
+        """和真的上传一样：一批线程同时去解析、创建同一个还不存在的 .agent/tmp；换新文件夹反复来，谁也不能被拒。
+        （Windows 上这时 os.path.realpath 的核对会因为"刚才不存在、现在存在了一半"而失败，返回带前缀的写法。）"""
+        refused, made = [], [0]
+        for _ in range(40):
+            root = tempfile.mkdtemp(prefix="ca_test_")
+            gate = threading.Barrier(10)
 
-        def recorded(path, **kw):
-            out = real(path, **kw)
-            seen.last = getattr(seen, "last", [])[-3:] + [(str(path)[-40:], str(out)[-60:])]
-            return out
-
-        watch = patch.object(policy.os.path, "realpath", recorded)
-        watch.start()
-        self.addCleanup(watch.stop)
-
-        def upload():
-            while not stop.is_set():
+            def upload():
+                gate.wait(10)
                 try:
                     target = policy.resolve(root, policy.INTERNAL_DIR + "/tmp")
                     os.makedirs(target, exist_ok=True)
-                    made[0] += 1
+                    again = policy.resolve(root, policy.INTERNAL_DIR + "/tmp")
+                    made[0] += again == target
                 except policy.PathError as exc:
-                    refused.append((str(exc), getattr(seen, "last", None)))     # 当时 realpath 给了什么
-                    return
-                except OSError:
-                    pass                      # 正好被另一个线程删掉：不是这里要查的
+                    refused.append(str(exc))
 
-        def sweep():
-            while not stop.is_set():
-                for name in (policy.INTERNAL_DIR + "/tmp", policy.INTERNAL_DIR):
-                    try:
-                        os.rmdir(os.path.join(root, name))
-                    except OSError:
-                        pass
-
-        threads = [threading.Thread(target=upload, daemon=True) for _ in range(8)]
-        threads += [threading.Thread(target=sweep, daemon=True) for _ in range(2)]
-        for t in threads:
-            t.start()
-        time.sleep(3)
-        stop.set()
-        for t in threads:
-            t.join(5)
+            threads = [threading.Thread(target=upload, daemon=True) for _ in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(15)
         self.assertEqual(refused, [])
-        self.assertGreater(made[0], 50)
+        self.assertEqual(made[0], 400)
 
 
 if __name__ == "__main__":
