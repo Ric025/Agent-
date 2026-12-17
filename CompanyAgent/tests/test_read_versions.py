@@ -107,7 +107,7 @@ class ReadVersion(Case):
             ntpath.relpath(r"D:\报销\凭证.txt", r"C:\工作区")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder).resolve() / NAME
-            path.write_text(OLD, encoding="utf-8")
+            path.write_bytes(OLD.encode("utf-8"))        # 不用 write_text：Windows 上会把换行写成 \r\n
             def approved(tool, **args):
                 action = self.store.add_action(self.sid, 1, "test-" + tool, tool, args, "read_outside", "running")
                 self.ctx.action_id = action["id"]

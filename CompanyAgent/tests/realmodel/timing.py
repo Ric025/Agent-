@@ -7,7 +7,7 @@ import time
 
 def metadata(data, sid, sub, via_httpx, start, status):
     """统一记录两种 HTTP 客户端的请求信息，不收集请求或错误正文。"""
-    headers = time.monotonic_ns()
+    headers = time.perf_counter_ns()
     body = json.loads(data)
     messages = body.get("messages", [])
     images = sum(1 for m in messages if isinstance(m.get("content"), list)
@@ -58,7 +58,7 @@ def measure(response, data, sid, sub, via_httpx, start, target):
                     part = item.get("delta") or item.get("message") or {}
                     for k in ("content", "reasoning_content", "reasoning", "tool_calls"):
                         if part.get(k):
-                            row.setdefault("first", time.monotonic_ns())
+                            row.setdefault("first", time.perf_counter_ns())
                             row[k] = row.get(k, 0) + len(str(part[k]))
             except (TypeError, AttributeError, ValueError):
                 pass
@@ -68,7 +68,7 @@ def measure(response, data, sid, sub, via_httpx, start, target):
     def done():
         with lock:
             if "end" not in row:
-                row["end"] = time.monotonic_ns()
+                row["end"] = time.perf_counter_ns()
                 target(row.copy())
 
     if via_httpx and response.is_closed:

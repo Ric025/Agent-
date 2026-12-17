@@ -644,7 +644,7 @@ class Wire:
                         return httpx.Response(400, request=request, json=error)
                     raise urllib.error.HTTPError(url, 400, "Bad Request", {"Content-Type": "application/json"},
                                                  io.BytesIO(json.dumps(error).encode()))
-                start = time.monotonic_ns()
+                start = time.perf_counter_ns()
                 try:
                     response = original(client, request, *args, **kw)
                 except urllib.error.HTTPError as exc:
@@ -676,10 +676,10 @@ class Wire:
                         try:
                             return original_close()
                         finally:
-                            self.child_spans.append((sid, start, time.monotonic_ns()))
+                            self.child_spans.append((sid, start, time.perf_counter_ns()))
 
                     if (response.is_closed if via_httpx else response.closed):
-                        self.child_spans.append((sid, start, time.monotonic_ns()))
+                        self.child_spans.append((sid, start, time.perf_counter_ns()))
                     else:
                         response.close = close
                 return response
@@ -978,7 +978,14 @@ def attach_and_send(page, source, expected, out, originals):
     with page.expect_file_chooser() as chooser:
         page.locator("#plus-menu").get_by_text("上传附件", exact=True).click()
     chooser.value.set_files([str(source / name) for name in expected])
-    expect(page.locator("#home-files .att.is-done")).to_have_count(20, timeout=30000)
+    # 慢机器（Windows 构建机）上 20 个文件 30 秒传不完：时限跟着 CA_TEST_SLOW 放宽，传完了就马上往下走
+    slow = max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
+    try:
+        expect(page.locator("#home-files .att.is-done")).to_have_count(20, timeout=int(30000 * slow))
+    except AssertionError as exc:
+        stuck = page.locator("#home-files .att:not(.is-done)").evaluate_all(
+            "els => els.map(e => e.className + ' | ' + (e.textContent || '').trim().slice(0, 80))")
+        raise AssertionError("有附件没传完：%s\n%s" % (stuck, str(exc)[:300])) from None
     if page.locator("#home-files .att-name").all_text_contents() != [Path(x).name for x in expected]:
         raise RuntimeError("上传结果名称或顺序与原文件不符")
     if out:

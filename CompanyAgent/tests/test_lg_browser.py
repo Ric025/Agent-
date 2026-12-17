@@ -37,7 +37,7 @@ class LGCaps(Case):
         self.assertIn("当前模型不支持看图，无法使用「看图片附件」。", sysmsg)
         names = {(t.get("function") or {}).get("name") for t in tools or []}
         self.assertEqual(capability.get(e.rt).ok("browser"), "browser_open" in names)
-        self.assertNotIn("desktop_open", names)
+        self.assertEqual(capability.get(e.rt).ok("desktop"), "desktop_open" in names)
 
     def test_image_without_vision(self):
         e = self.lg_env([{"content": "不该被调用"}])

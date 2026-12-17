@@ -125,6 +125,11 @@ def main(argv=None):
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1", COMPANYAGENT_SITE="")
     env["PYTHONPATH"] = os.pathsep.join([APP] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])    # 测试里 import agent
     env.pop("COMPANYAGENT_HOME", None)
+    # 临时目录用规整后的写法（原因见 tests/helpers.py）：测试自己、它启动的程序和子进程都用同一种
+    import tempfile
+    real_tmp = os.path.realpath(tempfile.gettempdir())
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        env[key] = real_tmp
     todo, results, lock = list(names), [], threading.Lock()
 
     def worker():

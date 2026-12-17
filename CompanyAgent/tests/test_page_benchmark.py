@@ -66,7 +66,7 @@ class PageBenchmark(unittest.TestCase):
         rows = []
         stream = httpx.Response(200, stream=Fragments())
         timing.measure(stream, json.dumps(body).encode(), "opaque-session", True, True,
-                       time.monotonic_ns(), rows.append)
+                       time.perf_counter_ns(), rows.append)
         self.assertIn("sensitive", "".join(stream.iter_text()))
         stream.close()
         self.assertEqual(len(rows), 1)

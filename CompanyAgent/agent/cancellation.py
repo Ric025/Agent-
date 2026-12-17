@@ -211,6 +211,25 @@ def _interrupt(sock):
         sock.shutdown(socket.SHUT_RDWR)
     except (OSError, ValueError):
         pass  # 可能恰好收完、关闭，或已升级为 TLS
+    if os.name == "nt":
+        _release(sock)
+
+
+def _release(sock):
+    """Windows：对方一直不出声时，shutdown 叫不醒另一个线程上等着读的那一方——模型还没开始吐字、
+    连接器迟迟不回时点停止，就是这种情况。版本 37 在 Windows 构建机上实测过：
+    不带时限的连接（卡在 recv 里）和带时限的连接（卡在 select 里，程序里的请求都带时限）都醒不了。
+    把句柄从这个 socket 对象上摘下来再关掉，两种都立刻带着错误返回。
+    先摘再关：摘了以后对象里不再有句柄号，所有者后面照常 close 只是空操作，不会误关别的连接。"""
+    try:
+        handle = sock.detach()
+    except (OSError, ValueError, AttributeError):
+        return
+    if type(handle) is int and handle >= 0:
+        try:
+            socket.close(handle)
+        except OSError:
+            pass
 
 
 class ModelCancel(threading.Event):

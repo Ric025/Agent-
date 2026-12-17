@@ -57,8 +57,23 @@ INDEXED = {"user_message": ("user", "text"), "assistant_message": ("assistant", 
 #          denied 被拒绝 · voided 因改指令作废 · unknown 执行中途中断，结果未知
 
 
+_clock = threading.Lock()
+_last = 0.0
+
+
 def now():
-    return time.time()
+    """记账用的时间戳：保证这个进程里每取一次都比上一次大。
+    Windows 上自带的 Python 3.12，time.time() 一格大约 15 毫秒：连着记的几条（派工、子任务、插话、记忆）
+    会拿到同一个时间，"谁先谁后"就比不出来了（版本 37 第一次在 Windows 上跑测试时查出来的）。
+    同一格里的第二次起每次加一微秒；一格里记不了几千条，和真实时间的偏差可以不计。
+    电脑的钟真的被往回拨了（差一秒以上）就照新的钟走，不卡在旧时间上。"""
+    global _last
+    with _clock:
+        t = time.time()
+        if t <= _last and _last - t < 1.0:
+            t = _last + 1e-6
+        _last = t
+        return t
 
 
 def new_id(prefix=""):

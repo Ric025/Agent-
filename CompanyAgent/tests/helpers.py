@@ -7,6 +7,9 @@ APP = os.path.dirname(HERE)
 if APP not in sys.path:
     sys.path.insert(0, APP)
 os.environ.setdefault("COMPANYAGENT_SITE", "")      # 测试不读项目目录里的 site.json（那是这台电脑自己的模型地址）
+# 临时目录用规整后的写法。程序里工作区存的是规整过的路径（store.add_workspace），测试拿临时目录去比：
+# Windows 构建机的临时目录是 8.3 短路径（RUNNER~1），macOS 的 /var 是个链接，不规整就对不上。
+tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
 
 from agent.config import Config            # noqa: E402
 from agent.runtime import Runtime          # noqa: E402
