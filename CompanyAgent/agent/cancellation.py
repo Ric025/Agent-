@@ -206,32 +206,30 @@ def run_local(cmd, *, timeout, **opts):
 
 def _interrupt(sock):
     try:
-        handle = sock.fileno()
-    except (OSError, ValueError):
-        handle = -1
-    try:
         # close() 不一定能唤醒另一个线程上阻塞的 read，且 makefile 持有引用。
         # 这里只中断传输，连接的所有者仍负责正常 close。
         sock.shutdown(socket.SHUT_RDWR)
     except (OSError, ValueError):
         pass  # 可能恰好收完、关闭，或已升级为 TLS
-    if os.name == "nt" and handle is not None and handle >= 0:
-        _cancel_pending(handle)
+    if os.name == "nt":
+        _release(sock)
 
 
-def _cancel_pending(handle):
-    """Windows：对方一直不出声时，shutdown 叫不醒另一个线程上卡着的读——模型还没开始吐字时点停止就是这种情况
-    （版本 37 在 Windows 构建机上实测：recv、makefile 读行、等 HTTP 响应头三种都醒不了）。
-    shutdown 之后再取消这个句柄上挂着的读写，那个线程立刻带着错误返回；单用取消不行，读会被自动重试。
-    只取消，不关闭：连接仍由它的所有者关。"""
+def _release(sock):
+    """Windows：对方一直不出声时，shutdown 叫不醒另一个线程上等着读的那一方——模型还没开始吐字、
+    连接器迟迟不回时点停止，就是这种情况。版本 37 在 Windows 构建机上实测过：
+    不带时限的连接（卡在 recv 里）和带时限的连接（卡在 select 里，程序里的请求都带时限）都醒不了。
+    把句柄从这个 socket 对象上摘下来再关掉，两种都立刻带着错误返回。
+    先摘再关：摘了以后对象里不再有句柄号，所有者后面照常 close 只是空操作，不会误关别的连接。"""
     try:
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel.CancelIoEx.restype = ctypes.c_int
-        kernel.CancelIoEx(ctypes.c_void_p(handle), None)
-    except Exception:
-        pass  # 没有挂着的读写、句柄刚好关了：都不用管
+        handle = sock.detach()
+    except (OSError, ValueError, AttributeError):
+        return
+    if type(handle) is int and handle >= 0:
+        try:
+            socket.close(handle)
+        except OSError:
+            pass
 
 
 class ModelCancel(threading.Event):

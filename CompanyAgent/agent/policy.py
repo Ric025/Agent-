@@ -18,6 +18,24 @@ INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、�
 WINDOWS = os.name == "nt"
 
 
+def strip_long_prefix(path):
+    r"""\\?\C:\… → C:\…，\\?\UNC\服务器\共享\… → \\服务器\共享\…。别的写法（卷标识）原样返回。"""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\") and path[5:6] == ":":
+        return path[4:]
+    return path
+
+
+def realpath(path):
+    r"""os.path.realpath，Windows 上保证不带 \\?\ 前缀。
+    Python 在 Windows 上先按带前缀的写法解析，再把前缀去掉；去之前要再核对一遍，这时路径上的某一级正好被别的线程
+    创建或删除（20 个附件同时上传，都去建 .agent\tmp），核对失败，带前缀的写法就原样返回了，
+    后面一比"在不在工作区里"就成了不在。版本 37 在 Windows 构建机上遇到：个别附件报"路径在工作区之外：.agent/tmp"。"""
+    real = os.path.realpath(path)
+    return strip_long_prefix(real) if WINDOWS else real
+
+
 # 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
 # original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
 # 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
@@ -109,7 +127,7 @@ def secret_roots(extra=()):
     out = []
     for d in tuple(SECRET_DIRS) + tuple(extra or ()):
         try:
-            out.append(os.path.normcase(os.path.realpath(os.path.expanduser(d))))
+            out.append(os.path.normcase(realpath(os.path.expanduser(d))))
         except (OSError, ValueError):
             continue
     return out
@@ -166,11 +184,11 @@ def new_folder_path(parent, name, home):
         check_windows_path(parent)
     if not os.path.isabs(parent) or (WINDOWS and not os.path.splitdrive(parent)[0]):
         raise PathError("上级文件夹需要完整路径。")
-    parent = os.path.realpath(parent)
+    parent = realpath(parent)
     if not os.path.isdir(parent):
         raise PathError("上级文件夹不存在或无法访问，请重新选择。")
     dest = os.path.join(parent, name)  # 末段不 realpath，已有链接也必须被 mkdir 拒绝
-    rel = _parts_under(parent, os.path.realpath(home))
+    rel = _parts_under(parent, realpath(home))
     if (is_secret(parent) or is_secret(dest) or INTERNAL_DIR in parent.replace("\\", "/").casefold().split("/")
             or (rel is not None and (not rel or rel[0] != "files"))):
         raise PathError("不能在凭据或程序数据目录内创建文件夹，请换一个位置。")
@@ -184,9 +202,9 @@ def resolve(root, rel, write=False):
     if WINDOWS:
         check_windows_path(rel)
     rel = rel.strip().replace("\\", "/")
-    realroot = os.path.realpath(root)
+    realroot = realpath(root)
     cand = rel if os.path.isabs(rel) else os.path.join(realroot, rel)
-    real = os.path.realpath(cand)
+    real = realpath(cand)
     try:
         inside = os.path.commonpath([realroot, real]) == realroot
     except ValueError:
@@ -274,9 +292,9 @@ def outside_target(real, own_dirs=(), keep_inside=True):
     if is_secret(real, own_dirs):
         return "那是存放密码、密钥或本程序自己数据的地方，不能往里存文件。"
     for d in own_dirs:
-        if d and _parts_under(real, os.path.realpath(d)) is not None:
+        if d and _parts_under(real, realpath(d)) is not None:
             return "那是本程序自己的目录，不能往里存文件。"
-    home = os.path.realpath(os.path.expanduser("~"))
+    home = realpath(os.path.expanduser("~"))
     parts = _parts_under(real, home)
     cloud = "那是网盘的同步文件夹（%s），存进去会传到公司外面；「资料不外传」开着，所以不存。换一个本机的文件夹。"
     if parts is not None:
@@ -306,7 +324,7 @@ def relpath(root, path):
     """path 相对工作区的写法，分隔符一律用正斜杠（给模型和界面看的）。
     两边都先化成真实路径再算：工作区的路径里有符号链接（macOS 的 /tmp、/var）、Windows 的短文件名（RUNNER~1）时，
     只化一边会算出一串 ../../ 来（版本 32 在 Windows 上第一次跑测试时发现）。"""
-    return os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace("\\", "/")
+    return os.path.relpath(realpath(path), realpath(root)).replace("\\", "/")
 
 
 def workspace_relpath(root, path):
