@@ -451,6 +451,10 @@ def run(ep, model, *, kernel="auto", seed=None, count=20, timeout=1800, simulate
         rounds=1, window=None, recall=False):
     """同一会话连续换批。每批只采信其新派工、报告和答案，任何一批未通过就停止。"""
     batch.check_simulated(ep, simulated)
+    if simulated:
+        # 回环验收的时限是按开发机定的。慢机器（CA_TEST_SLOW，Windows 构建机）上同样的活要几倍时间：
+        # 时限跟着放宽，做完了照样马上返回。连真模型时不动。
+        timeout *= max(1.0, float(os.environ.get("CA_TEST_SLOW") or 1))
     if type(rounds) is not int or not 1 <= rounds <= MAX_ROUNDS:
         raise ValueError(f"同一会话可测 1 至 {MAX_ROUNDS} 批")
     if window is not None:

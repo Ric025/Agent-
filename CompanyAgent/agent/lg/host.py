@@ -11,7 +11,7 @@ import inspect, operator, os, sqlite3, threading, time, traceback
 from typing import Annotated, TypedDict
 
 from langchain.agents import AgentState
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from .. import context, policy
@@ -335,6 +335,7 @@ class Runner:
         self.config = {"configurable": {"thread_id": sid}, "recursion_limit": RECURSION_LIMIT}
         self._last = None
         self._same = 0
+        self._nudged = None
 
     def run(self):
         while True:
@@ -391,6 +392,13 @@ class Runner:
         fill = self.kernel.reconcile(msgs)
         if fill:
             return self.invoke({"messages": fill})
+        # 程序是在"工具结果已经落下、这一步的检查点还没写完"的时候被强行关掉的：图里看不到下一步，
+        # 最后一条是工具结果。让图自己接着走，它会把已经落下的结果接上，再去问模型（版本 37：Windows 上落盘慢，
+        # 这个空当大，重启后点继续时常遇到，以前要报错让人再点一次）。同一个检查点只这样推一次，
+        # 推了还在原地，下面照旧停下来让人看到。
+        if isinstance(last, ToolMessage) and self._nudged != key:
+            self._nudged = key
+            return self.invoke(None)
         # 图已经结束，但最后一条不是模型的最终回复（理论上不会发生）：停下来让人看到，而不是悄悄结束
         rt.emit(sid, "error", {"text": "新内核停在了一条%s消息之后，没有继续问模型。点继续会重新问一次。" % getattr(last, "type", "")})
         return ("paused", "内核状态异常")
