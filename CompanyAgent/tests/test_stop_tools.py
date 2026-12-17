@@ -26,6 +26,18 @@ with open('late.txt', 'w') as f:
 """
 
 
+def where_threads_are():
+    """没停住时用：除主线程外每个线程现在卡在哪（最后几层调用），方便在只有日志可看的构建机上定位。"""
+    import sys, traceback
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        name = names.get(ident, "?")
+        if name != "MainThread":
+            parts.append("== %s\n%s" % (name, "".join(traceback.format_stack(frame)[-6:])))
+    return "\n".join(parts)[:7000]
+
+
 class ToolStop(Case):
     kernel = "builtin"
 
@@ -37,7 +49,7 @@ class ToolStop(Case):
         self.assertTrue(e.rt.submit(sid, "请保留本条消息")["queued"])
         before = time.monotonic()
         e.rt.control(sid, "pause")
-        self.assertTrue(e.rt.wait_idle(sid, limit), "停止没有中断当前工具")
+        self.assertTrue(e.rt.wait_idle(sid, limit), "停止没有中断当前工具\n" + where_threads_are())
         self.assertLess(time.monotonic() - before, limit + .05)
         self.assertEqual(e.status(sid), "paused")
         self.assertEqual(e.rt.mq.count(sid), 1)

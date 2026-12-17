@@ -368,7 +368,7 @@ class ParallelLoopback(unittest.TestCase):
 
     def assert_parallel(self, result):
         parallel = result["parallel"]
-        self.assertGreaterEqual(parallel["child_request_peak"], 2)
+        self.assertGreaterEqual(parallel["child_request_peak"], 2, str(parallel)[:3000])
         self.assertTrue(parallel["automatic_partition"])
         self.assertTrue(parallel["all_results_delivered"])
         self.assertEqual(parallel["committed_count"], parallel["child_count"])
