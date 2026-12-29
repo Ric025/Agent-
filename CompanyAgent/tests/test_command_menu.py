@@ -679,9 +679,25 @@ class CommandMenu(ApiCase):
         self.assertEqual(self.posts, ["/api/versions/restore"])
         self.assertFalse(self.errors or self.e.mock.calls)
 
+
+    def _diag(self, sid, when):
+        page, e = self.page, self.e
+        try:
+            state = page.evaluate("""() => ({
+                input: (document.querySelector('#composer-input') || {}).value,
+                toasts: Array.from(document.querySelectorAll('.toast, [class*=toast]')).map(n => n.textContent).slice(-4),
+                chips: Array.from(document.querySelectorAll('.scope-chip, [class*=scope]')).map(n => n.textContent).slice(0, 6),
+                slash: (document.querySelector('#slash-card') || {}).hidden,
+                hash: location.hash })""")
+        except Exception as x:
+            state = "页面读不出来：%r" % x
+        print("\n[诊断 %s] 会话状态=%s meta=%r 模型调用=%d 页面=%r 页面报错=%r 请求=%r" % (
+            when, e.status(sid), e.rt.store.session(sid)["meta"], len(e.mock.calls), state, self.errors, self.seen[-12:]), flush=True)
     def test_scope_and_deep_reach_only_the_chosen_hspace_session(self):
         from agent import context, kb
         page, expect, e = self.page, self.expect, self.e
+        self.seen = []
+        page.on("request", lambda r: self.seen.append("%s %s" % (r.method, r.url.split("/api/", 1)[-1][:60])) if "/api/" in r.url else None)
         lib = kb.create_library(e.rt.store, "合成行政手册")
         kb.create_library(e.rt.store, "合成项目记录")
         e.mock.script[:] = [{"content": "合成检索回应"}]
@@ -704,9 +720,50 @@ class CommandMenu(ApiCase):
         # 回答的字出来了，任务不一定已经收尾（Windows 构建机上慢，有一次下一条指令发出去 18 秒没等到改范围的请求）。等它做完再发下一条
         self.assertTrue(e.wait_status(sid, "done", timeout=30))
         self.assertTrue(e.rt.wait_idle(sid, 10))
+        self._diag(sid, "发第二条之前")
         field.fill("/范围 全部")
+        try:
+            with page.expect_response(lambda r: r.url.endswith("/api/sessions/" + sid) and r.request.method == "PATCH", timeout=8000):
+                field.press("Enter")
+        except Exception:
+            self._diag(sid, "没等到改范围的请求")
+            raise
+        self.assertEqual(e.rt.store.session(sid)["meta"]["libraries"], [])
+        self.assertEqual(len(e.mock.calls), 1)
+        self.assertFalse(self.errors)
+
+    def test_scope_probe_nowait(self):
+        from agent import context, kb
+        page, expect, e = self.page, self.expect, self.e
+        self.seen = []
+        page.on("request", lambda r: self.seen.append("%s %s" % (r.method, r.url.split("/api/", 1)[-1][:60])) if "/api/" in r.url else None)
+        lib = kb.create_library(e.rt.store, "合成行政手册")
+        kb.create_library(e.rt.store, "合成项目记录")
+        e.mock.script[:] = [{"content": "合成检索回应"}]
+        sid = e.rt.store.add_session(e.ws["id"], "查制度", mode="hspace")["id"]
+        other = e.rt.store.add_session(e.ws["id"], "另一任务", mode="hspace")["id"]
+        page.goto(self.srv.url() + "#/hspace/task/" + sid)
+        expect(page.locator("#task-title")).to_contain_text("查制度")
+        field = page.locator("#composer-input")
+        field.fill("/scope 合成行政手册")
         with page.expect_response(lambda r: r.url.endswith("/api/sessions/" + sid) and r.request.method == "PATCH"):
             field.press("Enter")
+        self.assertEqual(e.rt.store.session(sid)["meta"]["libraries"], [lib["id"]])
+        self.assertFalse(e.rt.store.session(other)["meta"].get("libraries"))
+        field.fill("/deep 核对行政制度")
+        field.press("Enter")
+        expect(page.locator(".msg-agent").last).to_contain_text("合成检索回应")
+        self.assertEqual(e.events(sid, ("user_message",))[-1]["payload"]["depth"], "deep")
+        self.assertIn(context.DEEP_NOTE, e.mock.calls[0][-1]["content"])
+        self.assertFalse(e.events(other, ("user_message",)))
+        self._diag(sid, "发第二条之前")
+        field.fill("/范围 全部")
+        try:
+            with page.expect_response(lambda r: r.url.endswith("/api/sessions/" + sid) and r.request.method == "PATCH", timeout=8000):
+                field.press("Enter")
+        except Exception:
+            self._diag(sid, "没等到改范围的请求")
+            raise
         self.assertEqual(e.rt.store.session(sid)["meta"]["libraries"], [])
         self.assertEqual(len(e.mock.calls), 1)
         self.assertFalse(self.errors)
