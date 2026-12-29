@@ -380,6 +380,20 @@ class ReadMore(Case):
         e3 = self.env([], model={"context_window": 8192, "caps": {"vision": True}})
         self.assertEqual(capability.get(e3.rt).view_count(), 1)
 
+    def test_view_count_follows_a_hand_set_image_limit_above_the_default(self):
+        """版本 38：模型卡片上“每次最多图片”填得比 6 大，读扫描件一次也多带；仍然受上下文约束，填小了照旧按小的。"""
+        def count(**ep):
+            base = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": "m", "api_key": "", "internal": True,
+                    "caps": {"vision": True}}
+            e = self.env([], endpoints=[dict(base, **ep)])
+            caps = capability.get(e.rt)
+            return caps.view_count(e.cfg.get("endpoints")[0])
+        self.assertEqual(count(context_window=262144), capability.VIEW_IMAGES)                 # 不填：和以前一样 6 张
+        self.assertEqual(count(context_window=262144, max_images=16), 16)                      # 26 万上下文、填 16：一次 16 张
+        self.assertEqual(count(context_window=262144, max_images=40), 16)                      # 每 16K 一张，26 万最多 16 张
+        self.assertEqual(count(context_window=65536, max_images=16), 4)                        # 小上下文还是少带
+        self.assertEqual(count(context_window=262144, max_images=3), 3)                        # 填小了按小的
+
     @NEED_RENDER
     def test_pdf_page_range_shows_several_pages_at_once(self):
         self.start(model={"context_window": 262144, "caps": {"vision": True}})

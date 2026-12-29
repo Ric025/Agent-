@@ -239,7 +239,11 @@ class Capabilities:
         """读文件一次带几张图给模型看：最多 VIEW_IMAGES 张；上下文小的少带（每 16K 一张，至少 1 张）；
         不超过模型服务一次收的张数。"""
         ep = ep if isinstance(ep, dict) else self.visual_endpoint()
-        return max(1, min(VIEW_IMAGES, self._picture_budget(ep, 16000)))
+        # 版本 38：这个模型的"每次最多图片"手填得比 VIEW_IMAGES 大时，一次读也跟着多带（仍然每 16K 上下文一张）。
+        # 以前不管填多少，读扫描件一次最多 6 页；大上下文的多模态模型（每张图一千 token 左右、不限张数）可以少跑几轮。
+        own = ep.get("max_images") if isinstance(ep, dict) else None
+        ceiling = own if type(own) is int and own > VIEW_IMAGES else VIEW_IMAGES
+        return max(1, min(ceiling, self._picture_budget(ep, 16000)))
 
     def learn_image_limit(self, ep, said=None, sent=0):
         """模型服务说图片太多：记下上限（它说了数就用它的；没说就比这次带的少一半，最少 1）。返回记下的数。"""

@@ -54,22 +54,36 @@ def watch(label, args, profile, seconds=45):
     return len(seen)
 
 
+EXTRA = ["--disable-extensions", "--disable-client-side-phishing-detection", "--no-service-autorun", "--disable-breakpad",
+         "--disable-component-extensions-with-background-pages", "--disable-search-engine-choice-screen",
+         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,LensOverlay,"
+         "msEdgeEnclaveFetch,EdgeDiscoverWidgets,msImplicitSignin,msEdgeUpdateLaunchServicesPreferredVersion,msUndersideButton,"
+         "msEdgeShoppingUI,msWebOOUI,msPdfOOUI,msEdgeSidebarV2,msHubApps,msNtpPrerender,msSmartScreenProtection,msEdgeOnRampFRE"]
+
+
+def names():
+    out = ps("Get-DnsClientCache | Select-Object -ExpandProperty Entry -Unique")
+    return sorted(set(n.strip().lower() for n in out.splitlines() if n.strip() and "localhost" not in n))
+
+
 def main():
-    exe, kind = appwin.find_browser() if hasattr(appwin, "find_browser") else (None, None)
-    if not exe:
-        from agent.browser import system_browser
-        exe, kind = system_browser("msedge"), "msedge"
-    print("浏览器：", kind, exe, flush=True)
+    from agent.browser import system_browser
+    exe = system_browser("msedge")
+    print("浏览器：", exe, flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d/?t=probe" % srv.server_address[1]
-    home_new, home_old = tempfile.mkdtemp(prefix="probe_new_"), tempfile.mkdtemp(prefix="probe_old_")
-    new = appwin.window_args(exe, url, home_new)
-    old = [a for a in appwin.window_args(exe, url, home_old) if a not in getattr(appwin, "QUIET_ARGS", ())]
-    print("新参数多出来的：", [a for a in new if a in getattr(appwin, "QUIET_ARGS", ())], flush=True)
-    n_old = watch("不加开关", old, appwin.profile_dir(home_old))
-    n_new = watch("加了开关", new, appwin.profile_dir(home_new))
-    print("结论：不加 %d 个，加了 %d 个" % (n_old, n_new), flush=True)
+    quiet = list(getattr(appwin, "QUIET_ARGS", ()))
+    for label, pick in (("不加开关", "old"), ("现在的开关", "new"), ("再加一批", "more"), ("现在的开关（再测一次）", "new")):
+        home = tempfile.mkdtemp(prefix="probe_%s_" % pick)
+        args = appwin.window_args(exe, url, home)
+        if pick == "old":
+            args = [a for a in args if a not in quiet]
+        if pick == "more":
+            args = [a for a in args if not a.startswith("--disable-features=")] + EXTRA
+        ps("Clear-DnsClientCache")
+        n = watch(label, args, appwin.profile_dir(home))
+        print("   这段时间系统解析过的域名：", names()[:40], flush=True)
 
 
 if __name__ == "__main__":

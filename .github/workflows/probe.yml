@@ -26,11 +26,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -q -r requirements.txt
           python -m pip install --disable-pip-version-check -q xlrd pypdfium2
-          python -m playwright install chromium
-      - name: 记账耗时（程序现在的设置）
-        run: python ..\probe\step_cost.py 30
       - name: 程序自己的窗口往外连了哪些地址
         run: python ..\probe\edge_net.py
-        continue-on-error: true
       - name: 只跑这次改到的
-        run: python tests\run_all.py --jobs 2 --only lg_checkpoint,appwin,workspace_ui,reading,test_loop,lg_loop,tool_contract,charts,test_tools,test_office,lg_recovery,resume_ui,lg_resume_nudge,real_stress --details 260
+        run: python tests\run_all.py --jobs 2 --only bigmodels,capability,appwin --details 260

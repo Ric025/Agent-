@@ -13979,7 +13979,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             field('一次最多写', inp('max_output', '自动', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '一次最多写' }), '每次请求预留的输出 token 数。'),
             field('看图', vis, '仅在服务实际支持图片输入时选择“能”。'),
             field('每次最多图片', inp('max_images', '自动', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '每次最多图片' }),
-              '服务反馈更低上限时会自动收紧。'),
+              '服务反馈更低上限时会自动收紧。填得比 6 大时，读扫描件一次也跟着多带几页。'),
             field('每张图预留', inp('image_tokens', '800', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '每张图预留' }),
               '估算值（token）。按服务实测调整，影响分批和摘要。'),
             field('思考参数', wire, '只在网关明确要求时更改。工具调用需要回传思考内容的服务，请选其支持的关闭方式。'));
