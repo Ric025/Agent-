@@ -257,7 +257,7 @@
     none: '无风险', read: '只读', create: '新建', overwrite: '覆盖', delete: '删除',
     exec: '执行代码', external: '对外', memory: '记忆', skill: '技能', web: '网页操作', submit: '提交',
     read_outside: '读文件夹外的文件', own_submit: '在你的 Chrome 里提交', original: '改你原有的文件',
-    native_input: '操作当前桌面控件',
+    native_input: '操作当前桌面控件', pay: '付款、转账',
     write_outside: '存到文件夹外面'
   };
 
@@ -1952,7 +1952,7 @@
   function alwaysOption(it) {
     it = it || {};
     var d = displayOf(it.display);
-    if (['delete', 'original', 'native_input', 'own_submit'].indexOf(it.risk) >= 0 || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
+    if (['delete', 'original', 'native_input', 'own_submit', 'pay'].indexOf(it.risk) >= 0 || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
     if (it.hook) return null;                         // 钩子要求先问的：设成"以后都允许"也照样会问，所以不给这个按钮
     if (it.risk === 'read_outside' || it.risk === 'write_outside') return null;      // 想以后都直接读、直接存：改成「全放行」（卡片上有说明）
     if (it.tool === 'read_file' && it.risk === 'read') return { label: '以后允许工作区内读取', title: '仅跳过对工作区内读取文件的询问，可在设置里撤销。' };
@@ -6973,13 +6973,13 @@
 
   /** 浏览器 / 桌面动作的批准卡片：一句话的动作、页面标题和网站、要填的文字。参数收在"细节"里。 */
   function renderDisplayApproval(it, v, d) {
-    var isDelete = it.risk === 'delete', isSubmit = it.risk === 'submit' || it.risk === 'own_submit';
+    var isDelete = it.risk === 'delete' || it.risk === 'pay', isSubmit = it.risk === 'submit' || it.risk === 'own_submit';
     var card = h('section', { class: 'approve needs-you' + (isDelete ? ' is-delete' : isSubmit ? ' is-submit' : ''),
       'aria-label': '需要你批准：' + d.title });
     card.appendChild(h('header', { class: 'approve-head' },
       h('span', { class: 'approve-kind', 'aria-hidden': 'true' }, icon(d.kind === 'desktop' ? 'monitor' : 'globe', 16)),
       h('span', { class: 'approve-title', text: d.title }),
-      isDelete || isSubmit ? h('span', { class: 'risk risk-' + (it.risk === 'own_submit' ? 'submit' : it.risk), text: riskLabel(it.risk) }) : null,
+      isDelete || isSubmit ? h('span', { class: 'risk risk-' + (it.risk === 'own_submit' ? 'submit' : it.risk === 'pay' ? 'delete' : it.risk), text: riskLabel(it.risk) }) : null,
       h('span', { class: 'need-tag', text: '等你批准' })));
     if (d.page || d.host) {
       card.appendChild(h('p', { class: 'approve-where' },
@@ -6991,7 +6991,8 @@
         h('span', { class: 'arg-k', text: '要填的文字' }), h('span', { class: 'arg-v', text: d.text })));
     }
     var note = {
-      'delete': '这一步会在网页上删除或付款，做了可能撤不回来。',
+      'delete': '这一步会在网页上删除，做了可能撤不回来。',
+      pay: '这一步会在网页上付款、转账、下单或注销账号，做了撤不回来。看清金额和对方再批准。全放行下这一种也会先问你。',
       submit: '提交以后可能撤不回来。先在网页面板里看一眼填的内容。',
       // 版本 30：用你自己的 Chrome 时，提交用的是你登录着的账号；每步都问、自动下都问，没有"以后都允许"（全放行不弹卡，见版本 39）
       own_submit: '会用你在 Chrome 里登录着的账号提交，提交以后可能撤不回来。先到 Chrome 里「助手」那组标签页看一眼填的内容。',
@@ -15022,7 +15023,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
   function browserSection(conf) {
     var st = { enabled: conf.enabled !== false, view: conf.view === 'window' || conf.view === 'own' ? conf.view : 'panel',
                domains: (Array.isArray(conf.allowed_domains) ? conf.allowed_domains : []).map(str).filter(Boolean) };
-    var sec = section('操作网页', 'Agent 打开网页、填表、点按钮，你可以在对话右边的网页面板里看着它做，也可以自己操作。提交、删除、付款之前都会先问你。');
+    var sec = section('操作网页', 'Agent 打开网页、填表、点按钮，你可以在对话右边的网页面板里看着它做，也可以自己操作。提交、删除、付款之前会先问你；全放行下不弹确认（你说了才提交、才删），只有付款、转账仍然先问。');
     var off = h('div', { class: 'feature-off', role: 'note' });
     function drawOff() {
       clear(off);

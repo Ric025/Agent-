@@ -13,7 +13,8 @@ RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": 
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
               "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
               "own_submit": "在你的 Chrome 里提交", "original": "改你原有的文件",
-              "write_outside": "存到文件夹外面", "native_input": "操作当前桌面控件"}
+              "write_outside": "存到文件夹外面", "native_input": "操作当前桌面控件", "pay": "付款、转账"}
+# · pay 网页上动钱的、注销账号的按钮（版本 39，以前并在 delete 里）：任何批准方式下都先问，全放行也问，没有"以后都允许"
 # · write_outside 把工作区里的文件另存一份到工作区以外（版本 34，save_copy）：每步都问、自动都问，全放行直接存。
 #   只能存到放文档的地方，见 outside_target
 INTERNAL_DIR = ".agent"     # 工作区里 Agent 自己用的目录：版本、回收站、暂存
@@ -108,8 +109,8 @@ def too_long_text(path):
 # 这几种在「每步都问」「自动」下任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
 # original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
 # 默认做法是原文件不动、改好的另存一份；非要直接改原文件，先问。
-ALWAYS_ASK = ("delete", "own_submit", "original", "native_input")
-# 全放行（版本 39）不弹确认卡。用户原话："给了 full access，最终还是要人来手点确定。"
+ALWAYS_ASK = ("delete", "own_submit", "original", "native_input", "pay")
+# 全放行（版本 39）不弹确认卡——只留一种：pay（网页上付款、转账、下单、注销账号），钱出去了追不回来，任何方式下都先问。用户原话："给了 full access，最终还是要人来手点确定。"
 # 上面四种加上技能，全放行下改成：
 #   FULL_FREE   直接做（操作桌面控件：桌面控制本身是用户打开的开关）
 #   FULL_WANTED 用户自己的话里要了才做；没要的不做，把原因和替代办法告诉模型（decide 返回 "refuse"），不停下来等人。

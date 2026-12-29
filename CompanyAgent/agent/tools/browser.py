@@ -56,8 +56,12 @@ NEED_TEXT = ("type", "select", "key", "upload")
 ROLE_CN = {"button": "按钮", "link": "链接", "textbox": "输入框", "searchbox": "搜索框", "checkbox": "勾选框",
            "radio": "单选项", "combobox": "下拉框", "listbox": "列表", "option": "选项", "tab": "标签",
            "menuitem": "菜单项", "switch": "开关", "spinbutton": "数字框", "cell": "单元格", "row": "行"}
-DELETE_CN = ("删除", "移除", "作废", "注销", "支付", "付款", "转账", "购买", "下单")
-DELETE_EN = re.compile(r"\b(delete|remove|pay|payment|purchase|buy|checkout|transfer)\b", re.I)
+DELETE_CN = ("删除", "移除", "作废")
+DELETE_EN = re.compile(r"\b(delete|remove)\b", re.I)
+# 动钱的、注销账号的（版本 39 从"删除"那一级里分出来，级别 pay）：任何批准方式下都先问，全放行也问。
+# 全放行下别的都不弹卡了，唯独这一种留着——钱出去了追不回来，用户的话里说了"付款"也要再看一眼金额和收款方。
+PAY_CN = ("支付", "付款", "转账", "购买", "下单", "注销", "汇款", "充值", "提现")
+PAY_EN = re.compile(r"\b(pay|payment|purchase|buy|checkout|transfer|withdraw)\b", re.I)
 SUBMIT_CN = ("提交", "发送", "确认", "保存", "发布", "批准", "同意", "驳回", "审批通过")
 SUBMIT_EN = re.compile(r"\b(submit|send|confirm|save|publish|approve|reject)\b", re.I)
 BUTTONISH = ("button", "link", "menuitem", "tab")      # 按名字判断"提交"只看这些（勾选框叫"我确认…"不算提交）
@@ -549,7 +553,9 @@ def _assess_do(ctx, args, m, t):
         if CAPTCHA.search(_words(info)) or "one-time-code" in (info.get("autocomplete") or ""):
             return {"risk": "none", "refuse": CAPTCHA_TEXT, "display": disp, "info": info}
     name = (info or {}).get("name") or ""
-    if info is not None and (any(w in name for w in DELETE_CN) or DELETE_EN.search(name)):
+    if info is not None and (any(w in name for w in PAY_CN) or PAY_EN.search(name)):
+        risk = "pay"
+    elif info is not None and (any(w in name for w in DELETE_CN) or DELETE_EN.search(name)):
         risk = "delete"
     elif (submit or action == "upload"
           or (action == "key" and str(text).strip().lower() == "enter"
@@ -564,7 +570,7 @@ def _assess_do(ctx, args, m, t):
         away = own_target(ctx, action, text, submit, info)
         if away:
             return {"risk": "none", "refuse": OWN_LINK_TEXT % away, "display": disp, "info": info}
-        if risk == "submit" or (risk != "delete" and own_submit_like(action, text, submit, info)):
+        if risk == "submit" or (risk not in ("delete", "pay") and own_submit_like(action, text, submit, info)):
             risk = "own_submit"     # 你自己的 Chrome 里提交、发送、上传：任何批准方式下都先问
         return {"risk": risk, "refuse": None, "display": disp, "info": info}
     if risk == "web" and not _allowed(ctx, bmod.host_of(t.url)):

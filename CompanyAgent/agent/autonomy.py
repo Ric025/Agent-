@@ -256,6 +256,10 @@ _ANNOUNCE = re.compile(
 _FINISHED = re.compile(r"已(?:经)?(?:全部)?(?:完成|做完|生成|保存|处理完|读完|汇总完)|全部(?:完成|做完)|都(?:已|做)完|"
                        r"\b(?:all\s+done|completed|finished)\b", re.I)
 
+# 明说了"全部做完"的收尾，后面跟一句"下一步需要我跟进吗"是客气话，不催
+_ALL_DONE = re.compile(r"全部(?:完成|做完|读完|处理完|生成|汇总)|都(?:已经?|做|读|处理)(?:完|好)|已(?:经)?全部|"
+                       r"\ball\s+(?:done|finished|completed?)\b|\beverything\s+is\s+(?:done|complete)", re.I)
+
 KEEP = "keep_going"
 KEEP_MAX = 30                     # 一轮里最多催这么多次（每次催完模型都动了手才会有下一次）
 KEEP_NOTE = {
@@ -300,7 +304,7 @@ def keep_going(ctx, content, retries):
         return None
     tail, last = _tail(text), _last_sentence(text)
     why = None
-    if _ASKS.search(tail) and _REMAINING.search(tail):
+    if _ASKS.search(tail) and _REMAINING.search(tail) and not _ALL_DONE.search(tail):
         why = "asked"
     elif len(text) <= 600 and _ANNOUNCE.search(last) and not _FINISHED.search(tail) and not _ASKS.search(last):
         why = "announced"

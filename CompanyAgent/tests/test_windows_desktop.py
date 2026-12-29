@@ -211,6 +211,32 @@ class WindowsCase(Case):
                 desktop_do(self.ctx, action, target, text)
         self.assertFalse([r for r in self.rpc.calls if r["op"] == "act"])
 
+    def test_full_mode_acts_without_a_card_but_money_controls_still_ask(self):
+        """版本 39：全放行（程序的默认设置）下操作桌面控件不再每一下都弹卡；名字里带付款、转账的控件仍然先问。"""
+        def request(messages, tools):
+            ref = re.search(r"\[(u[a-z0-9]+)\]", str(messages[-1]["content"]))[1]
+            return {"tool_calls": [("desktop_do", {"action": "click", "target": ref})]}
+        for kernel in (["builtin", "langgraph"] if HAS_LG else ["builtin"]):
+            for label, asks in (("正文", False), ("确认转账", True)):
+                with self.subTest(kernel=kernel, label=label):
+                    self.rpc.calls.clear()
+                    self.rpc.label = label
+                    self.addCleanup(setattr, self.rpc, "label", "正文")
+                    e = self.env([{"tool_calls": [("desktop_open", {"app": "记事本"})]}, request,
+                                  {"content": "步骤结束。"}], kernel=kernel, mode="full", full_confirm=[])
+                    sid = e.start("请点一下窗口里的那个控件。")
+                    if asks:
+                        self.assertTrue(wait_until(lambda e=e, sid=sid: e.rt.store.actions(sid, states=("awaiting",)), 12))
+                        a, = e.rt.store.actions(sid, states=("awaiting",))
+                        self.assertEqual(a["risk"], "pay")
+                        self.assertFalse([c for c in self.rpc.calls if c["op"] == "act"])
+                        e.rt.decide(a["id"], False)
+                        self.assertTrue(e.rt.wait_idle(sid, 12))
+                    else:
+                        self.assertTrue(wait_until(lambda e=e, sid=sid: e.status(sid) == "done", 12), e.status(sid))
+                        self.assertFalse(e.events(sid, ("approval_requested",)))
+                        self.assertEqual(len([c for c in self.rpc.calls if c["op"] == "act"]), 1)
+
     def test_full_mode_requires_scoped_desktop_approval_on_both_kernels(self):
         def request(messages, tools):
             ref = re.search(r"\[(u[a-z0-9]+)\]", str(messages[-1]["content"]))[1]

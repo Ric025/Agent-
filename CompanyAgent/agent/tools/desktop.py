@@ -88,8 +88,23 @@ def desktop_look(ctx, image=False):
     return out
 
 
+def _target_name(driver, ref):
+    """上次看窗口时这个控件的名字。只查已有的观察，不碰桌面。"""
+    try:
+        item = (getattr(driver, "refs", None) or {}).get(ref)
+        return str(item.get("name") or "") if isinstance(item, dict) else ""
+    except Exception:
+        return ""
+
+
 def _do_risk(ctx, args):
-    if getattr(dmod.current(), "structured", False) and args.get("action") != "scroll":
+    driver = dmod.current()
+    if getattr(driver, "structured", False) and args.get("action") != "scroll":
+        # 版本 39：全放行下操作桌面控件不再每一下都问。名字里带付款、转账、下单、注销的控件除外——和网页上一样，任何方式下都先问。
+        from .browser import PAY_CN, PAY_EN
+        name = _target_name(driver, args.get("target"))
+        if name and (any(w in name for w in PAY_CN) or PAY_EN.search(name)):
+            return "pay"
         return "native_input"
     return "exec"
 

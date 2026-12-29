@@ -215,7 +215,7 @@ class LongTasks(Base):
 
     def test_a_finished_answer_with_a_polite_offer_is_left_alone(self):
         for closing in ("汇总完成，合计 515 万元。如需进一步调整，请告诉我。", "已全部完成。需要我继续优化格式吗？",
-                        "合计 515 万元。以上数字都来自原文。"):
+                        "合计 515 万元。以上数字都来自原文。", "5 份材料全部读完，合计 515 万元。下一步需要我继续跟进吗？"):
             with self.subTest(closing=closing):
                 env, sid = self.run_task([T("read_file", path="材料01.txt"), {"content": closing}], "把材料汇总一下")
                 self.assertFalse(env.events(sid, types=("model_retry",)))
@@ -360,6 +360,20 @@ class Rules(unittest.TestCase):
         self.assertTrue(wait_until(lambda: env.status(sid) in ENDED, 30))
         self.assertEqual([r["code"] for r in env.results(sid)], ["ok", "not_requested"])
         self.assertTrue(os.path.exists(os.path.join(env.root, "材料01.txt")))
+
+    def test_money_still_asks_in_full_mode(self):
+        """全放行下唯一留着确认的一种：网页上付款、转账、下单、注销账号的按钮。"""
+        from agent.tools import browser
+        for name in ("立即支付", "确认付款", "转账", "提交订单并下单", "注销账号", "Pay now", "Checkout", "Transfer funds"):
+            self.assertTrue(any(w in name for w in browser.PAY_CN) or browser.PAY_EN.search(name), name)
+            self.assertFalse(any(w in name for w in browser.DELETE_CN) or browser.DELETE_EN.search(name), name)
+        for name in ("删除", "移除这一行", "Delete", "Remove item"):
+            self.assertTrue(any(w in name for w in browser.DELETE_CN) or browser.DELETE_EN.search(name), name)
+            self.assertFalse(any(w in name for w in browser.PAY_CN) or browser.PAY_EN.search(name), name)
+        self.assertEqual(policy.decide("pay", "full", None, wanted=True), "ask")
+        self.assertEqual(policy.decide("pay", "full", "allow"), "ask")
+        self.assertNotIn("pay", policy.FULL_WANTED + policy.FULL_FREE)
+        self.assertEqual(policy.Mode("full", ["pay"]).confirm, ())          # 不用点名，本来就问
 
     def test_failure_limits(self):
         full = types.SimpleNamespace(get=lambda *a, **k: "full")

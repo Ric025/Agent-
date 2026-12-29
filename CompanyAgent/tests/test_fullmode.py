@@ -39,6 +39,8 @@ class FullModeTable(unittest.TestCase):
                  "original": "直接改你原有的文件（哪种批准方式都问；改之前会留旧的一份）",
                  "own_submit": "在你自己的 Chrome 里提交、发送（用的是你登录着的账号）",
                  "skill": "存、改、装技能（会影响以后所有同类任务）"}
+    # 版本 39：全放行下唯一还弹确认卡的一种
+    PAY = {"pay": "网页上付款、转账、下单、注销账号（哪种批准方式都问，全放行也问）"}
 
     def test_everything_else_is_done_without_asking(self):
         for risk in self.FREE:
@@ -53,11 +55,17 @@ class FullModeTable(unittest.TestCase):
             self.assertEqual(policy.decide(risk, "full", None, wanted=True), "allow", risk)
             self.assertEqual(policy.decide(risk, policy.Mode("full", self.STILL_ASK), None, wanted=True), "ask", risk)
             self.assertEqual(policy.decide(risk, "auto", None, wanted=True), "ask", risk)
-        self.assertEqual(set(policy.ALWAYS_ASK) | {"skill"}, set(self.STILL_ASK))
+        self.assertEqual(set(policy.ALWAYS_ASK) | {"skill"}, set(self.STILL_ASK) | set(self.PAY))
         self.assertEqual(set(policy.FULL_FREE) | set(policy.FULL_WANTED), set(self.STILL_ASK))
+        # 动钱的：全放行下也问，用户的话里说了也问，工具设成"总是允许"也问
+        for mode in ("manual", "auto", "full"):
+            for setting in (None, "allow", "ask"):
+                self.assertEqual(policy.decide("pay", mode, setting, wanted=True), "ask", (mode, setting))
+        self.assertEqual(policy.sub_decide("pay", "full"), "refuse")
+        self.assertTrue(policy.always_asks("pay"))
 
     def test_the_table_covers_every_level(self):
-        self.assertEqual(set(self.FREE) | set(self.STILL_ASK), set(policy.RISK_LABEL))
+        self.assertEqual(set(self.FREE) | set(self.STILL_ASK) | set(self.PAY), set(policy.RISK_LABEL))
 
     def test_your_own_per_tool_choice_still_counts(self):
         self.assertEqual(policy.decide("create", "full", "ask"), "ask")          # 你把某个工具设成"每次都问"
