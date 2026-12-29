@@ -1,4 +1,5 @@
-"""版本 38：读 Word 带上脚注、尾注、批注，有没接受的修订时说明；读 PPT 带上图表的标题和数据，隐藏页标出来。"""
+"""版本 38：读 Word 带上脚注、尾注、批注，有没接受的修订时说明；读 PPT 带上图表的标题和数据，隐藏页标出来；
+读 PDF 带上表单里填的内容和别人加的批注。"""
 import os
 import re
 import sys
@@ -170,6 +171,175 @@ class SlideDetails(unittest.TestCase):
         self.assertIn("〔图表", back)
         self.assertIn("| 华东 | 12800 |", back)
         self.assertIn("| 华南 | 9600 |", back)
+
+
+DGM = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+       '<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+       '<dgm:ptLst><dgm:pt modelId="{0}" type="doc"><dgm:prSet/></dgm:pt>'
+       '<dgm:pt modelId="{1}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>总经理</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{2}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>副总经理</a:t></a:r><a:r><a:t>（销售）</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{3}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>副总经理（财务）</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{4}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>华东大区</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{5}" type="asst"><dgm:t><a:bodyPr/><a:p><a:r><a:t>总经理助理</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{6}"><dgm:t><a:bodyPr/><a:p><a:endParaRPr/></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{7}" type="pres"><dgm:t><a:bodyPr/><a:p><a:r><a:t>排版用的，不是内容</a:t></a:r></a:p></dgm:t></dgm:pt>'
+       '<dgm:pt modelId="{8}" type="parTrans"/><dgm:pt modelId="{9}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>没有连上的一项</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst>'
+       '<dgm:cxnLst><dgm:cxn modelId="{a}" srcId="{0}" destId="{1}" srcOrd="0" destOrd="0"/>'
+       '<dgm:cxn modelId="{b}" srcId="{1}" destId="{3}" srcOrd="2" destOrd="0"/>'
+       '<dgm:cxn modelId="{c}" srcId="{1}" destId="{2}" srcOrd="1" destOrd="0"/>'
+       '<dgm:cxn modelId="{d}" srcId="{2}" destId="{4}" srcOrd="0" destOrd="0"/>'
+       '<dgm:cxn modelId="{e}" srcId="{1}" destId="{5}" srcOrd="0" destOrd="0"/>'
+       '<dgm:cxn modelId="{f}" type="presOf" srcId="{1}" destId="{7}" srcOrd="0" destOrd="0"/></dgm:cxnLst></dgm:dataModel>')
+DGM_TYPE = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
+DGM_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData"
+ORG = "〔图示〕\n- 总经理\n  - 总经理助理\n  - 副总经理（销售）\n    - 华东大区\n  - 副总经理（财务）\n- 没有连上的一项"
+
+
+@unittest.skipUnless(HAS_OFFICE, "没有 python-docx / python-pptx")
+class Diagrams(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_hierarchy_from_diagram_data(self):
+        self.assertEqual(doctext.diagram_text(DGM.encode("utf-8")), ORG)
+        self.assertEqual(doctext.diagram_text(b"not xml"), "")
+        self.assertEqual(doctext.diagram_text(b'<!DOCTYPE x [<!ENTITY a "b">]><x/>'), "")
+
+    def test_smartart_on_a_slide(self):
+        from pptx.opc.package import Part
+        from pptx.opc.packuri import PackURI
+        from pptx.util import Inches
+        prs = pptx.Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[5])
+        slide.shapes.title.text = "组织结构"
+        part = Part(PackURI("/ppt/diagrams/data1.xml"), DGM_TYPE, prs.part.package, DGM.encode("utf-8"))
+        slide.part.relate_to(part, DGM_REL)
+        other = prs.slides.add_slide(prs.slide_layouts[6])
+        other.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1)).text_frame.text = "别的页"
+        path = os.path.join(self.tmp.name, "组织.pptx")
+        prs.save(path)
+        doc = doctext.read(path, recognize=False)
+        self.assertEqual(doc.segs[0][1], "组织结构\n" + ORG)
+        self.assertNotIn("图示", doc.segs[1][1])
+
+    def test_smartart_in_a_word_document(self):
+        from docx.opc.packuri import PackURI
+        from docx.opc.part import Part
+        d = docx.Document()
+        d.add_paragraph("公司的组织结构如下：")
+        holder = d.add_paragraph("MARK_A")
+        d.add_paragraph("以上自 2027 年起执行。")
+        part = Part(PackURI("/word/diagrams/data1.xml"), DGM_TYPE, DGM.encode("utf-8"), d.part.package)
+        rid = d.part.relate_to(part, DGM_REL)
+        path = os.path.join(self.tmp.name, "组织.docx")
+        d.save(path)
+        drawing = ('<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="5000000" cy="3000000"/>'
+                   '<wp:docPr id="7" name="图示 1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                   '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">'
+                   '<dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
+                   'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:dm="%s" r:lo="%s" r:qs="%s" r:cs="%s"/>'
+                   '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>' % (rid, rid, rid, rid))
+        patch_docx(path, swap("MARK_A", drawing))
+        text = doctext.read(path, recognize=False).text
+        self.assertEqual(text, "公司的组织结构如下：\n\n" + ORG + "\n\n以上自 2027 年起执行。")     # 图示排在它所在的那一段
+
+
+def plain_pdf(path, pages):
+    """手写的最小 PDF：每页几行 ASCII 文字。"""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for lines in pages:
+        ops = "BT /F1 12 Tf 72 720 Td 16 TL " + " ".join("(%s) Tj T*" % line for line in lines) + " ET"
+        objs.append("<< /Length %d >>\nstream\n%s\nendstream" % (len(ops), ops))
+        objs.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+                    "/Contents %d 0 R >>" % len(objs))
+        kids.append(len(objs))
+    objs[1] = "<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join("%d 0 R" % k for k in kids), len(kids))
+    out, offs = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += ("%d 0 obj\n%s\nendobj\n" % (i, o)).encode("latin-1")
+    start = len(out)
+    out += ("xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)).encode()
+    out += b"".join(("%010d 00000 n \n" % o).encode() for o in offs)
+    out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, start)).encode()
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+try:
+    import pypdf
+    HAS_PDF = True
+except ImportError:
+    HAS_PDF = False
+
+LINES = ["Expense claim form. Applicant:            Amount:            Approved:",
+         "This printed line is long enough that the page is clearly text and not a scan of a paper form."]
+
+
+@unittest.skipUnless(HAS_PDF, "没有 pypdf")
+class PdfDetails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "表.pdf")
+        plain_pdf(self.path, [LINES, ["Second page with printed words only and nothing filled in at all, long enough to be text."]])
+
+    def annotate(self, *annots):
+        from pypdf import PdfWriter
+        from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject
+        writer = PdfWriter(clone_from=self.path)
+        for spec in annots:
+            d = DictionaryObject({NameObject("/Type"): NameObject("/Annot"),
+                                  NameObject("/Rect"): ArrayObject([FloatObject(x) for x in (72, 600, 272, 620)])})
+            for key, value in spec.items():
+                if isinstance(value, str) and value.startswith("/"):
+                    d[NameObject(key)] = NameObject(value)
+                elif isinstance(value, int):
+                    d[NameObject(key)] = NumberObject(value)
+                else:
+                    d[NameObject(key)] = TextStringObject(value)
+            writer.add_annotation(0, d)
+        writer.write(self.path)
+
+    def test_filled_form_fields_are_read(self):
+        self.annotate({"/Subtype": "/Widget", "/FT": "/Tx", "/T": "applicant", "/TU": "申请人", "/V": "张伟"},
+                      {"/Subtype": "/Widget", "/FT": "/Tx", "/T": "amount", "/V": "12800.50"},
+                      {"/Subtype": "/Widget", "/FT": "/Tx", "/T": "remark"},
+                      {"/Subtype": "/Widget", "/FT": "/Btn", "/T": "approved", "/TU": "已批准", "/V": "/Yes", "/AS": "/Yes"},
+                      {"/Subtype": "/Widget", "/FT": "/Btn", "/T": "urgent", "/V": "/Off", "/AS": "/Off"},
+                      {"/Subtype": "/Widget", "/FT": "/Btn", "/T": "submit", "/Ff": 65536},
+                      {"/Subtype": "/Widget", "/FT": "/Ch", "/T": "dept", "/V": "财务部"},
+                      {"/Subtype": "/Widget", "/FT": "/Sig", "/T": "signature"})
+        doc = doctext.read(self.path, recognize=False)
+        first = doc.segs[0][1]
+        self.assertIn("Expense claim form", first)
+        self.assertIn("〔表单里填的内容〕\n申请人：张伟\namount：12800.50\n已批准：已勾选\nurgent：未勾选\ndept：财务部\nsignature：未签名\n（另有 1 项没有填）", first)
+        self.assertNotIn("submit", first)
+        self.assertNotIn("表单里填的内容", doc.segs[1][1])
+        self.assertTrue(doc.text.endswith("long enough to be text."))
+
+    def test_review_comments_are_read(self):
+        self.annotate({"/Subtype": "/Text", "/Contents": "付款期限太短，\n建议改成 60 天。", "/T": "李娜"},
+                      {"/Subtype": "/FreeText", "/Contents": "责任上限需法务确认"},
+                      {"/Subtype": "/Highlight", "/T": "王强"},
+                      {"/Subtype": "/Link", "/Contents": "不是批注"},
+                      {"/Subtype": "/Popup", "/Contents": "弹出框里重复的字"})
+        first = doctext.read(self.path, recognize=False).segs[0][1]
+        self.assertIn("〔批注〕李娜：付款期限太短， 建议改成 60 天。\n〔批注〕责任上限需法务确认", first)
+        self.assertEqual(first.count("〔批注〕"), 2)                       # 没写字的高亮、链接、弹出框不算
+
+    def test_plain_pdf_is_unchanged_and_offsets_still_add_up(self):
+        doc = doctext.read(self.path, recognize=False)
+        self.assertEqual(doc.segs[0], ("第1页", "\n".join(LINES)))
+        self.annotate({"/Subtype": "/Text", "/Contents": "一条批注", "/T": "李娜"})
+        whole = doctext.read(self.path, recognize=False)
+        part = doctext.read(self.path, need=60, recognize=False)          # 只要前 60 个字：读到第 1 页为止
+        self.assertEqual(len(part.segs), 1)
+        self.assertFalse(part.complete)
+        self.assertTrue(whole.text.startswith(part.text))                 # 续读时前面的内容和位置不变
+        self.assertIn("〔批注〕李娜：一条批注", part.text)
 
 
 if __name__ == "__main__":

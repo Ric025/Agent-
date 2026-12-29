@@ -335,8 +335,11 @@ class MsgTest(Case):
             "__recip_version1.0_#00000001": {
                 "__properties_version1.0": msg_props(8, (0x0C15, 3, struct.pack("<I", 1))),
                 "__substg1.0_3001001F": u16("王强"), "__substg1.0_3003001F": u16("/O=EXCHANGELABS/CN=WANGQIANG")},
+            "__recip_version1.0_#00000003": {
+                "__properties_version1.0": msg_props(8, (0x0C15, 3, struct.pack("<I", 3))),
+                "__substg1.0_3001001F": u16("密送的人"), "__substg1.0_39FE001F": u16("hidden@example.com")},
             "__recip_version1.0_#00000002": {
-                "__properties_version1.0": msg_props(8, (0x0C15, 3, struct.pack("<I", 2))),
+                "__properties_version1.0": msg_props(8, (0x0C15, 3, struct.pack("<I", 0x10000002))),      # 带着高位标记的"抄送"
                 "__substg1.0_3001001F": u16("总经理办公室"), "__substg1.0_39FE001F": u16("office@example.com")},
             "__attach_version1.0_#00000000": {
                 "__properties_version1.0": msg_props(8, (0x0E20, 3, struct.pack("<I", 30))),
@@ -373,6 +376,7 @@ class MsgTest(Case):
         self.assertNotIn("EXCHANGELABS", text)                          # 公司内部的地址串用户看不懂，不显示
         self.assertIn("收件人：李娜 <lina@example.com>；王强", text)
         self.assertIn("抄送：总经理办公室 <office@example.com>", text)
+        self.assertNotIn("密送的人", text)
         self.assertIn("时间：" + self.SENT.astimezone().strftime("%Y-%m-%d %H:%M"), text)
         self.assertIn("主题：关于第三季度经营情况的通报", text)
         self.assertIn("营业收入 128.6 亿元", text)
@@ -436,6 +440,16 @@ class MislabelledTest(Case):
         self.assertIn("XML 表格", doc.notes[0])
         self.assertEqual(doc.limited_sheets, [])
 
+    def test_xml_spreadsheet_with_its_own_suffix(self):
+        path = self.put("导出.xml", self.XML_SHEET)
+        doc = self.read(path)
+        self.assertEqual(doc.segs[0], ("工作表 销售", "地区\t销售额\t备注\n华东\t12800\n\t\t只有备注"))
+        self.assertIn("Excel 2003 XML 表格", doc.notes[0])
+        self.assertIn("<Worksheet", self.read(path, raw=True).text)                  # 加 #源码 还是给原文
+        other = self.read(self.put("配置.xml", "<?xml version=\"1.0\"?><config><item name=\"a\">1</item></config>"))
+        self.assertIn("<config>", other.text)                                        # 别的 XML 照旧是文本
+        self.assertEqual(other.notes, [])
+
     def test_xml_spreadsheet_row_limit_and_unsafe_declarations(self):
         rows = "".join("<Row><Cell><Data ss:Type=\"Number\">%d</Data></Cell></Row>" % i for i in range(doctext.SHEET_MAX_ROWS + 5))
         big = self.XML_SHEET.replace("<Worksheet ss:Name=\"第二张\"><Table>", "<Worksheet ss:Name=\"第二张\"><Table>" + rows)
@@ -461,6 +475,17 @@ class MislabelledTest(Case):
         doc = self.read(self.put("通报2.doc", page.encode("gbk")))
         self.assertIn("营业收入 128.6 亿元", doc.text)
         self.assertIn("里面实际是一张网页", doc.notes[0])
+
+    def test_word_2003_xml_saved_as_doc(self):
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<?mso-application progid="Word.Document"?>\n'
+               '<w:wordDocument xmlns:w="http://schemas.microsoft.com/office/word/2003/wordml"><w:docPr><w:view w:val="print"/></w:docPr>'
+               '<w:body><w:p><w:r><w:t>关于第三季度经营情况的通报</w:t></w:r></w:p>'
+               '<w:p><w:r><w:t xml:space="preserve">营业收入 </w:t></w:r><w:r><w:t>128.6 亿元 &amp; 净利润 9.3 亿元</w:t></w:r></w:p>'
+               '<w:p><w:r><w:pict><w:binData w:name="wordml://03000001.png">iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==</w:binData></w:pict></w:r></w:p>'
+               '</w:body></w:wordDocument>')
+        doc = self.read(self.put("系统导出.doc", xml))
+        self.assertEqual(doc.text, "关于第三季度经营情况的通报\n营业收入 128.6 亿元 & 净利润 9.3 亿元")
+        self.assertIn("Word 2003 XML", doc.notes[0])
 
     def test_new_formats_with_old_suffixes(self):
         try:

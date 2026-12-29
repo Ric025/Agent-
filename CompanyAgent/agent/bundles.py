@@ -301,7 +301,8 @@ def _msg_mail(ole, prefix, header, depth=0):
         who = _MsgAt(ole, sub, 8)
         shown = _address(who.text(0x3001), who.text(0x39FE) or who.text(0x3003))
         if shown:
-            (cc if who.number(0x0C15, 1) == 2 else to if who.number(0x0C15, 1) == 1 else []).append(shown)
+            role = (who.number(0x0C15, 1) or 1) & 0x0F       # 高位上可能带着"已提交"之类的标记；1 收件人，2 抄送，3 密送（不显示）
+            (cc if role == 2 else to if role == 1 else []).append(shown)
     mail.to, mail.cc = "；".join(to) or at.text(0x0E04), "；".join(cc) or at.text(0x0E03)
     mail.body = at.text(0x1000).replace("\r\n", "\n").strip()
     if not mail.body:

@@ -657,7 +657,7 @@ def read_docx(path, *, recognize=True, blocks=None):
             out.append(prefix + heading + t)
             if blocks is not None:
                 blocks.append({"text": prefix + t, "level": len(heading.strip())})
-        for b in _docx_boxes(block):
+        for b in _docx_boxes(block) + _diagrams(d.part, block._p):
             if b != t:
                 out.append(b)
                 if blocks is not None:
@@ -698,6 +698,77 @@ def _slide_blobs(shapes):
             except Exception:
                 pass
     return out
+
+
+DIAGRAM_ITEMS = 200          # 一张图示（SmartArt）最多列这么多项
+
+
+def diagram_text(blob):
+    """SmartArt 图示（组织结构图、流程图）里的字（版本 38）。图示的字不在页面里，单独存在一份"图示数据"里，
+    以前读 PPT、读 Word 完全读不到——一页组织结构图，模型看到的是空白。按上下级关系排成缩进的列表。"""
+    import xml.etree.ElementTree as ET
+    if b"<!DOCTYPE" in blob[:4096] or b"<!ENTITY" in blob[:4096]:
+        return ""
+    try:
+        root = ET.fromstring(blob)
+    except ET.ParseError:
+        return ""
+    dgm = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+    a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    texts, order, top = {}, [], None
+    for pt in root.iter(dgm + "pt"):
+        kind, pid = pt.get("type") or "node", pt.get("modelId")
+        if kind == "doc":
+            top = pid
+        if kind not in ("node", "asst", "doc"):
+            continue
+        body = pt.find(dgm + "t")
+        lines = ["".join(t.text or "" for t in para.iter(a + "t")).strip() for para in body.iter(a + "p")] if body is not None else []
+        text = " ".join(line for line in lines if line)
+        if text or kind == "doc":
+            texts[pid] = text
+            order.append(pid)
+    children = {}
+    for cxn in root.iter(dgm + "cxn"):
+        if (cxn.get("type") or "parOf") != "parOf":
+            continue
+        try:
+            rank = int(cxn.get("srcOrd") or 0)
+        except ValueError:
+            rank = 0
+        children.setdefault(cxn.get("srcId"), []).append((rank, cxn.get("destId")))
+    out, seen = [], set()
+
+    def walk(pid, depth):
+        if pid in seen or len(out) >= DIAGRAM_ITEMS or depth > 12:
+            return
+        seen.add(pid)
+        if texts.get(pid):
+            out.append("  " * depth + "- " + texts[pid])
+            depth += 1
+        for _, child in sorted(children.get(pid, []), key=lambda item: item[0]):
+            if child in texts:
+                walk(child, depth)
+    if top is not None:
+        walk(top, 0)
+    for pid in order:                                   # 没连上的（或者没有上下级信息的）也列出来
+        if pid not in seen and texts.get(pid) and len(out) < DIAGRAM_ITEMS:
+            out.append("- " + texts[pid])
+    return "〔图示〕\n" + "\n".join(out) if out else ""
+
+
+def _diagrams(part, element=None):
+    """这个部件（一页幻灯片、Word 正文）引用的图示。element 给了就只要这个元素里画的那几张，按出现的先后。"""
+    try:
+        rels = {rid: rel for rid, rel in part.rels.items() if rel.reltype.endswith("/diagramData") and not rel.is_external}
+        if not rels:
+            return []
+        if element is not None:
+            wanted = element.xpath(".//*[local-name()='relIds']/@*[local-name()='dm']")
+            rels = {rid: rels[rid] for rid in wanted if rid in rels}
+        return [text for text in (diagram_text(rel.target_part.blob) for rel in rels.values()) if text]
+    except Exception:
+        return []
 
 
 CHART_ROWS = 60              # 一张图表最多列这么多个类别
@@ -762,6 +833,7 @@ def slide_text(sl, pics=None):
     for t in tables:
         body.append(md_table([r.split(" | ") for r in t.split("\n")]))
     body += _slide_charts(sl.shapes)
+    body += _diagrams(sl.part)
     if pics is not None:
         for blob in _slide_blobs(sl.shapes):
             it = pics.mark(blob)
@@ -1007,6 +1079,90 @@ class PDFLayoutCache:
         return value
 
 
+PDF_EXTRAS = 60              # 一页最多列这么多项表单内容、这么多条批注
+
+
+def _pdf_value(v):
+    """PDF 里的一个值 → 给人看的字（多行并成一行）。"""
+    try:
+        v = v.get_object() if hasattr(v, "get_object") else v
+        if v is None:
+            return ""
+        if isinstance(v, (list, tuple)):
+            return "、".join(x for x in (_pdf_value(item) for item in v) if x)
+        if isinstance(v, bytes):
+            v = v.decode("utf-8", "replace")
+        return re.sub(r"\s*[\r\n]+\s*", " ", str(v)).strip()
+    except Exception:
+        return ""
+
+
+def _pdf_page_extras(page):
+    """这一页上不在正文里的两样东西（版本 38）：表单里填的内容、别人加的批注。
+    填好的 PDF 表单（报销单、申请表），填进去的字存在表单域里，取正文取不到——以前模型只看得到印好的"姓名：  金额：  "，
+    看不到填了什么；审合同时加在 PDF 上的便签、文字批注也一样。返回一段文字，没有就是 ""。"""
+    try:
+        annots = page.get("/Annots")
+        annots = annots.get_object() if annots is not None and hasattr(annots, "get_object") else annots
+        if not annots:
+            return ""
+        fields, empty, comments, seen = [], 0, [], set()
+        for ref in annots:
+            a = ref.get_object() if hasattr(ref, "get_object") else ref
+            kind = str(a.get("/Subtype", ""))
+            if kind == "/Widget":
+                names, ftype, value, label, node = [], None, None, "", a
+                for _ in range(8):                      # 名字、类型、值可能挂在上一级的域上
+                    if "/T" in node:
+                        names.insert(0, _pdf_value(node["/T"]))
+                    if ftype is None and "/FT" in node:
+                        ftype = str(node["/FT"])
+                    if value is None and "/V" in node:
+                        value = node["/V"]
+                    if not label and "/TU" in node:
+                        label = _pdf_value(node["/TU"])
+                    parent = node.get("/Parent")
+                    if parent is None:
+                        break
+                    node = parent.get_object()
+                name = label or ".".join(x for x in names if x) or "（没有名字的一项）"
+                if ftype == "/Btn":
+                    try:
+                        flags = int(a.get("/Ff", node.get("/Ff", 0)) or 0)
+                    except Exception:
+                        flags = 0
+                    if flags & 0x10000:                 # 普通按钮（提交、重置），不是勾选项
+                        continue
+                    state = _pdf_value(value).lstrip("/")
+                    shown = "未勾选" if state in ("", "Off") else "已勾选" if state in ("Yes", "On", "1") else "选了 " + state
+                elif ftype == "/Sig":
+                    shown = "已签名" if value is not None else "未签名"
+                else:
+                    shown = _pdf_value(value).lstrip("/") if ftype == "/Ch" else _pdf_value(value)
+                    if not shown:
+                        empty += 1
+                        continue
+                if (name, shown) not in seen:
+                    seen.add((name, shown))
+                    fields.append("%s：%s" % (name, shown))
+            elif kind not in ("/Link", "/Popup", ""):
+                text = _pdf_value(a.get("/Contents"))
+                if text:
+                    who = _pdf_value(a.get("/T"))
+                    comments.append("〔批注〕%s%s" % (who + "：" if who else "", text))
+        out = []
+        if fields:
+            more = "\n（这一页还有 %d 项没有列出）" % (len(fields) - PDF_EXTRAS) if len(fields) > PDF_EXTRAS else ""
+            blank = "\n（另有 %d 项没有填）" % empty if empty else ""
+            out.append("〔表单里填的内容〕\n" + "\n".join(fields[:PDF_EXTRAS]) + more + blank)
+        if comments:
+            out.append("\n".join(comments[:PDF_EXTRAS])
+                       + ("\n（这一页还有 %d 条批注没有列出）" % (len(comments) - PDF_EXTRAS) if len(comments) > PDF_EXTRAS else ""))
+        return "\n\n".join(out)
+    except Exception:
+        return ""
+
+
 def read_pdf(path, need=None, *, offset=0, views=0, recognize=True, layout_cache=None):
     """顺读时按 Doc.text 的实际长度切段。仅对本段要展示的页画图，避免扫描件被整本预读。"""
     rd, total = _pdf_reader(path)
@@ -1045,6 +1201,9 @@ def read_pdf(path, need=None, *, offset=0, views=0, recognize=True, layout_cache
             elif not text and not url and present:
                 unread.append(n)
                 why = err
+        extra = _pdf_page_extras(page)
+        if extra:
+            text = (text + "\n\n" if text else "") + extra
         segs.append((loc, text))
         got = marker + len(loc) + 3 + len(text)
     notes = _pdf_notes(scanned, unread, why, partial)
@@ -1308,6 +1467,15 @@ def mislabelled(path, ext):
     return kind
 
 
+def _is_sheet_xml(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return _real_kind(path, "", head) == "sheetxml"
+
+
 def read_sheet_xml(path):
     """Excel 2003 XML（SpreadsheetML）：一张表一段，一行一行，格子用制表符隔开——和 read_xls 给出来的样子一样。"""
     import xml.etree.ElementTree as ET
@@ -1356,7 +1524,10 @@ def _read_as(path, ext, kind, need, raw, *, offset, views, recognize, depth):
         with open(path, "rb") as f:
             text = _decode(f.read())
         if kind == "wordxml":
-            text = re.sub(r"[ \t]*\n\s*", "\n", re.sub(r"<[^>]+>", "", re.sub(r"</w:p>", "\n", text))).strip()
+            # Word 2003 XML：只要 <w:t> 里的字，一个 <w:p> 一段（嵌的图片是一大段 base64，不能当正文）
+            import html
+            paras = ("".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", para, re.S)) for para in text.split("</w:p>"))
+            text = "\n".join(html.unescape(para).strip() for para in paras if para.strip())
         doc = Doc([("", text)], kind="text")
     else:
         with tempfile.TemporaryDirectory(prefix="ca-read-", ignore_cleanup_errors=True) as tmp:
@@ -1536,6 +1707,11 @@ def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layou
         return read_zip(path, need=need, recognize=recognize, depth=depth)
     if ext in HTML_EXT:
         return read_html(path, raw)
+    if ext == ".xml" and not raw and _is_sheet_xml(path):
+        # Excel 的"XML 电子表格 2003"默认就存成 .xml：按表格读，不把一屏尖括号丢给模型
+        doc = read_sheet_xml(path)
+        doc.notes.insert(0, "这是一份 Excel 2003 XML 表格，已经按表格读出来。要看 XML 原文：路径后面加 #源码")
+        return doc
     if ext in TEXT_EXT or ext == "":
         with open(path, "rb") as f:
             return Doc([("", _decode(f.read()))], kind="text")

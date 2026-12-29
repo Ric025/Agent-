@@ -1,4 +1,4 @@
-# 临时分支用：只查一件事——Windows 上路径超过 260 个字符时程序的表现。主线上没有这个文件。
+# 临时分支用：版本 38 后半新加的测试先在 Windows 上单独跑一遍；再在关掉系统长路径开关的情况下看提示。主线上没有这个文件。
 name: probe
 on:
   push:
@@ -6,6 +6,32 @@ on:
 permissions:
   contents: read
 jobs:
+  quick:
+    name: 新加的测试
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: CompanyAgent
+    env:
+      PYTHONUTF8: '1'
+      CA_TEST_SLOW: '3'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: CompanyAgent/setup/requirements-*.txt
+      - name: 装依赖
+        run: |
+          python -m pip install --disable-pip-version-check -q -r requirements.txt
+          python -m pip install --disable-pip-version-check -q xlrd pypdfium2
+      - name: 新加和改过的测试
+        working-directory: CompanyAgent/tests
+        env:
+          PYTHONPATH: ..
+        run: python -m unittest -v test_bundles test_doc_details test_upstream_errors test_long_paths test_doctext test_composer_workflows test_site test_kb test_toolsets test_auto_delegation test_reading test_tool_contract
   longpath:
     name: 路径超过 260 个字符
     runs-on: windows-latest
@@ -22,8 +48,6 @@ jobs:
       - name: 装依赖
         working-directory: CompanyAgent
         run: python -m pip install --disable-pip-version-check -q -r requirements.txt
-      - name: 构建机原来的设置
-        run: python probe\long_path.py
       - name: 关掉系统的长路径开关（公司电脑的默认状态）
         run: reg add "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 0 /f
       - name: 长路径开关关着的时候

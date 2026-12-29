@@ -835,6 +835,9 @@ def search_files(ctx, query, glob=None, path=None):
     check()
     for d, dirs, files in os.walk(root):
         check()
+        if any(policy.too_long(os.path.join(d, x)) for x in dirs + files):
+            # 版本 38：Windows 上路径超过 260 个字符的进不去、打不开，以前是悄悄跳过，搜不到也不说
+            limited.add("有的文件、文件夹的完整路径超过 Windows 的 260 个字符上限，没有搜到里面（把上层文件夹的名字改短再搜）")
         dirs[:] = [x for x in dirs if x != policy.INTERNAL_DIR and not x.startswith(".")
                    and _search_entry(os.path.join(d, x), directory=True)
                    and not (outside and policy.is_secret(os.path.join(d, x), own))]

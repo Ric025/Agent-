@@ -36,6 +36,45 @@ def realpath(path):
     return strip_long_prefix(real) if WINDOWS else real
 
 
+# ---------------- Windows 的 260 个字符上限（版本 38） ----------------
+# Windows 默认不让程序打开完整路径超过 260 个字符的文件，除非系统打开了"长路径"开关（注册表 LongPathsEnabled=1，默认是关的）。
+# OneDrive、共享盘同步下来的文件夹层数多、名字长，很容易超。在构建机上把开关关掉实测（构建机默认是开的，所以以前的测试从没碰到）：
+# 读 →"找不到文件"（文件明明在），列目录 →"不是目录"，搜索 → 什么都搜不到也不说，写 →"工具内部错误：FileNotFoundError"。
+# 现在碰到这种路径直接说清楚原因和办法。真正去打开它要给路径加 \\?\ 前缀，而这个模块里判断"在不在工作区里""是不是存密码的地方"
+# 都是按不带前缀的写法比的（见 realpath），要改得一处处核对，这一版没有做。
+
+MAX_WINDOWS_PATH = 260
+LONG_PATH_TEXT = ("这个位置的完整路径有 %d 个字符，超过了 Windows 的 260 个字符上限，这台电脑又没有打开“长路径”开关，程序打不开它"
+                  "（文件本身没有问题）。办法：把它上面某一层文件夹的名字改短，或者把它挪到浅一点的位置再试；"
+                  "也可以请 IT 打开 Windows 的“启用 Win32 长路径”（组策略：计算机配置 → 管理模板 → 系统 → 文件系统），打开以后重启本程序。")
+_LONG_PATHS = None
+
+
+def long_paths_enabled():
+    """这台电脑能不能打开超过 260 个字符的路径。Windows 上看注册表的 LongPathsEnabled（只查一次）；别的系统没有这个限制。"""
+    global _LONG_PATHS
+    if _LONG_PATHS is None:
+        enabled = not WINDOWS
+        if WINDOWS:
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as key:
+                    enabled = int(winreg.QueryValueEx(key, "LongPathsEnabled")[0]) == 1
+            except Exception:
+                enabled = False
+        _LONG_PATHS = enabled
+    return _LONG_PATHS
+
+
+def too_long(path):
+    return bool(WINDOWS and len(strip_long_prefix(str(path))) >= MAX_WINDOWS_PATH and not long_paths_enabled())
+
+
+def too_long_text(path):
+    """路径超过 Windows 的上限、系统又没开长路径时，返回给用户看的说明；否则 ""。"""
+    return LONG_PATH_TEXT % len(strip_long_prefix(str(path))) if too_long(path) else ""
+
+
 # 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
 # original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
 # 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
@@ -214,6 +253,8 @@ def resolve(root, rel, write=False):
     parts = os.path.relpath(real, realroot).replace("\\", "/").split("/")
     if write and parts and parts[0].casefold() == INTERNAL_DIR:
         raise PathError("不能改动 %s 目录" % INTERNAL_DIR)
+    if too_long(real):
+        raise PathError(too_long_text(real))
     return real
 
 

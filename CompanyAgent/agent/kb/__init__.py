@@ -402,7 +402,7 @@ def resolve_read(ctx, path):
         if why:
             raise ReadPathError("%s 在当前文件夹以外。%s" % (path.strip(), why))
         if not os.path.exists(real):
-            raise ReadPathError("找不到：%s" % path.strip())
+            raise ReadPathError(policy.too_long_text(real) or "找不到：%s" % path.strip())
         return real
     raise ReadPathError(str(ws_err) if ws_err else "找不到：%s" % path)
 
