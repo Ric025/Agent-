@@ -22,12 +22,11 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: CompanyAgent/setup/requirements-*.txt
-      - name: 探测
-        run: python ..\probe\sock_wake.py
       - name: 装依赖
-        run: |
-          python -m pip install --disable-pip-version-check -q -r requirements.txt
-          python -m pip install --disable-pip-version-check -q xlrd pypdfium2
-          python -m playwright install chromium
-      - name: 只跑上次没过的
-        run: python tests\run_all.py --jobs 2 --only resume_ui,case_intake,lg_resume_nudge,command_menu,lg_recover,recovery --details 260
+        run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: 记账耗时（现在的设置）
+        run: python ..\probe\step_cost.py 30
+      - name: 记账耗时（检查点库 synchronous=NORMAL）
+        env:
+          PROBE_SYNC: NORMAL
+        run: python ..\probe\step_cost.py 30
