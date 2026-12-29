@@ -2152,6 +2152,57 @@
     return e.code === 'KeyM' || e.key === 'm' || e.key === 'M';
   }
 
+  /** 快捷键一览里的每一行。mac 上把 Ctrl 写成 ⌘。 */
+  function shortcutList(mac) {
+    var mod = mac ? '⌘' : 'Ctrl';
+    return [
+      { keys: [mod, 'K'], does: '查找和跳转：搜对话、切换文件夹、打开页面' },
+      { keys: [mod, 'Shift', 'O'], does: '开一个新对话' },
+      { keys: ['Shift', 'Esc'], does: '把光标放回输入框' },
+      { keys: [mod, 'Enter'], does: '批准眼前这一步；暂停时是继续（输入框要空着。删除、付款、改原文件、替你提交只能用鼠标点）' },
+      { keys: ['Esc'], does: '关掉弹出来的东西；光标在输入框里、正在做事时是停止' },
+      { keys: [mod, 'Shift', 'S'], does: '收起或展开左边的侧栏' },
+      { keys: [mod, 'Shift', 'M'], does: '语音输入' },
+      { keys: ['Enter'], does: '发送；Shift + Enter 换行' },
+      { keys: ['/'], does: '在输入框里打斜杠：指令列表；@ 引用工作区文件' },
+      { keys: [mod, '/'], does: '打开这张表' }
+    ];
+  }
+
+  /** 这个按键是不是某个全局快捷键。返回名字，不是返回 ''。纯函数，测试直接调。 */
+  function shortcutOf(e) {
+    if (!e || e.isComposing || e.keyCode === 229) return '';
+    var mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    var key = e.key || '', code = e.code || '';
+    if (key === 'Escape' && e.shiftKey && !mod && !e.altKey) return 'focus';
+    if (!mod) return '';
+    if (e.shiftKey) {
+      if (code === 'KeyO' || key === 'O' || key === 'o') return 'new';
+      if (code === 'KeyS' || key === 'S' || key === 's') return 'side';
+      return '';
+    }
+    if (key === 'Enter') return 'approve';
+    if (key === '/' || code === 'Slash') return 'keys';
+    return '';
+  }
+
+  /** 这几类动作不能用键盘批准，要人看清卡片、用鼠标点：删除、付款、改你的原文件、替你提交、往别的程序里打字。 */
+  var HAND_ONLY = ['delete', 'pay', 'original', 'own_submit', 'native_input'];
+
+  /**
+   * 眼前唯一一步在等批准、并且可以用键盘（Ctrl + Enter）批准的动作。
+   * 没有、不止一个、正在提交、或者属于 HAND_ONLY、装技能存技能：返回 null。
+   */
+  function soleApproval(v, busy) {
+    if (!v || !v.items) return null;
+    var waiting = v.items.filter(function (it) { return it.kind === 'tool' && it.state === 'awaiting' && it.actionId; });
+    if (waiting.length !== 1) return null;
+    var it = waiting[0];
+    if (HAND_ONLY.indexOf(it.risk) >= 0 || it.tool === 'skill_save' || it.tool === 'skill_install') return null;
+    return (busy && busy[it.actionId]) ? null : it;
+  }
+
+
   /** 内核名 → 显示文字。 */
   function kernelLabel(name) {
     if (name === 'langgraph') return 'LangChain / LangGraph';
@@ -3885,6 +3936,7 @@
     resample: resample, encodeWav: encodeWav, concatSamples: concatSamples, insertAtCursor: insertAtCursor,
     formatDuration: formatDuration, meterLevel: meterLevel, micErrorKind: micErrorKind, httpErrorKind: httpErrorKind,
     voiceError: voiceError, isVoiceShortcut: isVoiceShortcut, kernelLabel: kernelLabel,
+    shortcutOf: shortcutOf, shortcutList: shortcutList, soleApproval: soleApproval,
     originLabel: originLabel, targetLabel: targetLabel, memoryNoteText: memoryNoteText, usageText: usageText, usagePct: usagePct,
     shortDate: shortDate, normalizeMemories: normalizeMemories, describeLog: describeLog, normalizeLog: normalizeLog,
     normalizeSkills: normalizeSkills, searchQuery: searchQuery, normalizeHits: normalizeHits, highlightParts: highlightParts,
@@ -4093,7 +4145,14 @@
         on: { click: function () { remove(); return action.run(); } } }));
     }
     el.appendChild(h('button', { class: 'toast-x', type: 'button', 'aria-label': '关闭', text: '×', on: { click: function () { remove(); } } }));
-    function remove() { if (el.parentNode) el.parentNode.removeChild(el); }
+    var leaving = false;
+    function remove() {
+      if (!el.parentNode || leaving) return;
+      if (!motionOK()) { el.parentNode.removeChild(el); return; }
+      leaving = true;                                   // 版本 40：先淡出（样式里的 is-leaving），再摘掉
+      el.classList.add('is-leaving');
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 110);
+    }
     if (owner) owner.dismiss = remove;
     box.appendChild(el);
     while (box.children.length > 4) box.removeChild(box.firstChild);
@@ -4175,6 +4234,38 @@
         e.preventDefault();
         return fetchDownload(url, name);
       } } }, body);
+  }
+
+  /**
+   * "打开"：用这台电脑上的程序打开工作区里的文件（Word 文件用 Word 开），和在文件夹里双击一样（版本 40，agent/sysopen.py）。
+   * reveal 为真：不打开，在文件夹里把它指出来。程序、脚本这类文件后端不直接打开，也是在文件夹里指出来，这里把那句话告诉人。
+   */
+  function openInSystem(path, reveal) {
+    var key = 'sys-' + path;
+    if (S.busy[key]) return;
+    S.busy[key] = true;
+    return api('POST', '/api/open', { workspace: S.wsId, path: path, reveal: !!reveal }).then(function (r) {
+      delete S.busy[key];
+      if (r && r.note) toast(r.note, 'info');
+    }, function (err) {
+      delete S.busy[key];
+      throw err;
+    });
+  }
+
+  /** 预览里看的是不是这个文件现在的样子（不是以前的某一版）。"打开"开的是工作区里现在的文件，看旧版时不给。 */
+  function previewIsCurrent(p) {
+    if (!p || !p.path || p.kind === 'part') return false;
+    if (!p.version) return true;
+    var vers = S.view && S.view.artifacts && S.view.artifacts[p.path];
+    return !vers || !vers.length || vers[vers.length - 1].version === p.version;
+  }
+
+  function fileOpenSys(path, cls, body) {
+    var name = fileName(path);
+    return h('button', { class: cls, type: 'button', title: '用电脑上的程序打开 ' + name + '（按住 Shift 点：在文件夹里显示）',
+      'aria-label': '用电脑上的程序打开 ' + name,
+      on: { click: function (e) { return openInSystem(path, !!(e && e.shiftKey)); } } }, body);
   }
 
   /* ---------------- 启动 ---------------- */
@@ -4359,7 +4450,10 @@
       var parg = parts[1] ? decodeURIComponent(parts[1]) : '';
       // 版本 24：已经在设置页里，只是换一层（进某一类、回首页）：不重新取数据重画，交给设置页自己滑过去，填到一半的东西也不丢
       if (parts[0] === 'settings' && S.route === 'page' && S.pageName === 'settings' && S.settingsNav) { S.settingsNav(parg); return; }
-      leaveTask(); showView('page'); renderPage(parts[0], parg); return;
+      var fromPage = S.route === 'page' ? S.pageName : null;
+      leaveTask(); showView('page');
+      if (fromPage && fromPage !== parts[0]) enterView($('view-page'));
+      renderPage(parts[0], parg); return;
     }
     leaveTask();
     showView('home');
@@ -4370,8 +4464,16 @@
     // 切模式会先切换草稿，稍后才收到 hashchange。只关闭已经离开的输入框。
     if (name !== 'home') closeComposerOverlays('home');
     if (name !== 'task') closeComposerOverlays('composer');
+    var changed = S.route !== name;
     S.route = name;
     ['onboard', 'home', 'task', 'page'].forEach(function (v) { show($('view-' + v), v === name); });
+    // 版本 40：换了一页，新的一页淡入上移。从首页发出第一句时，输入框自己从中间落到底下，上面的对话淡入
+    if (changed) {
+      if (name === 'task' && dockComposer()) enterView($('timeline'));
+      else enterView($('view-' + name));
+      // 到了首页或对话页，光标直接进输入框：接着说话不用先点一下
+      if (name === 'home' || name === 'task') setTimeout(function () { focusComposer('view'); }, 0);
+    }
     document.body.classList.toggle('no-right', name !== 'task');
     applyRight();
     applyWeb();
@@ -4401,6 +4503,7 @@
     S.rightSig = null;
     S.bannerSig = null;
     S.rendered = {};
+    S.tlLive = null;
     clear($('timeline'));
   }
 
@@ -5060,6 +5163,7 @@
 
   function toggleRight() {
     if (isWide()) {
+      slideColumns();
       setRightOpen(!S.rightOpen);
       if (S.rightOpen) { S.rightSig = null; renderRight(); }
       else if (S.preview) closePreview();
@@ -5290,8 +5394,16 @@
 
   function menuItem(label, desc, run, danger) {
     return h('button', { class: 'menu-item' + (danger ? ' is-danger' : ''), type: 'button', role: 'menuitem',
-      on: { click: function () { closeMenus(true); return run(); } } },
+      on: { click: function () { var from = pop.btn; closeMenus(true); var out = run(); backToComposer(from); return out; } } },
       h('span', { class: 'mi-label', text: label }), desc ? h('span', { class: 'mi-desc', text: desc }) : null);
+  }
+
+  /**
+   * 在输入框自己的菜单里选完一项（批准方式、加文件……），光标回输入框：选完就是要接着打字（版本 40）。
+   * 以前焦点留在那个按钮上，按钮一重画就落空，得再点一下输入框。按 Esc 不选就关，焦点照旧回按钮。
+   */
+  function backToComposer(btn) {
+    if (btn && btn.closest && btn.closest('.composer')) setTimeout(function () { focusComposer('view'); }, 0);
   }
 
   /** 关上所有弹出菜单。focusBack 为真时焦点回到打开菜单的按钮。返回是否关了什么。 */
@@ -5511,7 +5623,8 @@
   function syncScrim() {
     var b = document.body.classList;
     var on = b.contains('show-left') || b.contains('show-right') ||
-      !!($('palette') && !$('palette').hidden) || !!($('folder-dialog') && !$('folder-dialog').hidden);
+      !!($('palette') && !$('palette').hidden) || !!($('folder-dialog') && !$('folder-dialog').hidden) ||
+      !!($('keys-dialog') && !$('keys-dialog').hidden);
     show($('scrim'), on);
   }
 
@@ -6119,6 +6232,10 @@
       reduceEvent(S.view, ev);
       markDirty('task');
       if (ev.type === 'question' && ev.payload && ev.payload.kind === 'human_check' && !(WEB.open && webHere())) setWebOpen(true, false);
+      // 版本 40：这一轮停下来了（做完、暂停、出错），光标要是哪儿都不在，放回输入框，接着说不用先点一下
+      if (ev.type === 'status' && ev.payload && /^(done|paused|error|failed|cancelled|idle)$/.test(str(ev.payload.status))) {
+        setTimeout(function () { focusComposer(); }, 60);
+      }
     }
   }
 
@@ -6169,14 +6286,17 @@
     }
     if (S.sid !== sid) {
       S.rendered = {};
+      S.tlLive = null;
       S.open = {};
       S.preview = null;
       clear($('timeline'));
     }
     switchDraft('composer', 'session/' + sid);
     var switched = S.sid !== sid;
+    var betweenTasks = switched && S.route === 'task';
     S.sid = sid;
     showView('task');
+    if (betweenTasks) { enterView($('timeline')); setTimeout(function () { focusComposer('view'); }, 0); }
     if (switched) { webOnTask(sid); autosize($('composer-input')); }
     if (!S.view || S.view.sid !== sid) {
       S.view = newView({ id: sid });
@@ -6252,6 +6372,7 @@
       v.sid = sid;
       S.view = v;
       S.rendered = {};
+      S.tlLive = null;
       S.rightSig = null;
       S.bannerSig = null;
       clear($('timeline'));
@@ -6554,6 +6675,8 @@
     if (empty) tl.removeChild(empty);
     var keep = {};
     var prev = null;
+    // 版本 40：这个对话画过一次以后再出来的条目才进场；刚打开对话时的那一屏不动
+    var live = S.tlLive === v.sid && !S.loading;
     // 一轮里的步骤收成一行，成品收成文件卡片；批准、提问卡片照常单独显示
     var entries = groupTimeline(v.items, v.status, v.reconnecting);
     var liveText = compactLiveText(v);
@@ -6583,7 +6706,9 @@
         var fk = rec && document.activeElement && rec.el.contains(document.activeElement) && document.activeElement.getAttribute
           ? document.activeElement.getAttribute('data-fk') : null;
         if (rec && rec.el.parentNode === tl) tl.replaceChild(el, rec.el);
-        rec = S.rendered[key] = { el: el, v: ver, dep: dep };
+        var born = rec ? rec.born : (live ? Date.now() : 0);
+        rec = S.rendered[key] = { el: el, v: ver, dep: dep, born: born };
+        arrive(el, born, entry);
         if (fk) {
           var again = el.querySelector('[data-fk="' + fk.replace(/["\\]/g, '') + '"]');
           if (again) { try { again.focus({ preventScroll: true }); } catch (e2) { again.focus(); } }
@@ -6600,6 +6725,7 @@
         delete S.rendered[k];
       }
     });
+    if (!S.loading) S.tlLive = v.sid;
   }
 
   /** 计时的那几个字：还在做的每秒更新（tickLive 找 .live-time 改字），做完的写死。没有可写的返回 null。 */
@@ -6645,7 +6771,7 @@
     }
     box.appendChild(h('button', { class: 'steps-line', type: 'button', 'data-fk': 'g', 'aria-expanded': open ? 'true' : 'false',
       title: open ? '收起' : '展开看每一步',
-      on: { click: function () { S.open[entry.key] = !S.open[entry.key]; rerender(); } } }, kids));
+      on: { click: function () { toggleSteps(entry.key, box); } } }, kids));
     if (f.scans && f.scans.length) {
       var list = h('div', { class: 'scan-progress', role: 'group', 'aria-label': '逐页笔记' });
       f.scans.forEach(function (r) {
@@ -6664,6 +6790,7 @@
       var body = h('div', { class: 'steps-body' });
       entry.steps.forEach(function (it) { body.appendChild(renderStep(it)); });
       box.appendChild(body);
+      if (S.stepsOpened === entry.key) { S.stepsOpened = null; expandIn(body); }
     }
     return box;
   }
@@ -6682,6 +6809,7 @@
             h('span', { class: 'fc-meta' },
               h('span', { class: 'mono', text: f.path }),
               f.version ? h('span', { class: 'ver mono', text: 'v' + f.version }) : null))),
+        fileOpenSys(f.path, 'fc-sys', '打开'),
         fileDownload(f.path, f.version, 'fc-dl', icon('download', 16))));
     });
     return box;
@@ -7019,8 +7147,12 @@
     var off = busy || !it.actionId;
     var actions = h('div', { class: 'approve-actions' });
     var web = !!displayOf(it.display);
+    var byKey = !off && soleApproval(v, S.busy) === it;         // 版本 40：只有这一步在等、不是删除付款时，Ctrl + Enter 也能批准
     actions.appendChild(h('button', { class: 'btn ' + (isDelete ? 'btn-danger' : 'btn-primary'), type: 'button', disabled: off,
-      text: isDelete && !web ? '批准删除' : '批准', on: { click: function () { return decide(it, true, false); } } }));
+      title: byKey ? '也可以按 ' + (/Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl') + ' + Enter（输入框空着时）' : null,
+      on: { click: function () { return decide(it, true, false); } } },
+      isDelete && !web ? '批准删除' : '批准',
+      byKey ? h('span', { class: 'key-hint', 'aria-hidden': 'true' }, h('kbd', { text: /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘ ⏎' : 'Ctrl ⏎' })) : null));
     actions.appendChild(h('button', { class: 'btn', type: 'button', disabled: off, text: '拒绝',
       on: { click: function () { return decide(it, false, false); } } }));
     var always = alwaysOption(it);
@@ -7125,6 +7257,7 @@
     rerender();
     return api('POST', '/api/actions/' + encodeURIComponent(aid) + '/decide', { allow: !!allow, always: !!always }).then(function () {
       delete S.busy[aid];
+      setTimeout(function () { focusComposer(); }, 60);     // 卡片收走以后光标落空：放回输入框
       if (it.state === 'awaiting') { it.state = allow ? 'approved' : 'denied'; touch(it); }
       if (allow && always && (it.tool === 'browser_open' || it.tool === 'web_fetch')) {
         var d = displayOf(it.display);
@@ -7486,6 +7619,180 @@
     return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
 
+  /* ---------------- 版本 40：动效的几个小帮手（样式在 app.css 最后一节） ---------------- */
+
+  var MOTION_EASE = 'cubic-bezier(.22, 1, .36, 1)';   // 和样式里的 --motion-ease 是同一条
+  var ARRIVE_MS = 240;                                  // --motion-duration
+
+  /** 可以动：系统没选"减少动态效果"，而且浏览器有 Web Animations（没有的环境里一律直接到位）。 */
+  function motionOK() {
+    var root = document.documentElement;
+    return !reducedMotion() && !!(root && typeof root.animate === 'function');
+  }
+
+  /** 换页：新的一页淡入、上移一点（.view-enter）。同一页重画不调它。 */
+  function enterView(el) {
+    if (!el || !el.classList || !motionOK()) return;
+    el.classList.remove('view-enter');
+    void el.offsetWidth;                                // 同一个元素连着进两次：让动画从头再来
+    el.classList.add('view-enter');
+  }
+
+  /** 第一句话从首页发出去：输入框从页面中间落到底下，不是一下换了位置。发之前记下它在哪（S.dock），对话页出来以后从那里滑过来。 */
+  function dockComposer() {
+    var d = S.dock, el = $('task-composer');
+    S.dock = null;
+    if (!d || !el || !el.animate || !el.getBoundingClientRect || !motionOK() || Date.now() - d.at > 4000) return false;
+    var to = el.getBoundingClientRect();
+    if (!to.width || !d.width) return false;
+    var dx = Math.round(d.left - to.left), dy = Math.round(d.top - to.top);
+    if (!dx && !dy) return false;
+    el.animate([{ transform: 'translate(' + dx + 'px, ' + dy + 'px)' }, { transform: 'none' }],
+      { duration: 320, easing: MOTION_EASE });
+    return true;
+  }
+
+  /** 对话里新出来的一条：淡入、上移一点。流式回答每来几个字整条重画，用负的延迟接着上一次的进度走，不从头再来。 */
+  function arrive(el, born, entry) {
+    if (!born || !el || !el.classList || !motionOK()) return;
+    if (entry.type === 'item' && entry.item.kind === 'user') return;      // 你的话有自己的进场（bubble-in）
+    var gone = Date.now() - born;
+    if (gone >= ARRIVE_MS) return;
+    el.classList.add('tl-enter');
+    if (gone > 0 && el.style) el.style.animationDelay = '-' + gone + 'ms';
+  }
+
+  /* ---------------- 版本 40：少点一下——光标自己回到输入框，常用的事有快捷键 ---------------- */
+
+  function isTyping(el) {
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || !!el.isContentEditable;
+  }
+
+  /** 有弹出来的东西开着（查找框、对话框、菜单、指令卡片、弹窗）。 */
+  function overlayOpen() {
+    var ids = ['palette', 'folder-dialog', 'keys-dialog', 'slash-card', 'slash-menu', 'hash-menu'].concat(MENUS);
+    for (var i = 0; i < ids.length; i++) { var el = $(ids[i]); if (el && !el.hidden) return true; }
+    return !!(document.querySelector && document.querySelector('dialog[open]'));
+  }
+
+  /**
+   * 把光标放进这一页的输入框（首页的，或者对话里的）。
+   * how 是 'key'：人按了快捷键，一定放。'view'：刚换到这一页，光标不在别的输入框里就放。
+   * 不传：做完了、批准完了这类时刻，只有光标哪儿都不在（落在 body 上）才放——不从人正在用的按钮上抢。
+   * 人正选着字（准备复制）、有弹出层、触屏（会把键盘顶出来）时都不动。
+   * 不做"随手打字就进输入框"：中文输入法下第一个字母会原样漏进去。
+   */
+  function focusComposer(how) {
+    var el = S.route === 'home' ? $('home-input') : S.route === 'task' ? $('composer-input') : null;
+    if (!el || el.disabled || !el.focus) return false;
+    if (how !== 'key') {
+      if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return false;
+      if (overlayOpen()) return false;
+      var a = document.activeElement;
+      if (a === el) return true;
+      if (a && a !== document.body && document.contains(a) && (how !== 'view' || isTyping(a))) return false;
+      var picked = window.getSelection && window.getSelection();
+      if (picked && !picked.isCollapsed) return false;
+    }
+    try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+    return true;
+  }
+
+  /**
+   * 侧栏、右边面板是人自己点开点关的那一下，列宽滑过去（滑完把记号摘掉）。
+   * 别的原因引起的列宽变化（换页、开合网页面板）不滑：网页面板要先定下画面区域多大，网页才按这个大小排版（webSize），
+   * 一边滑一边量，量到的是半路上的宽度（test_panel_drag_ui 抓到的）。网页面板开着时也不滑（app.css 里排除了）。
+   */
+  function slideColumns() {
+    if (!motionOK()) return;
+    var b = document.body, app = $('app'), timer = 0;
+    if (slideColumns.stop) slideColumns.stop(true);
+    function stop(keep) {
+      clearTimeout(timer);
+      if (app) { app.removeEventListener('transitionend', ended); app.removeEventListener('transitioncancel', ended); }
+      slideColumns.stop = null;
+      if (keep !== true) b.classList.remove('cols-slide');
+    }
+    function ended(e) { if (e.target === app && e.propertyName === 'grid-template-columns') stop(); }
+    b.classList.add('cols-slide');
+    if (app) { app.addEventListener('transitionend', ended); app.addEventListener('transitioncancel', ended); }
+    timer = setTimeout(stop, 600);          // 没有滑起来（窄窗口、网页面板开着）也要把记号摘掉
+    slideColumns.stop = stop;
+  }
+
+  function toggleSide() {
+    slideColumns();
+    var mini = !document.body.classList.contains('side-mini');
+    document.body.classList.toggle('side-mini', mini);
+    try { localStorage.setItem('ca.side', mini ? 'mini' : ''); } catch (e) { /* 忽略 */ }
+    syncCollapse();
+  }
+
+  function openKeys() {
+    var d = $('keys-dialog'), list = $('keys-list');
+    if (!d || !list) return;
+    closeMenus(); closePalette();
+    if (d.hidden) dialog.keysFocus = document.activeElement;
+    clear(list);
+    shortcutList(/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')).forEach(function (row) {
+      list.appendChild(h('dt', null, row.keys.map(function (k) { return h('kbd', { text: k }); })));
+      list.appendChild(h('dd', { text: row.does }));
+    });
+    d.hidden = false;
+    syncScrim();
+    var x = $('keys-close');
+    if (x) x.focus();
+  }
+
+  function closeKeys() {
+    var d = $('keys-dialog');
+    if (!d || d.hidden) return false;
+    d.hidden = true;
+    syncScrim();
+    var back = dialog.keysFocus;
+    dialog.keysFocus = null;
+    if (back && back.focus && document.contains(back) && back !== document.body) back.focus();
+    else focusComposer();
+    return true;
+  }
+
+  /** 展开步骤：高度从 0 滑到位。元素这时还没进页面，等下一帧量高度。 */
+  function expandIn(el) {
+    if (!el || !el.animate || !motionOK() || !window.requestAnimationFrame) return;
+    window.requestAnimationFrame(function () {
+      var tall = el.offsetHeight;
+      if (!tall) return;
+      el.style.overflow = 'hidden';
+      var a = el.animate([{ height: '0px', opacity: 0 }, { height: tall + 'px', opacity: 1 }], { duration: ARRIVE_MS, easing: MOTION_EASE });
+      a.onfinish = a.oncancel = function () { el.style.overflow = ''; };
+    });
+  }
+
+  /** 点步骤那一行：收起时先把高度收到 0 再重画；展开时重画后滑开（renderStepsGroup 里看 S.stepsOpened）。 */
+  function toggleSteps(key, box) {
+    var body = box && box.querySelector ? box.querySelector('.steps-body') : null;
+    if (S.open[key] && body && body.animate && motionOK()) {
+      var closed = false;
+      var finish = function () {
+        if (closed) return;
+        closed = true;
+        S.open[key] = false;
+        rerender();
+      };
+      body.style.overflow = 'hidden';
+      var a = body.animate([{ height: body.offsetHeight + 'px', opacity: 1 }, { height: '0px', opacity: 0 }],
+        { duration: 160, easing: MOTION_EASE, fill: 'forwards' });
+      a.onfinish = finish;
+      setTimeout(finish, 260);                          // 动画中途这一条被重画掉了，也要收得起来
+      return;
+    }
+    S.open[key] = !S.open[key];
+    S.stepsOpened = S.open[key] ? key : null;
+    rerender();
+  }
+
   /* ---------------- 右栏：计划、成品、详情、预览 ---------------- */
 
   function renderRight() {
@@ -7554,6 +7861,7 @@
               h('span', { class: 'art-path mono', text: p })),
             h('span', { class: 'art-side' },
               h('span', { class: 'ver mono', text: 'v' + last.version }),
+              fileOpenSys(p, 'art-sys', '打开'),
               fileDownload(p, last.version, 'art-dl', '下载'))));
         });
         arts.appendChild(ul);
@@ -7597,9 +7905,11 @@
   }
 
   function openPreview(path, version) {
+    var fresh = !S.preview;
     S.preview = { path: path, version: version, sheet: 0, raw: false, ws: S.wsId };
+    if (fresh) setTimeout(function () { enterView($('rp-preview')); }, 0);       // 从列表换成预览：这一块淡入（版本 40）
     if (!isWide()) { document.body.classList.add('show-right'); syncScrim(); }
-    else if (!S.rightOpen) { S.rightOpen = true; applyRight(); }
+    else if (!S.rightOpen) { slideColumns(); S.rightOpen = true; applyRight(); }
     var reading = loadPreview(S.preview, /\.(pdf|tiff?|bmp|png|jpe?g|gif|webp)$/i.test(path) ? 1 : null);
     if (S.view) renderTask();
     return reading;
@@ -7627,10 +7937,12 @@
   }
 
   function closePreview() {
+    var had = !!S.preview;
     S.preview = null;
     clear($('rp-preview'));
     S.rightSig = null;
     renderRight();
+    if (had) enterView($('rp-lists'));          // 从预览回到列表：这一块淡入（版本 40）
   }
 
   var KIND_TEXT = { xlsx: 'Excel 表格', xlsm: 'Excel 表格', docx: 'Word 文档', pptx: 'PPT', pdf: 'PDF',
@@ -7727,6 +8039,7 @@
         on: { click: large ? function () { dialog.close(); } : closePreview } }),
       !large && !p.error ? h('button', { class: 'btn btn-ghost btn-sm pv-expand', type: 'button',
         'aria-label': '放大预览', title: '放大预览', on: { click: expand } }, icon('M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4', 15), '放大') : null,
+      !p.error && previewIsCurrent(p) ? fileOpenSys(p.path, 'btn btn-sm pv-sys', '打开') : null,
       !p.error ? fileDownload(p.path, p.version, 'btn btn-sm', '下载') : null);
     pv.appendChild(head);
     pv.appendChild(h('div', { class: 'pv-title' },
@@ -7890,6 +8203,7 @@
         e.preventDefault();
         // 回车只发送，不当"停止"用：输入框空着时按回车什么都不做
         if (!hasContent(which)) return;
+        e.caSent = true;              // 这一下是发消息：后面的全局快捷键（Ctrl + Enter 批准）不许再接着用它
         return send(which);
       }
     }));
@@ -8309,6 +8623,11 @@
     var p, sentKey = S.draftKey[which], snap = readDraft(which);
     if (which === 'home' || !S.sid) {
       var wsId = S.wsId;
+      var homeBox = which === 'home' ? $('home-composer') : null;
+      if (homeBox && homeBox.getBoundingClientRect) {
+        var at = homeBox.getBoundingClientRect();
+        S.dock = { left: at.left, top: at.top, width: at.width, at: Date.now() };
+      }
       var extra = { workspace_id: wsId, with_turn: true };
       // 新建对话时带上模式和（Hspace 里）选中的资料库；老后端不带
       if (S.modes.length) {
@@ -9676,7 +9995,7 @@
     });
     var ns = (SL.skills || []).length, nt = 0;
     (S.templates || []).forEach(function (g) { nt += (g.items || []).length; });
-    var foot = h('p', { class: 'slash-card-note', text: '@ 搜索工作区文件。用 + 上传附件或新建文件夹。输入 / 还可查找 ' + ns + ' 个技能和 ' + nt + ' 个提示词模板。模板不会自动发送。' });
+    var foot = h('p', { class: 'slash-card-note', text: '@ 搜索工作区文件。用 + 上传附件或新建文件夹。输入 / 还可查找 ' + ns + ' 个技能和 ' + nt + ' 个提示词模板。模板不会自动发送。按 Ctrl + /（Mac 上 ⌘ + /）看快捷键。' });
     openSlashCard(which, '全部指令', h('div', {}, list, foot));
   }
 
@@ -10034,7 +10353,7 @@
       MODES.forEach(function (m) {
         var cur = m.id === (S.info.approval_mode || 'auto');
         menu.appendChild(h('button', { class: 'menu-item' + (cur ? ' is-current' : ''), type: 'button', role: 'menuitemradio',
-          'aria-checked': cur ? 'true' : 'false', disabled: !!S.info.approval_locked, on: { click: function () { closeMenus(true); return setMode(m.id); } } },
+          'aria-checked': cur ? 'true' : 'false', disabled: !!S.info.approval_locked, on: { click: function () { var from = pop.btn; closeMenus(true); var out = setMode(m.id); backToComposer(from); return out; } } },
           h('span', { class: 'mi-label', text: m.label }), h('span', { class: 'mi-desc', text: m.desc })));
       });
       menu.appendChild(h('div', { class: 'menu-foot', text: '工具、网站和公司规则仍生效。待批准的操作需单独处理。' }));
@@ -10988,7 +11307,7 @@
     S.srcFocus = n || 0;
     S.preview = null;
     if (!isWide()) { document.body.classList.add('show-right'); syncScrim(); }
-    else if (!S.rightOpen) { S.rightOpen = true; applyRight(); }
+    else if (!S.rightOpen) { slideColumns(); S.rightOpen = true; applyRight(); }
     S.rightSig = null;
     if (S.view) renderTask();
     var el = n ? $('src-' + n) : null;
@@ -11035,7 +11354,7 @@
   function openPart(hit) {
     S.preview = { kind: 'part', hit: hit, loading: true, data: null, error: '' };
     if (!isWide()) { document.body.classList.add('show-right'); syncScrim(); }
-    else if (!S.rightOpen) { S.rightOpen = true; applyRight(); }
+    else if (!S.rightOpen) { slideColumns(); S.rightOpen = true; applyRight(); }
     renderPreview();
     if (S.view) renderTask();
     var want = S.preview;
@@ -15495,6 +15814,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
 
   function paletteItems() {
     var items = [{ label: '新对话', hint: '回到输入框', keywords: 'new xin duihua 新建 任务', run: function () { go('#/new'); } },
+      { label: '快捷键一览', hint: 'Ctrl + /', keywords: 'keys shortcut kuaijiejian 键盘 按键 快捷', run: function () { setTimeout(openKeys, 0); } },
       { label: '搜以前的对话', hint: '按说过的话查找', keywords: '搜索 查找 历史 search 任务', run: focusSearch }];
     S.sessions.forEach(function (s) {
       items.push({ label: s.title || '未命名对话', hint: statusText(s.status, s.meta) + '，' + relativeTime(s.updated), keywords: '对话 任务',
@@ -15626,12 +15946,8 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     paintIcons(document);
     try { document.body.classList.toggle('side-mini', localStorage.getItem('ca.side') === 'mini'); } catch (e) { /* 忽略 */ }
     syncCollapse();
-    on('side-collapse', 'click', function () {
-      var mini = !document.body.classList.contains('side-mini');
-      document.body.classList.toggle('side-mini', mini);
-      try { localStorage.setItem('ca.side', mini ? 'mini' : ''); } catch (e) { /* 忽略 */ }
-      syncCollapse();
-    });
+    on('side-collapse', 'click', toggleSide);
+    on('keys-close', 'click', closeKeys);
 
     on('new-task', 'click', function () { go('#/new'); });
     on('open-palette', 'click', openPalette);
@@ -15708,7 +16024,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     bindWeb();
     on('btn-left-toggle', 'click', function () { toggleDrawer('left'); });
     on('jump-attention', 'click', jumpToAttention);
-    on('scrim', 'click', function () { closePalette(); closeFolderDialog(); closeDrawers(); });
+    on('scrim', 'click', function () { closePalette(); closeFolderDialog(); closeKeys(); closeDrawers(); });
     var wrap = $('timeline-wrap');
     if (wrap) wrap.addEventListener('scroll', function () { updateJump(); }, { passive: true });
 
@@ -15733,7 +16049,20 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
         closePalette();
         return toggleVoice();
       }
+      // 版本 40：几个全局快捷键（和 ChatGPT 的一样，好记）。Ctrl + / 看全部
+      var hot = shortcutOf(e);
+      if (hot === 'keys') { e.preventDefault(); if (!closeKeys()) openKeys(); return; }
+      if (hot === 'new') { e.preventDefault(); closeKeys(); closePalette(); closeMenus(); go('#/new'); setTimeout(function () { focusComposer('key'); }, 0); return; }
+      if (hot === 'side') { e.preventDefault(); return toggleSide(); }
+      if (hot === 'focus') { e.preventDefault(); closeKeys(); closePalette(); closeMenus(); focusComposer('key'); return; }
+      if (hot === 'approve' && !e.caSent && S.route === 'task' && !overlayOpen() && !hasContent('composer')) {
+        var sole = soleApproval(S.view, S.busy);
+        if (sole) { e.preventDefault(); return decide(sole, true, false); }
+        var stopped = S.view && (S.view.status === 'paused' || S.view.status === 'failed');
+        if (stopped && !S.stopping[S.view.sid] && !attention(S.view).approvals.length) { e.preventDefault(); return control('resume'); }
+      }
       if (e.key === 'Escape') {
+        if (closeKeys()) { e.preventDefault(); return; }
         if (closePalette()) return;
         if (closeSlashCard(true)) { e.preventDefault(); return; }
         if (closeFolderDialog()) { e.preventDefault(); return; }

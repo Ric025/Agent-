@@ -93,3 +93,16 @@ jobs:
           python-version: '3.12'
       - name: 看系统里有没有登记、做完有没有放开
         run: python probe\keep_awake.py --strict
+  opensys:
+    name: 成品卡片上的“打开”交给真的 Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 用默认程序打开、在文件夹里指出来
+        run: python probe\open_system.py --strict

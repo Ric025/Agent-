@@ -3828,3 +3828,111 @@ body.has-bg .sidebar { background: color-mix(in srgb, var(--bg-side) 84%, transp
   .trace-hint { max-height: 60px; overflow-y: auto; }
   .trace-bar { padding-block: 4px; }
 }
+
+/* ================= 版本 40：动效补齐，按下去有回应 =================
+   用户的话："交互界面：动画效果、操作简捷程度优化"。
+   先量了一遍（无界面浏览器里逐个操作，看当时有哪些动画在跑）：菜单只有淡入、关掉是一下没了；换页、收侧栏、
+   开右边面板、展开步骤、回答和成品卡片出来，全都是一下跳过去。这一节把它们补齐。
+   参数还是版本 25 照 NW 项目定的那四个（--motion-ease / --motion-duration / --motion-exit / --motion-navigation），
+   手法也是 NW 的：进来淡入加上移 4 像素，离开很快淡出。
+   弹出层的进场、退场用 @starting-style 和 transition-behavior: allow-discrete（Chrome / Edge 117、Safari 18 起，
+   程序自己的窗口是 Edge 或 Chrome）；不认的浏览器就是没有过渡，功能一样。
+   上面那条 prefers-reduced-motion 的总规则照样管着这里：系统里选了"减少动态效果"，这一节全部不动。 */
+:root { --motion-pop: 160ms; }
+
+/* ---- 1. 弹出来的东西：菜单、指令列表和卡片、查找框、对话框、遮罩 ----
+   出来：淡入、上移 4 像素；收回：80 毫秒淡出。位置是脚本写的 top/left，所以用 translate，不碰 transform。
+   不缩放：脚本在菜单刚出来的那一刻就要量它里面各行的位置（把选中的一行滚进来、决定放上面还是下面），
+   一缩放量出来的数就差百分之二，选中的那行会露半截在外面（test_command_menu 抓到的） */
+.menu, .slash-menu, .slash-card, .palette, .dialog, .scrim, .card-scrim {
+  animation: none;
+  transition: opacity var(--motion-pop) var(--motion-ease), translate var(--motion-pop) var(--motion-ease),
+    display var(--motion-pop) linear;
+  transition-behavior: allow-discrete;
+}
+@starting-style {
+  .menu:not([hidden]), .slash-menu:not([hidden]), .slash-card:not([hidden]), .palette:not([hidden]), .dialog:not([hidden]) {
+    opacity: 0; translate: 0 4px;
+  }
+  .scrim:not([hidden]), .card-scrim:not([hidden]) { opacity: 0; }
+}
+.menu[hidden], .slash-menu[hidden], .slash-card[hidden], .palette[hidden], .dialog[hidden], .scrim[hidden], .card-scrim[hidden] {
+  opacity: 0; pointer-events: none; transition-duration: var(--motion-exit);
+}
+
+/* 弹窗（<dialog>）：执行轨迹、放大的预览、模板表单，连同后面那层遮罩 */
+.run-trace, .pv-wide, .tpl-form {
+  transition: opacity var(--motion-pop) var(--motion-ease), translate var(--motion-pop) var(--motion-ease),
+    overlay var(--motion-pop) linear, display var(--motion-pop) linear;
+  transition-behavior: allow-discrete;
+}
+.run-trace::backdrop, .pv-wide::backdrop, .tpl-form::backdrop {
+  transition: opacity var(--motion-pop) var(--motion-ease), overlay var(--motion-pop) linear, display var(--motion-pop) linear;
+  transition-behavior: allow-discrete;
+}
+@starting-style {
+  .run-trace[open], .pv-wide[open], .tpl-form[open] { opacity: 0; translate: 0 4px; }
+  .run-trace[open]::backdrop, .pv-wide[open]::backdrop, .tpl-form[open]::backdrop { opacity: 0; }
+}
+.run-trace:not([open]), .pv-wide:not([open]), .tpl-form:not([open]) { opacity: 0; transition-duration: var(--motion-exit); }
+.run-trace:not([open])::backdrop, .pv-wide:not([open])::backdrop, .tpl-form:not([open])::backdrop { opacity: 0; transition-duration: var(--motion-exit); }
+
+/* ---- 2. 换页：新的一页淡入、上移 4 像素（NW 的 page-slide）；旧的一页直接让开 ----
+   不留 fill：动画一结束就什么都不剩，不会给页面里的固定定位元素多套一层 */
+@keyframes view-enter { from { opacity: 0; translate: 0 4px; } }
+.view-enter { animation: view-enter var(--motion-duration) var(--motion-ease); }
+
+/* ---- 3. 对话里新出来的一条（回答、步骤那一行、成品卡片、批准和提问）：同样淡入、上移 ----
+   流式回答每来几个字整条重画一次；脚本用负的 animation-delay 接着上一次的进度走（app.js 的 arrive） */
+.tl-enter { animation: view-enter var(--motion-duration) var(--motion-ease) backwards; }
+
+/* ---- 4. 步骤展开、收起：高度滑开（app.js 的 toggleSteps 量高度），原来那个只淡入的动画让开 ---- */
+.steps-body { animation: none; }
+
+/* ---- 5. 收起侧栏、开合右边面板：列宽滑过去 ----
+   只在人自己点开点关的那一下滑（app.js 的 slideColumns 给 body 加 cols-slide，滑完摘掉）；换页、开合网页面板
+   引起的列宽变化还是一步到位——网页面板要先量好画面区域多大，网页才按这个大小排版，半路上量到的宽度是错的。
+   右边面板关着时第三列留 0 宽（以前是直接少一列，两列和三列之间没法过渡）；面板自己不跟着列宽变窄，
+   所以看上去是整块滑进滑出，里面的字不会一路重排 */
+@media (min-width: 1101px) {
+  body.no-right .app, body.right-closed .app { grid-template-columns: var(--side-w) minmax(0, 1fr) 0px; }
+  body.side-mini.no-right .app, body.side-mini.right-closed .app { grid-template-columns: var(--side-mini-w) minmax(0, 1fr) 0px; }
+  body.cols-slide:not(.web-open) .app { transition: grid-template-columns var(--motion-duration) var(--motion-ease); }
+  body.cols-slide:not(.web-open) .rightpane { min-width: var(--right-w); transition: display var(--motion-duration) linear; transition-behavior: allow-discrete; }
+  body.cols-slide .sidebar { overflow-x: hidden; }
+}
+
+/* ---- 6. 提示条：从下面浮上来；走的时候淡出（脚本加 is-leaving，过一会儿再摘掉） ---- */
+.toast { animation: none; transition: opacity var(--motion-pop) var(--motion-ease), translate var(--motion-pop) var(--motion-ease); }
+@starting-style { .toast { opacity: 0; translate: 0 8px; } }
+.toast.is-leaving { opacity: 0; translate: 0 4px; pointer-events: none; transition-duration: var(--motion-exit); }
+
+/* ---- 7. 按下去有回应：小按钮缩一点，大卡片缩得更少。不加过渡——按下去那一下要立刻有反应 ---- */
+.icon-btn:active, .plus-btn:active, .at-btn:active, .voice-btn:active, .side-collapse:active, .msg-act:active, .fc-dl:active { scale: .92; }
+.fc-sys:active { scale: .96; }
+.nav-btn:active, .new-task:active, .mode-btn:active, .model-btn:active, .ms-tab:active, .menu-item:active, .task-item:active { scale: .98; }
+.guide-row:active, .fc-open:active, .set-row-go:active { scale: .985; }
+
+/* ---- 8. 成品卡片上的"打开"（用电脑上的程序打开，版本 40）：写成字，不用图标——图标要猜，字一眼就懂 ---- */
+.fc-sys {
+  flex: none; align-self: center; height: 30px; padding: 0 12px; margin: 6px 0 6px 6px;
+  border: 0; border-radius: var(--r-md); background: var(--surface-2); color: var(--text);
+  font-size: var(--fs-13); font-weight: var(--fw-medium); white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.fc-sys:hover, .fc-sys:focus-visible { background: var(--accent-soft); color: var(--on-accent-soft); }
+.file-card .fc-dl { width: 36px; }
+.art-sys { border: 0; background: none; padding: 0; color: var(--text-2); font-size: var(--fs-13); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.art-sys:hover { color: var(--text); }
+
+/* ---- 9. 快捷键一览（Ctrl + /）：两列，左边按键右边做什么 ---- */
+.keys-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px var(--sp-6); margin: var(--sp-4) 0 var(--sp-6); align-items: baseline; }
+.keys-list dt { margin: 0; white-space: nowrap; }
+.keys-list dd { margin: 0; color: var(--text-2); font-size: var(--fs-14); }
+.keys-list kbd, .key-hint kbd {
+  display: inline-block; min-width: 1.6em; padding: 1px 6px; border-radius: var(--r-sm); background: var(--surface-2);
+  box-shadow: var(--edge); font-family: var(--font-mono); font-size: 11.5px; text-align: center; color: var(--text-2);
+}
+.keys-list kbd + kbd { margin-left: 4px; }
+.key-hint { margin-left: var(--sp-2); opacity: .75; font-weight: var(--fw-normal, 400); }
+.key-hint kbd { background: color-mix(in srgb, var(--on-accent) 18%, transparent); box-shadow: none; color: inherit; }

@@ -3892,5 +3892,82 @@ test('执行轨迹 · 未结束的分组不能显示成完成', () => {
     events:[{kind:'summary',state:'skipped'},{kind:'summary',state:'done'}],files:[]});
   assert.deepEqual([x.finishedGroups,x.groups,x.summaries], [1,3,1]);
 });
+
+// ---------------- 版本 40：快捷键、键盘批准 ----------------
+
+const press = (o) => ui.shortcutOf(Object.assign({ key: '', code: '', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false }, o));
+
+test('快捷键 · 认得哪些按键', () => {
+  assert.equal(press({ key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true }), 'new');
+  assert.equal(press({ key: 'o', code: 'KeyO', metaKey: true, shiftKey: true }), 'new');
+  assert.equal(press({ key: 'S', code: 'KeyS', ctrlKey: true, shiftKey: true }), 'side');
+  assert.equal(press({ key: 'Escape', shiftKey: true }), 'focus');
+  assert.equal(press({ key: '/', code: 'Slash', ctrlKey: true }), 'keys');
+  assert.equal(press({ key: 'Enter', ctrlKey: true }), 'approve');
+  assert.equal(press({ key: 'Enter', metaKey: true }), 'approve');
+});
+
+test('快捷键 · 平常打字、保存、输入法选字都不算', () => {
+  assert.equal(press({ key: 'Enter' }), '');
+  assert.equal(press({ key: 'Escape' }), '');
+  assert.equal(press({ key: 'o', code: 'KeyO' }), '');
+  assert.equal(press({ key: 'o', code: 'KeyO', ctrlKey: true }), '', 'Ctrl + O 是浏览器自己的');
+  assert.equal(press({ key: 's', code: 'KeyS', ctrlKey: true }), '', 'Ctrl + S 不抢');
+  assert.equal(press({ key: '/', code: 'Slash' }), '', '单按斜杠是指令列表');
+  assert.equal(press({ key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true, altKey: true }), '');
+  assert.equal(press({ key: 'Enter', ctrlKey: true, shiftKey: true }), '');
+  assert.equal(press({ key: 'Enter', ctrlKey: true, isComposing: true }), '', '输入法正在选字');
+  assert.equal(press({ key: 'Process', ctrlKey: true, keyCode: 229 }), '');
+  assert.equal(ui.shortcutOf(null), '');
+});
+
+test('快捷键 · 一览表：每行都有按键和说明，mac 上写 ⌘', () => {
+  const win = ui.shortcutList(false), mac = ui.shortcutList(true);
+  assert.equal(win.length, mac.length);
+  assert.ok(win.length >= 8);
+  for (const row of win.concat(mac)) {
+    assert.ok(Array.isArray(row.keys) && row.keys.length, '缺按键');
+    assert.ok(row.does && /[\u4e00-\u9fff]/.test(row.does), '说明要是中文：' + row.does);
+  }
+  assert.ok(win.every((r) => !r.keys.includes('⌘')) && win.some((r) => r.keys.includes('Ctrl')));
+  assert.ok(mac.every((r) => !r.keys.includes('Ctrl')) && mac.some((r) => r.keys.includes('⌘')));
+  // 表里写的每个组合键，按下去真的有反应（不许表里有、程序里没有）
+  const named = { K: null, O: 'new', S: 'side', '/': 'keys', Enter: 'approve' };
+  for (const row of win) {
+    if (row.keys[0] !== 'Ctrl') continue;
+    const last = row.keys[row.keys.length - 1];
+    if (!(last in named) || named[last] === null || last === 'M') continue;
+    assert.equal(press({ key: last, code: last.length === 1 && /[A-Z]/.test(last) ? 'Key' + last : '', ctrlKey: true, shiftKey: row.keys.includes('Shift') }), named[last], row.keys.join('+'));
+  }
+});
+
+test('键盘批准 · 只有一步在等、而且是平常的动作，才算', () => {
+  const step = (o) => Object.assign({ kind: 'tool', state: 'awaiting', actionId: 'a1', tool: 'write_file', risk: 'create' }, o);
+  assert.equal(ui.soleApproval({ items: [{ kind: 'user' }, step()] }).actionId, 'a1');
+  assert.equal(ui.soleApproval({ items: [step(), step({ actionId: 'a2' })] }), null, '两步在等：不猜是哪一步');
+  assert.equal(ui.soleApproval({ items: [step({ state: 'done' })] }), null);
+  assert.equal(ui.soleApproval({ items: [step({ actionId: '' })] }), null);
+  assert.equal(ui.soleApproval({ items: [step()] }, { a1: true }), null, '正在提交：不重复批准');
+  assert.equal(ui.soleApproval({ items: [] }), null);
+  assert.equal(ui.soleApproval(null), null);
+});
+
+test('键盘批准 · 删除、付款、改原文件、替你提交、往别的程序里打字、装技能：只能用鼠标点', () => {
+  const step = (o) => ({ items: [Object.assign({ kind: 'tool', state: 'awaiting', actionId: 'a1', tool: 'x' }, o)] });
+  for (const risk of ['delete', 'pay', 'original', 'own_submit', 'native_input']) {
+    assert.equal(ui.soleApproval(step({ risk })), null, risk);
+  }
+  assert.equal(ui.soleApproval(step({ risk: 'skill', tool: 'skill_install' })), null);
+  assert.equal(ui.soleApproval(step({ risk: 'skill', tool: 'skill_save' })), null);
+  for (const risk of ['create', 'write', 'exec', 'web', 'read_outside']) {
+    assert.ok(ui.soleApproval(step({ risk })), risk);
+  }
+  // 不能"以后都允许"的那几类，也都不能用键盘批准（两处的名单不能各说各的）
+  for (const risk of ['delete', 'original', 'native_input', 'own_submit', 'pay']) {
+    assert.equal(ui.alwaysOption({ risk, tool: 'x' }), null);
+    assert.equal(ui.soleApproval(step({ risk })), null);
+  }
+});
+
 console.log(`\n${passed} 通过，${failed} 失败`);
 if (failed) process.exit(1);

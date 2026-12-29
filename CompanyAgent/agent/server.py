@@ -1059,6 +1059,31 @@ def api_file(h, qs):
     h.send_bytes(data, mimetypes.guess_type(name)[0] or "application/octet-stream", disposition=attach)
 
 
+@route("POST", "/api/open")
+def api_open(h, qs):
+    """界面上点"打开"：用这台电脑上的默认程序打开工作区里的一个文件，或者在文件夹里把它指出来（agent/sysopen.py）。
+    不是 Agent 的工具：只有带口令的界面调得到。程序、脚本、带宏的文件不直接打开，改成在文件夹里指出来。"""
+    from . import sysopen
+    b = h.body()
+    ws = h.ws_from(wid=b.get("workspace"))
+    rel = str(b.get("path") or "")
+    p = policy.resolve(ws["path"], rel)
+    if not os.path.exists(p):
+        raise HTTPError(404, "找不到文件：%s" % rel)
+    if policy.is_secret(os.path.realpath(p)):
+        raise HTTPError(403, "这个位置不能打开。")
+    want_reveal = b.get("reveal") is True or os.path.isdir(p)
+    how = "reveal" if want_reveal or not sysopen.can_open(p) else "open"
+    try:
+        (sysopen.reveal if how == "reveal" else sysopen.open_file)(policy.strip_long_prefix(p) if policy.WINDOWS else p)
+    except sysopen.OpenError as e:
+        raise HTTPError(501 if str(e) == sysopen.NO_WAY else 500, str(e))
+    note = ""
+    if how == "reveal" and not want_reveal:
+        note = "这种文件不替你直接打开，已经在文件夹里指出来了。"
+    h.send_json({"ok": True, "how": how, "note": note})
+
+
 @route("GET", "/api/preview")
 def api_preview(h, qs):
     from . import doctext
