@@ -581,9 +581,12 @@ def write_xlsx(ctx, path, sheets):
     return {"path": policy.relpath(ctx.root, p), "sheets": len(sheets), "cells": cells, "version": ver, "previous_saved_as": old}
 
 
+# 斜体：前一个星号的前面要是开头、空白或标点，后一个星号的后面不能是英文字母、数字。
+# 版本 38 以前后面连汉字也不行——中文里强调的词后面多半紧跟着汉字（"*10 月底前*给出回款计划"），结果星号原样留在 Word 里。
+# 前面仍然不能是汉字、字母或数字：算式（数量*单价*折扣、A*B*C）里的星号是乘号，不能当成斜体吃掉。
 _INLINE = re.compile(
     r"\*\*(?P<bold>[^*]+)\*\*"
-    r"|(?<![\w*\\])\*(?![\s./\\])(?P<italic>[^*]+)(?<!\s)\*(?![\w*])")
+    r"|(?<![\w*\\])\*(?![\s./\\])(?P<italic>[^*]+)(?<!\s)\*(?![A-Za-z0-9_*])")
 
 
 def _check_report(ctx, text):
@@ -592,6 +595,54 @@ def _check_report(ctx, text):
     if issues:
         raise ToolError("未写入。请核对“%s”的依据。只有本期比率就写本期数值，不推断升降。"
                         "材料未说明影响的持续时间时，不给它定性。修正后重新生成。" % "、".join(issues))
+
+
+_NUMERIC = re.compile(r"^[+\-−–]?[¥￥$€]?\d[\d,]*(?:\.\d+)?\s?(?:%|％|‰)?$")
+
+
+def _shown_width(text):
+    """一格文字大概占多宽：汉字算 2，其余算 1；不算加粗、斜体的星号。"""
+    plain = re.sub(r"\*+", "", str(text or "")).strip()
+    return sum(2 if ord(ch) > 0x2E7F else 1 for ch in plain)
+
+
+def _fit_table(document, table, rows, ncol):
+    """版本 38：Word 表格的列宽按内容分，数字列靠右。
+    以前每列一样宽：备注那一列挤成三行，旁边的数字列却空着大半；数字靠左，位数对不齐。
+    宽度按每列最长的那一格定，总宽等于版心；放不下时短的列不折行，折行留给长文字的列。整列都是数字、百分比、金额的靠右。"""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    section = document.sections[-1]
+    total = int(section.page_width - section.left_margin - section.right_margin)
+    weights, numeric = [], []
+    for ci in range(ncol):
+        cells = [r[ci] if ci < len(r) else "" for r in rows]
+        weights.append(min(48, max(4, max(_shown_width(c) for c in cells))))
+        body = [re.sub(r"\*+", "", str(c)).strip() for c in cells[1:]]
+        body = [c for c in body if c and c not in ("-", "—", "–", "/")]
+        numeric.append(len(body) > 0 and all(_NUMERIC.match(c) for c in body))
+    # 每列要多宽才不折行：字数乘单字宽度，加上格子两边的留白（11 磅的字，半角字符约 0.08 英寸）。
+    unit, pad = 73152, 201168
+    need = [w * unit + pad for w in weights]
+    if sum(need) <= total:
+        widths = [int(n * total / sum(need)) for n in need]             # 放得下：多出来的宽度按比例分给各列
+    else:
+        # 放不下：短的列（数字、状态这类）先按不折行的宽度给，长文字的列分剩下的，折行只发生在长文字里
+        short = [i for i, w in enumerate(weights) if w <= 10]
+        kept = sum(need[i] for i in short)
+        if len(short) == ncol or kept > total * 0.6:
+            widths = [int(n * total / sum(need)) for n in need]
+        else:
+            rest, long_weight = total - kept, sum(weights[i] for i in range(ncol) if i not in short)
+            widths = [need[i] if i in short else int(rest * weights[i] / long_weight) for i in range(ncol)]
+    table.autofit = False
+    for ci, column in enumerate(table.columns):
+        column.width = widths[ci]
+    for row in table.rows:
+        cancellation.checkpoint()
+        for ci, cell in enumerate(row.cells):
+            cell.width = widths[ci]
+            if numeric[ci]:
+                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
 
 
 def _runs(par, text):
@@ -674,6 +725,7 @@ def write_docx(ctx, path, markdown):
                     if ri == 0:
                         for run in cell.paragraphs[0].runs:
                             run.bold = True
+            _fit_table(d, t, rows, ncol)
             blocks += 1
             continue
         elif re.match(r"^\s*[-*]\s+", ln):
@@ -794,6 +846,9 @@ def _clear_slides(prs):
         prs.part.drop_rel(rid)
 
 
+_BULLETS_MAX = 12      # 一页最多放这么多条要点（版本 38 以前是 8）；再多的不放，并在结果里说明
+
+
 def _level(b):
     s = str(b)
     n = len(s) - len(s.lstrip(" "))
@@ -838,16 +893,46 @@ def _draw(prs, slide, kind, title, body, n=None):
         return
     rule(0.65)
     box(0.7, 0.8, 11.9, 1.0, title, 28, True)
+    if n is not None:
+        box(12.0, 6.9, 1.0, 0.4, str(n), 11, False, grey)
+    if kind == "chart":
+        # 版本 38：图表页和内容页用同一套标题、红线、页码；正文的位置留给图表（pptx_chart）
+        return at(0.7, 1.9, 11.9, 4.9)
     tf = box(0.7, 2.0, 11.9, 4.8, "", 20)
+    size, gap, fits = _bullet_size(body, 11.9, 4.8 * 72)
+    hang = size * 0.017
     for i, b in enumerate(body):
         lv, text = _level(b)
         par = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        par.text = ("    " * lv) + ("•  " if lv == 0 else "–  ") + text
-        par.space_after = Pt(10)
+        # 版本 38：悬挂缩进。以前下一级只比上一级多 4 个空格，在页面上几乎看不出层级；一条要点折行时第二行也顶到圆点下面。
+        # 现在圆点后面是制表符，正文从左边距起（每深一级右移 0.45 英寸），折行的文字和上一行的文字对齐。
+        par.text = ("•" if lv == 0 else "–") + "\t" + text
+        par.space_after = Pt(gap)
+        props = par._p.get_or_add_pPr()
+        props.set("marL", str(int(Inches(hang + 0.45 * lv) * sx)))
+        props.set("indent", str(-int(Inches(hang) * sx)))
         for r in par.runs:
-            r.font.size, r.font.color.rgb, r.font.name = Pt(20 if len(body) <= 5 else 17), ink, "Microsoft YaHei"
-    if n is not None:
-        box(12.0, 6.9, 1.0, 0.4, str(n), 11, False, grey)
+            r.font.size, r.font.color.rgb, r.font.name = Pt(size), ink, "Microsoft YaHei"
+    return fits
+
+
+def _bullet_size(body, width, height):
+    """自己画的内容页用多大的字：(字号, 段后距, 放不放得下)。width 是正文框的宽（英寸），height 是高（磅）。
+    版本 38 以前只有两档（5 条以内 20 号，多了 17 号）：8 条各两行的要点会写出页面底部，压住页码。
+    现在按每条折几行估高度，从大到小挑第一个放得下的；12 号还放不下就用 12 号，并告诉模型这一页该拆。"""
+    for size in ((20, 17, 16, 14, 12) if len(body) <= 5 else (17, 16, 14, 12)):
+        gap = 10 if size >= 17 else 7 if size >= 14 else 5
+        lines = 0
+        for b in body:
+            lv, text = _level(b)
+            per = max(8, int((width - size * 0.017 - 0.45 * lv) * 144 / size * 0.96))     # 一行放得下多少个半角字符（留 4% 余量）
+            lines += max(1, -(-_shown_width(text) // per))
+        if lines * size * 1.2 + len(body) * gap <= height:
+            if size < 17 and body:
+                # 字缩小以后页面下半截常常空着：把段后距放宽一些，最多 12 磅
+                gap = int(min(12, max(gap, (height - lines * size * 1.2) / len(body))))
+            return size, gap, True
+    return 12, 5, False
 
 
 def _fill_body(ph, bullets):
@@ -896,6 +981,34 @@ def _from_layout(prs, layout, title, body, kind):
         if ph.placeholder_format.idx not in used:
             _drop(ph)
     return s
+
+
+def _self_drawn(prs):
+    """这份 PPT 是不是 write_pptx 不带模板时自己画的：至少有一页，而且每一页都没有标题占位符。"""
+    slides = list(prs.slides)
+    return bool(slides) and not any(_ph_type(ph) in (1, 3) for s in slides for ph in s.placeholders)
+
+
+def _chart_look(chart, kind, series):
+    """自己画的 PPT 里的图表：字体、字号、颜色和内容页一致。只有一组数时不要图表自己的标题（页标题已经说了）。"""
+    from pptx.util import Pt
+    from pptx.dml.color import RGBColor
+    chart.font.name, chart.font.size = "Microsoft YaHei", Pt(14)
+    chart.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
+    if series == 1 and kind != "pie":
+        chart.has_title = False
+        fill = chart.plots[0].series[0].format
+        if kind == "bar":
+            fill.fill.solid()
+            fill.fill.fore_color.rgb = RGBColor(0xB4, 0x23, 0x18)        # 和页面上那条红线同色
+        else:
+            fill.line.color.rgb = RGBColor(0xB4, 0x23, 0x18)
+    if kind != "pie":
+        chart.value_axis.has_major_gridlines = True
+        chart.value_axis.major_gridlines.format.line.color.rgb = RGBColor(0xDD, 0xDD, 0xDD)
+        chart.value_axis.format.line.fill.background()
+        chart.value_axis.tick_labels.number_format = "#,##0"
+        chart.value_axis.tick_labels.number_format_is_linked = False
 
 
 def _blank_slide(prs, layout):
@@ -964,17 +1077,25 @@ def write_pptx(ctx, path, title, slides, subtitle="", template=None):
         _draw(prs, _blank_slide(prs, blank_l), "title", title, subtitle)
         if template:
             notes.append("模板里没有标题版式，标题页用了默认画法")
+    crowded = []
     for n, sl in enumerate(slides, 2):
-        bullets = [b for b in sl.get("bullets", []) if str(b).strip()][:8]
+        given = [b for b in sl.get("bullets", []) if str(b).strip()]
+        bullets = given[:_BULLETS_MAX]
+        if len(given) > len(bullets):
+            # 版本 38：以前超过 8 条的直接丢掉，结果里一个字不提——模型以为都写进去了
+            crowded.append("第 %d 页给了 %d 条要点，只放了前 %d 条" % (n, len(given), len(bullets)))
         if content_l is not None:
             s = _from_layout(prs, content_l, sl["title"], bullets, "content")
         else:
             s = _blank_slide(prs, blank_l)
-            _draw(prs, s, "content", sl["title"], bullets, n)
+            if not _draw(prs, s, "content", sl["title"], bullets, n) and len(given) <= len(bullets):
+                crowded.append("第 %d 页的要点太长，用最小的字也放不下" % n)
         if sl.get("notes"):
             s.notes_slide.notes_text_frame.text = sl["notes"]
     if template and content_l is None:
         notes.append("模板里没有带正文的版式，内容页用了默认画法")
+    if crowded:
+        notes.append("；".join(crowded[:6]) + "。把这些页拆成两页或者把要点写短，再重新生成")
     ver, old = save_document(ctx, p, prs.save, "演示文稿")
     res = {"path": policy.relpath(ctx.root, p), "slides": len(slides) + 1, "version": ver, "previous_saved_as": old}
     res.update(info)
@@ -1465,30 +1586,40 @@ def pptx_chart(ctx, path, title, type, categories, series):
     layout = content_l or blank_l
     if layout is None:
         raise ToolError("这份 PPT 里一个版式都没有，加不了页")
-    slide = prs.slides.add_slide(layout)
     W, H = prs.slide_width, prs.slide_height
-    top = int(H * 0.22)
-    placed = False
-    for ph in list(slide.placeholders):
-        t = _ph_type(ph)
-        if t in (1, 3) and not placed:
-            ph.text_frame.text = str(title)[:120]
-            top = max(top, ph.top + ph.height + int(H * 0.02)) if ph.height else top
-            placed = True
-        else:
-            ph._element.getparent().remove(ph._element)      # 正文占位符不要，位置留给图表
-    if not placed:
-        box = slide.shapes.add_textbox(int(W * 0.06), int(H * 0.06), int(W * 0.88), int(H * 0.12))
-        box.text_frame.text = str(title)[:120]
-        box.text_frame.paragraphs[0].runs[0].font.size = Pt(28)
     data = CategoryChartData()
     data.categories = cats
     for name, vals in rows:
         data.add_series(name, vals)
     xl = {"bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS, "pie": XL_CHART_TYPE.PIE}[kind]
-    top = min(top, int(H * 0.4))
-    frame = slide.shapes.add_chart(xl, Emu(int(W * 0.07)), Emu(top), Emu(int(W * 0.86)), Emu(int(H * 0.94) - top), data)
+    drawn = blank_l is not None and _self_drawn(prs)
+    if drawn:
+        # 版本 38：这份 PPT 是 write_pptx 不带模板时自己画的（每页都没有标题占位符）——图表页照同一套画，
+        # 以前这一页用的是默认版式的标题：字体、位置都和前面几页不一样，也没有红线和页码
+        slide = _blank_slide(prs, blank_l)
+        area = _draw(prs, slide, "chart", str(title)[:120], None, len(prs.slides))
+        frame = slide.shapes.add_chart(xl, *area, data)
+    else:
+        slide = prs.slides.add_slide(layout)
+        top = int(H * 0.22)
+        placed = False
+        for ph in list(slide.placeholders):
+            t = _ph_type(ph)
+            if t in (1, 3) and not placed:
+                ph.text_frame.text = str(title)[:120]
+                top = max(top, ph.top + ph.height + int(H * 0.02)) if ph.height else top
+                placed = True
+            else:
+                ph._element.getparent().remove(ph._element)      # 正文占位符不要，位置留给图表
+        if not placed:
+            box = slide.shapes.add_textbox(int(W * 0.06), int(H * 0.06), int(W * 0.88), int(H * 0.12))
+            box.text_frame.text = str(title)[:120]
+            box.text_frame.paragraphs[0].runs[0].font.size = Pt(28)
+        top = min(top, int(H * 0.4))
+        frame = slide.shapes.add_chart(xl, Emu(int(W * 0.07)), Emu(top), Emu(int(W * 0.86)), Emu(int(H * 0.94) - top), data)
     ch = frame.chart
+    if drawn:
+        _chart_look(ch, kind, len(rows))
     ch.has_legend = kind == "pie" or len(rows) > 1
     if ch.has_legend:
         ch.legend.position = XL_LEGEND_POSITION.BOTTOM

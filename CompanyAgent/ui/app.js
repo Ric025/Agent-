@@ -13983,6 +13983,15 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             field('每张图预留', inp('image_tokens', '800', 'mono', 'text', { inputmode: 'numeric', 'aria-label': '每张图预留' }),
               '估算值（token）。按服务实测调整，影响分批和摘要。'),
             field('思考参数', wire, '只在网关明确要求时更改。工具调用需要回传思考内容的服务，请选其支持的关闭方式。'));
+          // 版本 38：这 7 项平时不用动，收进"更多设置"；改过的会在标题上写"已改 N 项"，并且默认展开
+          var changedCount = modelTweaks(e);
+          var moreTag = h('span', { class: 'tag ep-adv-tag', text: changedCount ? '已改 ' + changedCount + ' 项' : '', hidden: !changedCount });
+          var more = h('details', { class: 'ep-adv', open: e._open == null ? changedCount > 0 : !!e._open },
+            h('summary', null, h('span', { text: '更多设置' }), h('span', { class: 'small muted', text: '上下文、输出长度、看图、思考，一般不用动' }), moreTag),
+            sizes);
+          more.addEventListener('toggle', function () { e._open = more.open; });
+          more.addEventListener('input', function () { var n = modelTweaks(e); moreTag.textContent = n ? '已改 ' + n + ' 项' : ''; moreTag.hidden = !n; });
+          more.addEventListener('change', function () { var n = modelTweaks(e); moreTag.textContent = n ? '已改 ' + n + ' 项' : ''; moreTag.hidden = !n; });
           var out = cm && cm.outside ? outsideRow(cm) : null;
           epBox.appendChild(h('div', { class: 'ep' + (i === 0 ? ' is-first' : '') },
             h('div', { class: 'ep-head' }, h('span', { class: 'ep-title', text: e.name.trim() || '模型服务 ' + (i + 1) }),
@@ -13995,7 +14004,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
             modelField,
             note,
             facts,
-            sizes,
+            more,
             h('div', { class: 'ep-actions' },
               i > 0 ? h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '设为优先',
                 on: { click: function () { eps.splice(i, 1); eps.unshift(e); drawEps(); } } }) : null,
@@ -14006,6 +14015,15 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
         epBox.appendChild(h('button', { class: 'ep-more', type: 'button', on: { click: function () { openAdd(); } } },
           h('span', { class: 'ep-more-plus', 'aria-hidden': 'true', text: '+' }), h('span', { text: '添加别的模型' }),
           h('span', { class: 'small muted', text: '另一台机器上的、这台电脑上的 Ollama、或者 OpenAI、DeepSeek 这类云上的' })));
+      }
+      /** 这张卡片的"更多设置"里有几项不是默认值（版本 38）。 */
+      function modelTweaks(e) {
+        var n = 0;
+        ['context_window', 'max_output', 'max_images', 'image_tokens'].forEach(function (k) { if (str(e[k]).trim()) n++; });
+        if (e.vision && e.vision !== 'auto') n++;
+        if (e.context_from_name === false) n++;
+        if (e.thinking_request && e.thinking_request !== 'auto') n++;
+        return n;
       }
       /** 这张卡片对应的检测结果（/api/capabilities 的 models 里的一条）：先按名字和模型名找，找不到按第几个。 */
       function capsFor(e, i) {

@@ -110,6 +110,12 @@ class Window(Tmp):
         self.assertNotIn("browser-profile", prof[0])
         self.assertIn("--no-first-run", args)
         self.assertIn("--disable-features=Translate", args)                  # 英文系统上不弹"要不要翻译这个页面"
+        # 版本 38：这个窗口只显示本机界面，浏览器自己的后台联网（查更新、同步、上报）全部关掉
+        for flag in ("--disable-background-networking", "--disable-component-update", "--disable-sync",
+                     "--disable-domain-reliability", "--no-pings", "--metrics-recording-only"):
+            self.assertIn(flag, args)
+        self.assertEqual(len(args), len(set(args)))                          # 没有重复的开关
+        self.assertFalse([a for a in args[1:] if not a.startswith("--")])    # 除了程序路径都是开关：地址只出现在 --app= 里
 
     def test_open_window_records_pid(self):
         seen = {}

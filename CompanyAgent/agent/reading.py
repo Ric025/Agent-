@@ -866,23 +866,26 @@ def _save_full(root, sid, full):
 
 
 def limit_result(ctx, tool, full, limit):
-    """有原附件和可用的续读偏移时，保留原文来源，避免每批在工作区另存一份正文。"""
+    """读文件、读表格：截短后带着可用的续读位置，就沿用原路径接着读，不在工作区另存一份正文。
+    版本 38 以前只有"这一轮上传的附件"这样做；读工作区里本来就有的文件，每截一次都往 .agent/scratch 另存一份，
+    提示里还叫模型去读那份副本——副本只比这一批多出最后几千字，剩下的还得回原文件按偏移读，白绕一步。
+    26 万上下文的模型一批给 4 万多字，表格、合同这类转义多的正文几乎每一批都会截，所以这条路是常走的。"""
     if ctx.read_scope:
         return trimmed_result(tool, full, limit, None)
     if tool in ("read_file", "excel_read"):
-        from . import filecontext
-        user = filecontext.employee_request(ctx.store, ctx.sid, ctx.store.last_seq() + 1)
-        if user and user["files"]:
-            result = trimmed_result(tool, full, limit, None)
+        result = trimmed_result(tool, full, limit, None)
+        try:
             data = json.loads(result)
-            if data.get("path") in json.loads(user["files"]):
-                if tool == "read_file" and data.get("text") and data.get("next_offset") is not None:
-                    return result
-                records = data.get("records")
-                if (tool == "excel_read" and data.get("sheet") and records and type(data.get("start")) is int
-                        and data.get("next_start") == data["start"] + len(records)):
-                    return result
-    # 目录工具、临时计算、非附件等无法凭正文偏移再取的结果，保留原有完整副本。
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("path"):
+            if tool == "read_file" and data.get("text") and type(data.get("next_offset")) is int:
+                return result
+            records = data.get("records")
+            if (tool == "excel_read" and data.get("sheet") and records and type(data.get("start")) is int
+                    and data.get("next_start") == data["start"] + len(records)):
+                return result
+    # 目录工具、临时计算，以及没有续读位置的结果，无法凭偏移再取：保留完整副本。
     try:
         saved = _save_full(ctx.root, ctx.sid, full)
     except (OSError, UnicodeError):

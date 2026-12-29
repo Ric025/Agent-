@@ -28,6 +28,14 @@ class LedgerState(AgentState, total=False):
     ledger_user_seq: int
 
 
+WAL_LIMIT = 64 * 1024 * 1024        # 检查点库的预写日志收回到多大
+SHRINK_OVER = 32 * 1024 * 1024      # 库里空出来的地方超过这么多，启动时把文件收小
+
+
+def _db_bytes(path):
+    return sum(os.path.getsize(path + tail) for tail in ("", "-wal") if os.path.exists(path + tail))
+
+
 class Host:
     def __init__(self, rt):
         self.rt = rt
@@ -37,6 +45,8 @@ class Host:
         self._inflight = set()        # (任务 id, 调用 id)：正在本进程里执行的工具调用
         self.mcp = {}
         self._durability = None
+        self._delta = False           # 图里有 DeltaChannel 时不清旧检查点（见 prune）
+        self._tidied = False          # 启动后的那一次整库清理做过没有
 
     # ---------------- 检查点 ----------------
     def saver(self):
@@ -46,14 +56,88 @@ class Host:
                 from langgraph.checkpoint.sqlite import SqliteSaver
                 path = os.path.join(self.rt.cfg.home, "checkpoints.db")
                 self._conn = sqlite3.connect(path, check_same_thread=False)
+                # 版本 38：WAL 之外再加 synchronous=NORMAL（账本库 store.py 一直是这样配的，检查点库以前漏了）。
+                # LangGraph 每一步往这个库提交将近 20 次，默认的 FULL 每次提交都要等磁盘落盘：
+                # 在 Windows 构建机上量到每次 5.6 毫秒、一步 134 毫秒里 84% 花在这上面；改成 NORMAL 后一步 39 毫秒。
+                # 代价（sqlite.org/wal.html、pragma.html 的原话）：库不会坏；断电或系统崩溃时最后几次提交可能回退；
+                # 程序自己崩溃或被强行关掉不受影响。丢掉的那几步重启后会按账本补上（见 Runner.step）。
+                for pragma in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL"):
+                    try:
+                        self._conn.execute(pragma)
+                    except sqlite3.Error:
+                        pass
                 try:
-                    self._conn.execute("PRAGMA journal_mode=WAL")
+                    self._conn.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 预写日志用过以后收回到这么大
                 except sqlite3.Error:
                     pass
                 self._saver = SqliteSaver(self._conn)
                 if hasattr(self._saver, "setup"):
                     self._saver.setup()
             return self._saver
+
+    # ---------------- 旧检查点（版本 38） ----------------
+    def prune(self, sid=None):
+        """只留最新的一条检查点和它名下还没并进去的写入，更早的删掉。sid 不给就是所有任务。返回删了几条检查点。
+
+        LangGraph 每走一个节点就存一条检查点，每条都是整份对话状态；create_agent 的图一步要走八九个节点。
+        一个对话读了 38 份两万字的文件，检查点库就有 209 MB（352 条，最大一条 1 MB）——按步数的平方涨，
+        用上几天就是几个 GB，越用越慢。程序只从最新的一条接着做，从不回看更早的（没有用 get_state_history）。
+        LangGraph 的文档（Persistence → Checkpoints growing unboundedly）给的办法就是定期清、只留最新：
+        BaseCheckpointSaver.prune(strategy="keep_latest")；SqliteSaver 还没有实现它，这里按同样的规则做。
+        - 每个命名空间各留最新的一条（检查点编号按时间递增，SqliteSaver 自己取"最新"也是按编号倒序）；
+        - 写入（writes）只删比最新检查点更早的：最新那条名下的待写入是"接着做"要用的，一条不动；
+        - 图里用了 DeltaChannel（只存增量、靠回溯祖先还原）时不清——删掉祖先会让状态还原成空的；
+        - 清不成（库被占用等）不影响任务，下一步、下一次启动再清。"""
+        if self._delta:
+            return 0
+        newest = ("(SELECT MAX(c.checkpoint_id) FROM checkpoints c WHERE c.thread_id = %s.thread_id "
+                  "AND c.checkpoint_ns = %s.checkpoint_ns)")
+        where, args = ("thread_id = ? AND ", (str(sid),)) if sid is not None else ("", ())
+        try:
+            with self.saver().cursor() as cur:
+                cur.execute("DELETE FROM writes WHERE " + where + "checkpoint_id < " + newest % ("writes", "writes"), args)
+                cur.execute("DELETE FROM checkpoints WHERE " + where + "checkpoint_id < "
+                            + newest % ("checkpoints", "checkpoints"), args)
+                return max(0, cur.rowcount)
+        except Exception:
+            return 0
+
+    def tidy(self, shrink_over=SHRINK_OVER):
+        """启动以后做一次：清掉所有任务的旧检查点；空出来的地方超过 shrink_over 字节，就把库文件收小（VACUUM）。
+        以前的版本留下的库可能已经有几个 GB，只删行不收文件的话磁盘还是占着。返回 (删了几条, 收小前字节, 收小后字节)。"""
+        path = os.path.join(self.rt.cfg.home, "checkpoints.db")
+        if self._delta or not os.path.isfile(path):
+            return 0, 0, 0
+        removed = 0
+        try:
+            with self.saver().cursor() as cur:
+                threads = [row[0] for row in cur.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()]
+        except Exception:
+            threads = []
+        for thread in threads:
+            # 一个任务一个任务地清，每清完一个就放开库：这时候有任务在跑，它存检查点不用等整库清完
+            removed += self.prune(thread)
+        before = _db_bytes(path)
+        try:
+            saver = self.saver()
+            with saver.lock:
+                page = saver.conn.execute("PRAGMA page_size").fetchone()[0]
+                free = saver.conn.execute("PRAGMA freelist_count").fetchone()[0]
+                if page * free > shrink_over:
+                    saver.conn.commit()
+                    saver.conn.execute("VACUUM")
+                saver.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        return removed, before, _db_bytes(path)
+
+    def tidy_once(self):
+        """第一次有任务跑起来之前，在后台线程里做一次 tidy（不拖慢启动；失败了不影响任务）。"""
+        with self.lock:
+            if self._tidied:
+                return
+            self._tidied = True
+        threading.Thread(target=self.tidy, name="checkpoint-tidy", daemon=True).start()
 
     def close(self):
         with self.lock:
@@ -114,9 +198,17 @@ class Host:
     def build_graph(self, kernel, checkpointer):
         from langchain.agents import create_agent
         main, fallbacks, summary = models.build(self.rt, kernel)
-        return create_agent(model=main, tools=lgtools.to_langchain(kernel), system_prompt=kernel.system,
-                            middleware=middleware.build(kernel, main, fallbacks, summary),
-                            state_schema=LedgerState, checkpointer=checkpointer, name="sub_agent" if kernel.sub else "agent")
+        graph = create_agent(model=main, tools=lgtools.to_langchain(kernel), system_prompt=kernel.system,
+                             middleware=middleware.build(kernel, main, fallbacks, summary),
+                             state_schema=LedgerState, checkpointer=checkpointer, name="sub_agent" if kernel.sub else "agent")
+        try:
+            if any(type(channel).__name__ == "DeltaChannel" for channel in (getattr(graph, "channels", None) or {}).values()):
+                self._delta = True
+        except Exception:
+            self._delta = True          # 看不出来就当有：宁可不清
+        if checkpointer is not None:
+            self.tidy_once()
+        return graph
 
     def invoke_kwargs(self, graph):
         """durability="sync"：每一步的检查点写完再往下走（LangGraph 1.x 的参数；没有就不传）。"""
@@ -131,10 +223,16 @@ class Host:
         """图的一段执行抵达框架的递归保护线，只有继续取得进展才从同步检查点换段。"""
         from langgraph.errors import GraphRecursionError
         from ..persistent import progressed
+        thread = ((cfg or {}).get("configurable") or {}).get("thread_id")
         while True:
             before = kernel.store.last_seq()
             try:
-                return graph.invoke(inp, cfg, **self.invoke_kwargs(graph))
+                try:
+                    return graph.invoke(inp, cfg, **self.invoke_kwargs(graph))
+                finally:
+                    # 这一段跑完（做完、停下、等批准、出错都算）：只留最新的一条检查点。跑的过程中每问一次模型也清一次（kernel）
+                    if thread:
+                        self.prune(thread)
             except GraphRecursionError:
                 # 员工指定的模型 / 工具硬上限不能通过重置 run_limit 绕过。
                 if (kernel.budget("sub_agent_steps" if kernel.sub else "max_steps")

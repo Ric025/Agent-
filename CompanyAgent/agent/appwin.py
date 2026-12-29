@@ -190,10 +190,19 @@ def find_browser():
     return None, None
 
 
+# 版本 38：这个窗口只用来显示本机的界面（127.0.0.1），浏览器自己的后台联网一律关掉。
+# 不加这几项时，Edge / Chrome 用一份新的资料目录启动后会照常去连厂商的服务器（查组件更新、同步、登录状态、上报统计）——
+# 在云端用 Chromium 实测：不加，25 秒内就去连 redirector.gvt1.com（谷歌的组件更新）；加上以后 40 秒内一次外连都没有。
+# 这些连接不带任何资料，但公司的网络审计会看到"这个程序在往外面连"。只影响这个窗口自己的资料目录，不动用户平时用的浏览器。
+# 这几个开关都是 Playwright、Puppeteer 启动 Chromium 时默认带的，Edge 和 Chrome 都认。
+QUIET_ARGS = ("--disable-background-networking", "--disable-component-update", "--disable-sync",
+              "--disable-domain-reliability", "--no-pings", "--disable-default-apps", "--metrics-recording-only")
+
+
 def window_args(exe, url, home, size=WINDOW_SIZE):
     # --disable-features=Translate：系统语言不是中文的电脑上，浏览器每次都会弹"要不要翻译这个页面"
     return [exe, "--app=" + url, "--user-data-dir=" + profile_dir(home), "--no-first-run", "--no-default-browser-check",
-            "--disable-features=Translate", "--window-size=%d,%d" % size]
+            "--disable-features=Translate", "--window-size=%d,%d" % size, *QUIET_ARGS]
 
 
 def open_window(home, url, finder=find_browser, popen=subprocess.Popen):

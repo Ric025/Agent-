@@ -664,7 +664,13 @@ class WorkspaceUI(ApiCase):
         count = area.get_by_role("textbox", name="每次最多图片")
         policy = area.get_by_role("combobox", name="上下文来源")
         expect(policy).to_have_value("catalog")          # 版本 37：默认"服务没报时按模型名认"
+        # 版本 38：这几项收在"更多设置"里。这条服务手填过上下文大小和看图，所以默认展开，标题上写着改了几项
+        more = area.locator("details.ep-adv").first
+        tag = more.locator(".ep-adv-tag")
+        expect(more).to_have_attribute("open", "")
+        expect(tag).to_have_text("已改 2 项")
         count.fill("2")
+        expect(tag).to_have_text("已改 3 项")
         weight = area.get_by_role("textbox", name="每张图预留")
         mode = area.get_by_role("combobox", name="思考参数")
         weight.fill("1500")
@@ -674,6 +680,8 @@ class WorkspaceUI(ApiCase):
         with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
             save.click()
         page.reload()
+        expect(more).to_have_attribute("open", "")
+        expect(tag).to_have_text("已改 6 项")
         expect(policy).to_have_value("service")
         self.assertIs(self.e.cfg.get("endpoints")[0]["context_from_name"], False)
         expect(count).to_have_value("2")
@@ -683,6 +691,7 @@ class WorkspaceUI(ApiCase):
         with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
             save.click()
         page.reload()
+        expect(tag).to_have_text("已改 1 项")             # 换了模型：给原来那个模型填的数跟着清掉，"上下文来源"是这台服务的，留着
         expect(count).to_have_value("")
         expect(weight).to_have_value("")
         expect(mode).to_have_value("auto")
@@ -693,6 +702,39 @@ class WorkspaceUI(ApiCase):
         self.assertNotIn("context_window", endpoint)
         page.locator("#new-task").click()
         expect(page.locator("#home-model")).to_contain_text("next-model")
+        self.assertEqual(self.errors, [])
+
+    def test_untouched_model_card_keeps_the_rarely_used_settings_folded(self):
+        """版本 38：模型卡片上平时不用动的 7 项默认收起，点"更多设置"才展开；收起时照样保存，不丢东西。"""
+        from fake_openai import FakeOpenAI
+        fake = FakeOpenAI("合成服务", model="on-site", vision=True)
+        self.addCleanup(fake.close)
+        self.e.cfg.update({"endpoints": [fake.endpoint()]})
+        page, expect = self.page, self.expect
+        page.goto(self.srv.url() + "#/settings/model")
+        area = page.locator("#settings-model")
+        more = area.locator("details.ep-adv").first
+        size = area.get_by_role("textbox", name="上下文大小")
+        expect(more.locator("summary")).to_contain_text("更多设置")
+        expect(more).not_to_have_attribute("open", "")
+        expect(size).to_be_hidden()
+        expect(more.locator(".ep-adv-tag")).to_be_hidden()
+        expect(area.locator(".ep-facts").first).to_be_visible()          # 现在按多大算、能不能看图，这一行一直在
+        save = area.get_by_role("button", name="保存", exact=True).first
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
+            save.click()
+        endpoint = self.e.cfg.get("endpoints")[0]
+        for key in ("context_window", "max_output", "max_images", "image_tokens", "thinking_request", "context_from_name"):
+            self.assertNotIn(key, endpoint)
+        more.locator("summary").click()
+        expect(size).to_be_visible()
+        size.fill("65536")
+        expect(more.locator(".ep-adv-tag")).to_have_text("已改 1 项")
+        more.locator("summary").click()                                  # 收起来再保存：填的数照样存下
+        expect(size).to_be_hidden()
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
+            save.click()
+        self.assertEqual(self.e.cfg.get("endpoints")[0]["context_window"], 65536)
         self.assertEqual(self.errors, [])
 
     def test_trace_selects_one_turn_and_never_submits_or_reads_documents(self):

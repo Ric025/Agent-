@@ -157,22 +157,41 @@ class Contract(Case):
         self.assertFalse(result["retryable"])
         self.assertEqual(len(e.rt.store.q("SELECT id FROM artifacts")), 1)
 
-    def test_large_non_attachment_spill_is_private_and_complete(self):
+    def test_large_workspace_read_continues_by_offset_without_a_spill(self):
+        """版本 38：读工作区里的文件，截短后带着续读位置沿用原路径，不往 .agent/scratch 另存一份（以前只有附件这样）。"""
         import os
-        from pathlib import Path
         e = self.make(("read_file", {"path": "长.txt", "max_chars": 20000}), budgets={"tool_result_chars": 1000})
         raw = "九月份交接单\n" * 1200
         e.write("长.txt", raw)
+        result, = self.run_check(e)
+        self.assertTrue(result["ok"] and result["truncated"])
+        self.assertLessEqual(len(result["content"]), 1000)
+        data = json.loads(result["content"])
+        self.assertIn("本批已截断", data["notice"])
+        self.assertNotIn("scratch", data["notice"])
+        self.assertGreater(data["next_offset"], 100)
+        self.assertEqual(data["text"], raw[:data["next_offset"]])            # 给出去的字和续读位置对得上，接着读不丢不重
+        self.assertFalse(os.path.exists(os.path.join(e.root, ".agent", "scratch")))
+
+    def test_large_result_without_offsets_spill_is_private_and_complete(self):
+        """没有续读位置的结果（搜索）截短时，完整的那份存在只有自己能读的暂存目录里。"""
+        import os
+        from pathlib import Path
+        e = self.make(("search_files", {"query": "交接单"}), budgets={"tool_result_chars": 1000})
+        for i in range(40):
+            e.write("交接%02d.txt" % i, "九月份交接单第 %d 份：库存、在途、应收逐项核对无误。\n" % i)
         old = os.umask(0o022)
         try:
             result, = self.run_check(e)
         finally:
             os.umask(old)
         self.assertTrue(result["ok"] and result["truncated"])
-        rel = json.loads(result["content"])["notice"].split("完整内容在 ")[1].split("，")[0]
+        rel = result["content"].split("完整内容在 ")[1].split("，")[0]
         full = Path(e.root) / rel
         self.assertTrue(rel.startswith(".agent/scratch/"))
-        self.assertEqual(json.loads(e.read(rel))["text"], raw)
+        saved = json.loads(e.read(rel))
+        self.assertGreaterEqual(len(saved["content_matches"]), 20)
+        self.assertGreater(len(e.read(rel)), 1000)
         if os.name == "posix":
             self.assertEqual(full.stat().st_mode & 0o077, 0)
             self.assertEqual(full.parent.stat().st_mode & 0o077, 0)

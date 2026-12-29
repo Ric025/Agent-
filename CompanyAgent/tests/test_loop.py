@@ -1,6 +1,6 @@
 """执行循环：正常路径、批准、中途改要求、提问、预算、提示注入（第 10 节 4、5、6、8、9、16）。"""
 from __future__ import annotations
-import os, time, unittest
+import os, time, unittest, json
 from helpers import Case, wait_until
 from agent.loop import VOID_TEXT, DENIED_TEXT
 
@@ -43,17 +43,28 @@ class NormalPath(Case):
 
     def test_parallel_calls_and_long_result(self):
         e = self.env([tc(("write_file", {"path": "x.txt", "content": "甲" * 9000}), ("read_file", {"path": "x.txt", "max_chars": 20000})),
-                      {"content": "好"}], budgets={"tool_result_chars": 1000})
+                      tc(("search_files", {"query": "违约金"})), {"content": "好"}], budgets={"tool_result_chars": 1000})
+        for i in range(30):
+            e.write("合同%02d.txt" % i, "第 %d 份合同。违约金按日万分之五计，自逾期之日起算，直至付清为止。\n" % i)
         sid = e.start("并行")
         e.rt.wait_idle(sid, 5)
         self.assertEqual(e.status(sid), "done")
         res = e.results(sid)
-        self.assertEqual(len(res), 2)
+        self.assertEqual([r["tool"] for r in res], ["write_file", "read_file", "search_files"])      # 按模型给出的顺序执行
+        self.assertTrue(res[1]["ok"], res[1])
         self.assertTrue(res[1]["truncated"])
-        self.assertIn("结果过长已截断", res[1]["content"])
-        path = res[1]["content"].split("完整内容在 ")[1].split("，")[0]
+        # 版本 38：读文件截短后带着续读位置，沿用原路径接着读，不往 .agent/scratch 另存一份
+        read = json.loads(res[1]["content"])
+        self.assertLessEqual(len(res[1]["content"]), 1000)
+        self.assertIn("本批已截断", read["notice"])
+        self.assertEqual(read["text"], "甲" * read["next_offset"])
+        self.assertNotIn(".agent/scratch", res[1]["content"])
+        # 搜索这类没有续读位置的结果，照旧另存一份完整的
+        self.assertIn("结果过长已截断", res[2]["content"])
+        path = res[2]["content"].split("完整内容在 ")[1].split("，")[0]
         self.assertTrue(path.startswith(".agent/scratch/"))
-        self.assertGreater(len(e.read(path)), 9000)
+        self.assertIn("合同29.txt", e.read(path))
+        self.assertEqual(os.listdir(os.path.join(e.root, ".agent", "scratch", "result-" + sid)), [os.path.basename(path)])
         tools = [m for m in e.mock.calls[1] if m["role"] == "tool"]
         self.assertEqual(len(tools), 2)
 

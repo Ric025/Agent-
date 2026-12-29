@@ -3391,6 +3391,15 @@ body.has-bg .sidebar { background: color-mix(in srgb, var(--bg-side) 84%, transp
 .ep-facts { grid-column: 1 / -1; margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); background: var(--surface-2); font-size: var(--fs-13); color: var(--text-2); font-variant-numeric: tabular-nums; }
 .ep-facts:empty { display: none; }
 .ep-sizes { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 var(--sp-3); }
+/* 版本 38：模型卡片上平时不用动的 7 项收在这里 */
+.ep-adv { grid-column: 1 / -1; margin: 0 0 var(--sp-2); }
+.ep-adv > summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding: var(--sp-1) 0; list-style: none; cursor: pointer; font-size: var(--fs-13); color: var(--text); }
+.ep-adv > summary::-webkit-details-marker { display: none; }
+.ep-adv > summary::before { content: ""; width: 6px; height: 6px; margin: 0 2px 0 1px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(-45deg); transition: transform .12s ease; }
+.ep-adv[open] > summary::before { transform: rotate(45deg) translate(-1px, -1px); }
+.ep-adv[open] > summary { margin-bottom: var(--sp-2); }
+.ep-adv-tag[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .ep-adv > summary::before { transition: none; } }
 .ep-sizes select { width: 100%; }
 .ep-sizes .field { min-width: 0; }
 @media (min-width: 641px) { .ep-sizes .field:last-child { grid-column: 1 / -1; } }

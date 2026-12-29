@@ -877,7 +877,9 @@ class Batch(OcrCase):
         d = json.loads(r["content"])
         self.assertEqual(d["text"], src[:d["next_offset"]])
         self.assertGreater(len(d["text"]), 100)
-        self.assertIn("结果过长已截断", r["content"])
+        # 版本 38：工作区里的文件和上传的附件一样，截短后沿用原路径续读，不另存副本
+        self.assertIn("本批已截断", d["notice"])
+        self.assertFalse(os.path.isdir(os.path.join(e.root, ".agent", "scratch")))
 
     def test_json_with_backslashes_and_newlines(self):
         self.check_escaped(self.env)

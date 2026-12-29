@@ -131,7 +131,7 @@ class PptxTemplate(OfficeCase):
         self.assertEqual(s1.notes_slide.notes_text_frame.text, "先讲结论")
         # 要点多：交给 PowerPoint 缩小文字（normAutofit），不改字号
         body2 = [ph for ph in s2.placeholders if int(ph.placeholder_format.type) == 7][0]
-        self.assertEqual(len(body2.text_frame.paragraphs), 8)
+        self.assertEqual(len(body2.text_frame.paragraphs), 10)       # 版本 38：给了 10 条就放 10 条（以前超过 8 条的悄悄丢掉）
         self.assertIn("normAutofit", body2.text_frame._txBody.bodyPr.xml)
         self.assertIn("fontScale", body2.text_frame._txBody.bodyPr.xml)
         # 母版背景还在；旧页、旧备注、节都去掉了，没有孤儿部件

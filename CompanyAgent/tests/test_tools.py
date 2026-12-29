@@ -271,6 +271,64 @@ class Office(ToolCase):
         runs = doc.tables[0].cell(1, 1).paragraphs[0].runs
         self.assertEqual([run.text for run in runs if run.italic], ["已核对"])
 
+    def test_docx_italic_next_to_chinese_and_formulas_untouched(self):
+        """版本 38：强调的词后面紧跟汉字也认成斜体（以前星号原样留在 Word 里）；算式里的乘号一个都不能少。"""
+        import docx
+        md = ("海外逾期应收由专项小组负责，*10 月底前*给出回款计划。\n"
+              "金额=数量*单价*折扣，含税价=单价*数量*(1+税率)，面积=长*宽*高。\n"
+              "其中*重点客户*贡献最大；=A1*B1*C1；2*3*4；*.xlsx 和 *.docx")
+        self.run_tool("write_docx", path="星号.docx", markdown=md)
+        doc = docx.Document(self.p("星号.docx"))
+        first, formulas, rest = doc.paragraphs[:3]
+        self.assertEqual(first.text, "海外逾期应收由专项小组负责，10 月底前给出回款计划。")
+        self.assertEqual([run.text for run in first.runs if run.italic], ["10 月底前"])
+        self.assertEqual(formulas.text, md.splitlines()[1])                    # 乘号原样
+        self.assertFalse([run for run in formulas.runs if run.italic])
+        self.assertEqual(rest.text, md.splitlines()[2])                        # 前面紧挨着汉字的分不清是强调还是乘号：不动
+        self.assertFalse([run for run in rest.runs if run.italic])
+
+    def test_docx_table_columns_follow_content_and_numbers_align_right(self):
+        """版本 38：表格列宽按内容分（以前每列一样宽，长的备注挤成几行、数字列空着），整列是数字的靠右。"""
+        import docx
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        md = ("|大区|收入（万元）|同比|回款率|备注|\n|---|---|---|---|---|\n"
+              "|华东大区|18,460|+18.2%|92%|两个大客户提前续约|\n"
+              "|海外事业部|2,610|-3.5%|64%|两笔应收逾期超过 90 天|\n"
+              "|西南大区|4,950|+9.3%|81%||\n")
+        self.run_tool("write_docx", path="表.docx", markdown=md)
+        doc = docx.Document(self.p("表.docx"))
+        table = doc.tables[0]
+        widths = [c.width for c in table.rows[0].cells]
+        section = doc.sections[-1]
+        usable = section.page_width - section.left_margin - section.right_margin
+        self.assertLessEqual(sum(widths), usable)
+        self.assertGreater(sum(widths), usable * 0.98)                       # 占满版心
+        self.assertGreater(widths[4], widths[2] * 2)                         # 备注比"同比"宽得多
+        self.assertGreater(widths[2], 73152 * 6 + 150000)                    # "+18.2%" 6 个字符放得下，不折行
+        for row in table.rows:
+            self.assertEqual([c.width for c in row.cells], widths)           # 每一行的格子宽度一致
+        align = [[c.paragraphs[0].alignment for c in row.cells] for row in table.rows]
+        for row in align:
+            self.assertEqual(row[1:4], [WD_ALIGN_PARAGRAPH.RIGHT] * 3)       # 数字、百分比靠右（表头跟着靠右）
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[4])
+        self.assertEqual(table.cell(1, 1).text, "18,460")
+
+    def test_docx_wide_table_keeps_short_columns_on_one_line(self):
+        """放不下的时候：短的列按不折行的宽度给，折行留给长文字那一列。"""
+        import docx
+        long = "这一条说明很长，" * 12
+        md = "|编号|状态|说明|另一段说明|\n|---|---|---|---|\n" + "".join("|A%03d|已完成|%s|%s|\n" % (i, long, long) for i in range(3))
+        self.run_tool("write_docx", path="宽表.docx", markdown=md)
+        doc = docx.Document(self.p("宽表.docx"))
+        widths = [c.width for c in doc.tables[0].rows[0].cells]
+        section = doc.sections[-1]
+        self.assertLessEqual(sum(widths), section.page_width - section.left_margin - section.right_margin)
+        self.assertGreaterEqual(widths[0], 73152 * 4 + 201168)               # "A000" 不折行
+        self.assertGreaterEqual(widths[1], 73152 * 6 + 201168)               # "已完成" 不折行
+        self.assertAlmostEqual(widths[2], widths[3], delta=2)                # 两列长文字平分剩下的
+        self.assertGreater(widths[2], widths[1] * 2)
+
     def test_docx_lists_do_not_number_across_headings_or_tables(self):
         import docx
         md = ("# 简报\n## 风险\n1. **甲**\n2. 乙\n## 建议\n1. 丙\n\n2. 丁\n"

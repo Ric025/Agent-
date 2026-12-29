@@ -44,7 +44,8 @@ class CheckpointDeletion(Case):
         with closing(sqlite3.connect(os.path.join(e.home, "checkpoints.db"))) as db:
             for table in ("checkpoints", "writes"):
                 ids = {row[0] for row in db.execute("SELECT DISTINCT thread_id FROM " + table)}
-                self.assertEqual(ids, {other}, table)
+                # 版本 38：做完的任务只留最新一条检查点，它名下没有待写入，writes 里可以一条都没有
+                self.assertEqual(ids, {other} if table == "checkpoints" else ids & {other}, table)
 
     def test_delete_restarted_tree(self):
         for kernel in ("langgraph", "builtin"):
@@ -59,7 +60,8 @@ class CheckpointDeletion(Case):
         e, targets, other = self.populated()
         e.restart()
         with closing(sqlite3.connect(os.path.join(e.home, "checkpoints.db"))) as db:
-            db.execute("CREATE TRIGGER stop_cleanup BEFORE DELETE ON writes "
+            # 触发器挂在 checkpoints 上：版本 38 起做完的任务只留最新一条检查点，writes 里已经没有它的行可删了
+            db.execute("CREATE TRIGGER stop_cleanup BEFORE DELETE ON checkpoints "
                        "BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable'); END")
             db.commit()
             with self.assertRaisesRegex(sqlite3.DatabaseError, "checkpoint unavailable"):

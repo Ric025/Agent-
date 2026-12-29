@@ -631,6 +631,11 @@ class TaskKernel:
     def model_call(self, request, handler):
         """wrap_model_call（最外层）：检查标志 → 补记账 → 问模型（可打断）→ 校正回复 → 写 assistant_message。"""
         self.check_flags(model=True)
+        # 版本 38：每问一次模型，顺手把这个任务更早的检查点清掉，只留最新一条（agent/lg/host.py 的 prune）。
+        # 不清的话一步存八九条整份状态，长任务跑着跑着检查点库就是几个 GB。
+        host = getattr(self.rt, "lg", None)
+        if host is not None:
+            host.prune(self.sid)
         self.sync_results(request.messages)
         if self.guard_stop:
             from .. import toolsets
