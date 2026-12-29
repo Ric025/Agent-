@@ -1,4 +1,4 @@
-# 临时分支用：在 Windows 上把主线构建的两步原样走一遍（做安装包并装一遍、跑全部测试），但不发布。主线上没有这个文件。
+# 临时分支用：只查一件事——Windows 上路径超过 260 个字符时程序的表现。主线上没有这个文件。
 name: probe
 on:
   push:
@@ -6,41 +6,12 @@ on:
 permissions:
   contents: read
 jobs:
-  package:
-    name: 做安装包，在 Windows 上装一遍（不发布）
+  longpath:
+    name: 路径超过 260 个字符
     runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: CompanyAgent
-    env:
-      APP_NAME: CompanyAgent
-      PYTHONUTF8: '1'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: 做安装包
-        run: python setup\windows\build.py --name "$env:APP_NAME"
-      - name: 装、点图标、聊一句、升级、卸载
-        run: |
-          python -m pip install --disable-pip-version-check -q pillow
-          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME" --embed-screens
-      - name: 安装包的大小和校验
-        run: |
-          Get-ChildItem dist\*.exe | ForEach-Object { "{0}  {1} 字节" -f $_.Name, $_.Length }
-          Get-Content dist\SHA256.txt
-  tests:
-    name: 在 Windows 上跑全部测试
-    runs-on: windows-latest
-    timeout-minutes: 90
-    defaults:
-      run:
-        working-directory: CompanyAgent
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
-      CA_TEST_SLOW: '3'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -49,14 +20,11 @@ jobs:
           cache: pip
           cache-dependency-path: CompanyAgent/setup/requirements-*.txt
       - name: 装依赖
-        run: |
-          python -m pip install --disable-pip-version-check -q -r requirements.txt
-          python -m pip install --disable-pip-version-check -q xlrd pypdfium2
-          python -m playwright install chromium
-      - name: 后端测试
-        run: python tests\run_all.py --jobs 2 --skip panel_drag --details 150
-      - name: 界面测试
-        if: always()
-        run: |
-          node tests/ui_test.mjs
-          node tests/theme_test.mjs
+        working-directory: CompanyAgent
+        run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: 构建机原来的设置
+        run: python probe\long_path.py
+      - name: 关掉系统的长路径开关（公司电脑的默认状态）
+        run: reg add "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 0 /f
+      - name: 长路径开关关着的时候
+        run: python probe\long_path.py
