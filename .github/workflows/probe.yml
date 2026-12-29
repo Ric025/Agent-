@@ -1,4 +1,4 @@
-# 临时分支用：版本 38 后半新加的测试先在 Windows 上单独跑一遍；再在关掉系统长路径开关的情况下看提示。主线上没有这个文件。
+# 临时分支用：在 Windows 上把主线构建的两步原样走一遍（做安装包并装一遍、跑全部测试），但不发布。主线上没有这个文件。
 name: probe
 on:
   push:
@@ -6,10 +6,35 @@ on:
 permissions:
   contents: read
 jobs:
-  quick:
-    name: 新加的测试
+  package:
+    name: 做安装包，在 Windows 上装一遍（不发布）
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: CompanyAgent
+    env:
+      APP_NAME: CompanyAgent
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 做安装包
+        run: python setup\windows\build.py --name "$env:APP_NAME"
+      - name: 装、点图标、聊一句、升级、卸载
+        run: |
+          python -m pip install --disable-pip-version-check -q pillow
+          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME" --embed-screens
+      - name: 安装包的大小和校验
+        run: |
+          Get-ChildItem dist\*.exe | ForEach-Object { "{0}  {1} 字节" -f $_.Name, $_.Length }
+          Get-Content dist\SHA256.txt
+  tests:
+    name: 在 Windows 上跑全部测试
+    runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: CompanyAgent
@@ -27,11 +52,14 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -q -r requirements.txt
           python -m pip install --disable-pip-version-check -q xlrd pypdfium2
-      - name: 新加和改过的测试
-        working-directory: CompanyAgent/tests
-        env:
-          PYTHONPATH: ..
-        run: python -m unittest -v test_bundles test_doc_details test_upstream_errors test_long_paths test_doctext test_composer_workflows test_site test_kb test_toolsets test_auto_delegation test_reading test_tool_contract
+          python -m playwright install chromium
+      - name: 后端测试
+        run: python tests\run_all.py --jobs 2 --skip panel_drag --details 150
+      - name: 界面测试
+        if: always()
+        run: |
+          node tests/ui_test.mjs
+          node tests/theme_test.mjs
   longpath:
     name: 路径超过 260 个字符
     runs-on: windows-latest
