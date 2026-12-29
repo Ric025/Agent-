@@ -358,7 +358,8 @@ class OpenAIClient:
         body = {"model": ep["model"], "stream": True, "stream_options": {"include_usage": True},
                 "temperature": mc.get("temperature", 0.3) if temperature is None else temperature,
                 "max_tokens": max_tokens or self._max_output(ep)}
-        if ep.get("kind", "vllm") == "vllm" and mc.get("thinking") is not None:
+        from . import modelprotocol
+        if mc.get("thinking") is not None and modelprotocol.template_switch(ep, self.cfg):
             body["chat_template_kwargs"] = {"enable_thinking": bool(mc.get("thinking"))}
         if tools and use_json:
             body["messages"] = to_json_mode(messages, tools)

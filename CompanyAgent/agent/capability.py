@@ -1068,9 +1068,9 @@ def _chat(ep, cfg, messages, tools=None, tool_choice=None, max_tokens=200, timeo
         body["tools"] = tools
         if tool_choice:
             body["tool_choice"] = tool_choice
-    if ep.get("kind", "vllm") == "vllm" and cfg.get("model", "thinking") is not None:
-        body["chat_template_kwargs"] = {"enable_thinking": bool(cfg.get("model", "thinking"))}
     from . import egress, modelprotocol
+    if cfg.get("model", "thinking") is not None and modelprotocol.template_switch(ep, cfg):
+        body["chat_template_kwargs"] = {"enable_thinking": bool(cfg.get("model", "thinking"))}
     from .llm import LLMError
     # 独立的设置页试连可以指向尚未保存的新模型。现有端点的后台探测在目标撤销后不得重试。
     registered = egress.current_endpoint(ep, cfg)

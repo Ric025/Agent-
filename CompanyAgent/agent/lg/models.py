@@ -276,7 +276,7 @@ def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None, full=None,
         kw["stream_usage"] = True
     if for_summary:
         kw["max_tokens"] = min(kw["max_tokens"], context.SUMMARY_OUTPUT)
-    if ep.get("kind", "vllm") == "vllm" and mc.get("thinking") is not None:
+    if mc.get("thinking") is not None and modelprotocol.template_switch(ep, cfg):
         # vLLM 的私有参数必须放 extra_body（官方文档的警告：不要放 model_kwargs）
         kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": bool(mc.get("thinking"))}}
     # 重试由中间件在 handler 内发起，摘要、回顾也各有客户端。发包时仍要重验当前授权。

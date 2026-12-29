@@ -691,8 +691,10 @@ def _read_content(p, ctx, raw, kind, nums, offset, max_chars):
             out["ocr_pages"] = doc.scanned
     if getattr(doc, "limited_sheets", None):
         out["limited_sheets"] = doc.limited_sheets
-        doc.notes.append("这些工作表只返回了前 %d 行。按表使用 excel_read 分批核对全表，"
-                         "如果格式不支持请明确说明缺失。" % doctext.SHEET_MAX_ROWS)
+        # 版本 38：先说 excel_query。以前只说"用 excel_read 分批核对全表"——两万行的表按一次最多 200 行读要一百轮，
+        # 而"按大区汇总"这类问题 excel_query 在整张表上一次就算出来。
+        doc.notes.append("这些工作表只返回了前 %d 行。要汇总、筛选、排序、计数，用 excel_query 在整张表上算，不用把行读进来；"
+                         "要逐行核对再用 excel_read 分批。如果格式不支持请明确说明缺失。" % doctext.SHEET_MAX_ROWS)
     if doc.kind in ("docx", "pptx") and doc.pictures and sees:
         out["pictures"] = len(doc.pictures)
     notes = list(doc.notes)

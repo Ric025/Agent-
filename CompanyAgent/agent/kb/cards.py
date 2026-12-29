@@ -573,7 +573,8 @@ class Writer:
                 continue
             body = {"model": ep.get("model"), "messages": messages, "max_tokens": OUTPUT_TOKENS, "temperature": 0.2,
                     "stream": False}
-            if ep.get("kind", "vllm") == "vllm":
+            from .. import modelprotocol
+            if modelprotocol.template_switch(ep, cfg):
                 body["chat_template_kwargs"] = {"enable_thinking": False}
             box = {}
 

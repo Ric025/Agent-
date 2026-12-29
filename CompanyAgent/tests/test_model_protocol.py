@@ -251,6 +251,61 @@ class GatewayOptions(unittest.TestCase):
         proxy = dict(api, base_url="https://api.deepseek.com.example.org")
         self.assertEqual(modelprotocol.Options(env.cfg, proxy).prepare(body), body)
 
+    def test_template_switch_goes_to_every_inside_endpoint_and_no_outside_cloud(self):
+        """版本 38：思考开关不只发给“自己部署的”。公司内网的地址，添加时选了“其他（OpenAI 兼容接口）”也发——
+        vLLM 上的 DeepSeek V4.1、Qwen3 不发开关时思考是开着的。公司外面的云服务不发。"""
+        switch = modelprotocol.template_switch
+        self.assertTrue(switch({"base_url": "http://10.0.0.8:8000/v1", "model": "m"}))                       # 没写种类：按自己部署的
+        self.assertTrue(switch({"base_url": "http://10.0.0.8:8000/v1", "model": "m", "kind": "openai"}))    # 内网 + 通用接口
+        self.assertTrue(switch({"base_url": "http://127.0.0.1:11434/v1", "model": "m", "kind": "openai"}))  # 本机的 Ollama：它会忽略
+        self.assertTrue(switch({"base_url": "http://gpu-server:8000/v1", "model": "m", "kind": "openai"}))  # 只有一个词的主机名
+        for outside in ("https://api.openai.com/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://api.deepseek.com/v1"):
+            self.assertFalse(switch({"base_url": outside, "model": "m", "kind": "openai", "internal": True}), outside)
+        self.assertTrue(switch({"base_url": "https://api.openai.com/v1", "model": "m", "kind": "vllm"}))     # 明确说了是自己部署的：照旧
+        self.assertFalse(switch(None))
+
+    def check_inside_openai_kind(self, kernel):
+        service = FakeOpenAI("公司网关", model="deepseek-v4.1-flash", vision=True, tools=True)
+        self.addCleanup(service.close)
+        with patch.object(capability.Capabilities, "start"):
+            env = RealEnv([service.endpoint(kind="openai")], kernel=kernel, model={"timeout": 5, "retries": 0, "tool_mode": "auto"})
+        self.addCleanup(env.close)
+        service.requests.clear()
+        sid = env.session()
+        env.say(sid, "你好")
+        self.assertEqual(env.rt.store.session(sid)["status"], "done")
+        chats = service.chats()
+        self.assertTrue(chats)
+        for body in chats:
+            self.assertEqual(body.get("chat_template_kwargs"), {"enable_thinking": False}, kernel)
+            self.assertNotIn("thinking", body)
+        # 网关不认这个参数：去掉重发，这一轮照样做完；之后不再带
+        refused = []
+        def strict(body):
+            if "chat_template_kwargs" in body:
+                refused.append(1)
+                return 422, "Unrecognized request argument supplied: chat_template_kwargs"
+            return 200, {"content": "收到"}
+        service.answer = strict
+        service.requests.clear()
+        env.cfg.__dict__.pop("_chat_preferences", None)
+        sid = env.session()
+        env.say(sid, "再来一次")
+        self.assertEqual(env.rt.store.session(sid)["status"], "done")
+        self.assertEqual(len(refused), 1)
+        self.assertNotIn("chat_template_kwargs", service.chats()[-1])
+        service.requests.clear()
+        env.say(env.session(), "第三次")
+        self.assertEqual(len(refused), 1)                                        # 记住了，不再试
+        self.assertTrue(all("chat_template_kwargs" not in body for body in service.chats()))
+
+    def test_builtin_sends_the_switch_to_an_inside_gateway_added_as_generic(self):
+        self.check_inside_openai_kind("builtin")
+
+    @unittest.skipUnless(HAS_LG, LG_SKIP)
+    def test_langgraph_sends_the_switch_to_an_inside_gateway_added_as_generic(self):
+        self.check_inside_openai_kind("langgraph")
+
     def test_unsupported_tool_choice_is_not_a_failed_tools_probe(self):
         self.assertFalse(modelprotocol.tools_unsupported(400, "tool_choice required is not supported"))
         self.assertFalse(modelprotocol.tools_unsupported(400, "tools[3].function.parameters: unsupported parameter"))

@@ -62,6 +62,24 @@ def _message(detail):
     return (str(param or "") + " " + str(error.get("message") or problems or "")).strip()
 
 
+def template_switch(ep, cfg=None):
+    """“思考参数”是自动时，这个端点带不带模型模板的思考开关（chat_template_kwargs.enable_thinking）。
+
+    自己部署的（kind=vllm）一直带。版本 38：地址在公司里面的也带，不管添加模型时选的是哪一种接口。
+    vLLM 上的 DeepSeek V4.1、Qwen3 这类模型，两个键都不发时思考是开着的（recipes.vllm.ai）；添加模型时选的是
+    “其他（OpenAI 兼容接口）”的话，以前不发这个开关——模型每一步都先想一段，“一次最多写”的额度还可能被思考用光，
+    程序又不回传思考内容。不认这个参数的网关会明确拒绝，Options.reject 去掉它重发并记住；Ollama、LM Studio 直接忽略。
+    公司外面的云服务不带：各家有各家的开关（DeepSeek 官方接口的在 Options 里处理）。"""
+    if not isinstance(ep, dict):
+        return False
+    if ep.get("kind", "vllm") == "vllm":
+        return True
+    try:
+        return bool(egress.endpoint_inside(ep, cfg))
+    except Exception:
+        return False
+
+
 def tools_unsupported(code, detail):
     if code not in (400, 422):
         return False

@@ -193,6 +193,8 @@ def find_browser():
 # 版本 38：这个窗口只用来显示本机的界面（127.0.0.1），浏览器自己的后台联网一律关掉。
 # 不加这几项时，Edge / Chrome 用一份新的资料目录启动后会照常去连厂商的服务器（查组件更新、同步、登录状态、上报统计）——
 # 在云端用 Chromium 实测：不加，25 秒内就去连 redirector.gvt1.com（谷歌的组件更新）；加上以后 40 秒内一次外连都没有。
+# Windows 构建机上用 Edge 各开 45 秒：不加连过 6–7 个外部地址，加上以后 3 个——剩下的是 Edge 内置服务连微软自己的服务器，
+# 命令行关不掉（又试过关扩展、侧栏、SmartScreen 等一批开关，没有减少），要靠 IT 的组策略。
 # 这些连接不带任何资料，但公司的网络审计会看到"这个程序在往外面连"。只影响这个窗口自己的资料目录，不动用户平时用的浏览器。
 # 这几个开关都是 Playwright、Puppeteer 启动 Chromium 时默认带的，Edge 和 Chrome 都认。
 QUIET_ARGS = ("--disable-background-networking", "--disable-component-update", "--disable-sync",

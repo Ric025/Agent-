@@ -47,6 +47,7 @@ class Host:
         self._durability = None
         self._delta = False           # 图里有 DeltaChannel 时不清旧检查点（见 prune）
         self._tidied = False          # 启动后的那一次整库清理做过没有
+        self._closed = False
 
     # ---------------- 检查点 ----------------
     def saver(self):
@@ -88,7 +89,7 @@ class Host:
         - 写入（writes）只删比最新检查点更早的：最新那条名下的待写入是"接着做"要用的，一条不动；
         - 图里用了 DeltaChannel（只存增量、靠回溯祖先还原）时不清——删掉祖先会让状态还原成空的；
         - 清不成（库被占用等）不影响任务，下一步、下一次启动再清。"""
-        if self._delta:
+        if self._delta or self._closed:
             return 0
         newest = ("(SELECT MAX(c.checkpoint_id) FROM checkpoints c WHERE c.thread_id = %s.thread_id "
                   "AND c.checkpoint_ns = %s.checkpoint_ns)")
@@ -106,7 +107,7 @@ class Host:
         """启动以后做一次：清掉所有任务的旧检查点；空出来的地方超过 shrink_over 字节，就把库文件收小（VACUUM）。
         以前的版本留下的库可能已经有几个 GB，只删行不收文件的话磁盘还是占着。返回 (删了几条, 收小前字节, 收小后字节)。"""
         path = os.path.join(self.rt.cfg.home, "checkpoints.db")
-        if self._delta or not os.path.isfile(path):
+        if self._delta or self._closed or not os.path.isfile(path):
             return 0, 0, 0
         removed = 0
         try:
@@ -119,7 +120,10 @@ class Host:
             removed += self.prune(thread)
         before = _db_bytes(path)
         try:
-            saver = self.saver()
+            with self.lock:
+                saver = None if self._closed else self._saver
+            if saver is None:
+                return removed, before, before
             with saver.lock:
                 page = saver.conn.execute("PRAGMA page_size").fetchone()[0]
                 free = saver.conn.execute("PRAGMA freelist_count").fetchone()[0]
@@ -141,6 +145,7 @@ class Host:
 
     def close(self):
         with self.lock:
+            self._closed = True           # 后台清理线程看到它就收手，不在退出以后重新把库打开
             if self._conn is not None:
                 try:
                     self._conn.close()
