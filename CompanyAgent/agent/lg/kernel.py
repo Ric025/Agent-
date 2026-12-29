@@ -8,7 +8,7 @@ LangGraph 负责流程（问模型 → 批准 → 执行工具 → 再问模型�
 
 账本（events/actions 表）是界面和审计的事实来源；LangGraph 检查点里的消息是给模型看的上下文。两边由这里保持一致。"""
 from __future__ import annotations
-import contextvars, json, threading, time, traceback
+import contextvars, json, re, threading, time, traceback
 
 from langchain.agents.middleware import ModelResponse
 
@@ -67,9 +67,21 @@ def describe_model_error(e):
         return "模型服务限制了请求频率（HTTP 429），请稍后再试。"
     if status in (408, 425, 500, 502, 503, 504):
         return "模型服务暂时不可用（HTTP %d）" % status
+    # 版本 38：下面三种以前直接把英文的异常名丢给用户（"OpenAIConnectionError: Connection error."）。
+    # 自己部署的模型最常见的故障就是连不上（没连公司内网、服务没开）和模型名填错，要说人话、说下一步看哪里。
+    names = {c.__name__ for c in type(e).__mro__}
+    if status == 404:
+        # langchain-openai 把所有 404 都包成 ModelNotFoundError，类名不作数：看服务自己怎么说
+        if re.search(r"model\b.{0,80}\b(does not exist|not found)|model_not_found", str(e), re.I):
+            return "模型服务上没有这个名字的模型（HTTP 404）。请在 设置 → 模型 里核对“模型名”，要和服务上的名字一字不差。"
+        return "模型服务的地址不对（HTTP 404）。请在 设置 → 模型 里核对“服务地址”，一般以 /v1 结尾。"
+    if names & {"APITimeoutError", "TimeoutException", "ModelTimeoutError"} or isinstance(e, TimeoutError):
+        return "模型服务很久没有回应（超时）。可能是服务正忙，也可能是网络不通；稍后点“继续”再试。"
+    if names & {"APIConnectionError", "ConnectError", "NetworkError", "ModelConnectionError"} or isinstance(e, ConnectionError):
+        return "连不上模型服务。请确认这台电脑连着公司内网（或 VPN），模型服务在运行；地址在 设置 → 模型 里核对。"
     mod = type(e).__module__ or ""
-    if mod.startswith(("openai", "httpx", "httpcore", "langchain_openai")) or isinstance(e, (ConnectionError, TimeoutError)):
-        return "%s: %s" % (type(e).__name__, str(e)[:500])
+    if mod.startswith(("openai", "httpx", "httpcore", "langchain_openai")):
+        return "模型服务出错：%s: %s" % (type(e).__name__, str(e)[:500])
     return "模型返回了无法处理的内容：%s: %s" % (type(e).__name__, str(e)[:500])
 
 

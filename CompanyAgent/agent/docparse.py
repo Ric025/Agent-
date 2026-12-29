@@ -29,7 +29,8 @@ TEXT_EXT = {".txt", ".md", ".markdown"}
 HTML_EXT = {".html", ".htm"}
 SHEET_EXT = {".xlsx", ".xlsm", ".csv", ".xls"}
 SLIDE_EXT = {".pptx", ".ppt", ".pps", ".odp"}
-SUPPORTED = DOC_EXT | TEXT_EXT | HTML_EXT | SHEET_EXT | SLIDE_EXT
+MAIL_EXT = {".eml", ".msg", ".mht", ".mhtml"}     # 版本 38：邮件、另存的网页也收进资料库（解析在 agent/bundles.py）
+SUPPORTED = DOC_EXT | TEXT_EXT | HTML_EXT | SHEET_EXT | SLIDE_EXT | MAIL_EXT
 
 
 class ParseError(Exception):
@@ -699,9 +700,19 @@ def parse_file(path):
     """一个文件 → {"kind", "meta", "sections", "tokens"}。读不出来抛 ParseError 或底层库的异常。"""
     ext = os.path.splitext(path)[1].lower()
     meta = {}
+    from . import doctext
+    try:
+        # 版本 38：后缀和内容对不上的（系统导出的"Excel"其实是网页、.doc 其实是 RTF……）按实际内容读；空文件、加了密码的说清楚
+        real = doctext.mislabelled(path, ext)
+        doc = doctext.read(path) if real or ext in MAIL_EXT else None
+    except doctext.DocError as e:
+        raise ParseError(str(e))
+    if doc is not None:
+        text = doc.text
+        secs = parse_text(text, markdown=False)
+        return {"kind": "text", "meta": {"chars": len(text)}, "sections": secs, "tokens": sum(s["tokens"] for s in secs)}
     if ext in (".doc", ".rtf", ".odt", ".wps", ".ppt", ".pps", ".odp"):
         # 旧格式：自己解析，直接读出文字（agent/oldformats.py）；不打开 Office。读不了就说明原因
-        from . import doctext
         try:
             doc = doctext.read_old(path)
         except doctext.DocError as e:

@@ -146,6 +146,27 @@ class Tidy(Case):
         self.assertEqual(e.rt.lg.tidy(shrink_over=0), (0, 0, 0))
         self.assertEqual(rows(e.home, "SELECT COUNT(*) FROM checkpoints WHERE thread_id LIKE 's_old_%'"), [(241,)])
 
+    def test_delta_channels_are_recognised_on_the_graph(self):
+        from types import SimpleNamespace as NS
+        from agent.lg import host
+        from langgraph.channels import DeltaChannel, LastValue
+
+        class Custom(DeltaChannel):
+            pass
+
+        delta, custom = object.__new__(DeltaChannel), object.__new__(Custom)
+        plain = LastValue(str)
+        self.assertFalse(host._uses_delta(NS(channels={"messages": plain})))
+        self.assertTrue(host._uses_delta(NS(channels={"messages": delta, "n": plain})))
+        self.assertTrue(host._uses_delta(NS(channels={"messages": custom})))          # 子类也算
+        self.assertFalse(host._uses_delta(NS(channels={})))
+        self.assertFalse(host._uses_delta(NS()))                                      # 没有通道表：没有增量通道
+        self.assertTrue(host._uses_delta(NS(channels=7)))                             # 看不懂：当有，不清
+        e = self.lg_env([{"content": "好的。"}])
+        sid = e.start("你好")
+        self.assertTrue(e.wait_status(sid, "done", timeout=30))
+        self.assertFalse(e.rt.lg._delta)                                              # 现在的图没有用增量通道
+
     def test_prune_failure_does_not_break_the_task(self):
         e = self.lg_env([tc("read_file", {"path": "a.txt"}), {"content": "读了。"}])
         e.write("a.txt", "内容")

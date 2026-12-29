@@ -33,8 +33,14 @@ TEXT_EXT = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".xml",
 HTML_EXT = {".html", ".htm"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
 SHEET_EXT = {".xlsx", ".xlsm", ".xls"}
-OLD_EXT = {".doc": ".docx", ".rtf": ".docx", ".odt": ".docx", ".wps": ".docx", ".ppt": ".pptx", ".pps": ".pptx", ".odp": ".pptx"}
-READABLE = TEXT_EXT | HTML_EXT | IMAGE_EXT | SHEET_EXT | set(OLD_EXT) | {".docx", ".pdf", ".pptx"}
+OLD_EXT = {".doc": ".docx", ".rtf": ".docx", ".odt": ".docx", ".wps": ".docx", ".ppt": ".pptx", ".pps": ".pptx", ".odp": ".pptx",
+           ".dps": ".pptx"}                  # .wps / .dps：WPS 文字、WPS 演示，和 .doc / .ppt 是同一种文件
+MAIL_EXT = {".eml", ".msg"}                  # 版本 38：邮件、另存的网页、压缩包（agent/bundles.py）
+WEB_ARCHIVE_EXT = {".mht", ".mhtml"}
+ZIP_EXT = {".zip"}
+WPS_SHEET_EXT = {".et"}                      # WPS 表格，和 .xls 是同一种文件
+READABLE = (TEXT_EXT | HTML_EXT | IMAGE_EXT | SHEET_EXT | set(OLD_EXT) | {".docx", ".pdf", ".pptx"}
+            | MAIL_EXT | WEB_ARCHIVE_EXT | ZIP_EXT | WPS_SHEET_EXT)
 RAW_MARKS = ("#源码", "#raw")
 
 SHEET_MAX_ROWS = 2000
@@ -486,8 +492,9 @@ class _Pictures:
 
 # ---------------- Word ----------------
 
-def _docx_text(p):
-    """段落正文（python-docx 的 Paragraph.text 会遗漏嵌在内容控件里的 run）。"""
+def _docx_text(p, marks=None):
+    """段落正文（python-docx 的 Paragraph.text 会遗漏嵌在内容控件里的 run）。
+    marks（版本 38）：给了就在脚注、尾注的引用处标上〔注 1〕〔尾注 1〕，并把 {("footnote", 文件里的编号): 第几个} 记进去。"""
     from docx.oxml.ns import qn
     from docx.text.run import Run
     from .docparse import _word_children
@@ -496,9 +503,68 @@ def _docx_text(p):
         for child in _word_children(element):
             if child.tag == qn("w:r"):
                 yield Run(child, p).text
+                if marks is not None:
+                    for kind, label in (("footnote", "注"), ("endnote", "尾注")):
+                        for ref in child.findall(qn("w:%sReference" % kind)):
+                            key = (kind, ref.get(qn("w:id")))
+                            if key not in marks:
+                                marks[key] = 1 + sum(1 for k in marks if k[0] == kind)
+                            yield "〔%s %d〕" % (label, marks[key])
             elif child.tag in (qn("w:hyperlink"), qn("w:fldSimple")):
                 yield from runs(child)
     return "".join(runs(p._p)).strip()
+
+
+def _docx_extras(d, marks):
+    """正文以外的三处文字（版本 38）：脚注、尾注、批注。以前读 Word 不带它们——合同里"依据某号文"的脚注、
+    领导写在边上的批注，模型都看不到。返回 [一段文字]，顺序是脚注、尾注、批注。"""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
+    parts = {}
+    try:
+        for rel in d.part.rels.values():
+            kind = rel.reltype.rsplit("/", 1)[-1]
+            if kind in ("footnotes", "endnotes", "comments") and not rel.is_external:
+                parts[kind] = parse_xml(rel.target_part.blob)
+    except Exception:
+        return []
+
+    def text_of(node):
+        lines = [_docx_text(Paragraph(para, d)) for para in node.iter(qn("w:p"))]
+        return "\n".join(line for line in lines if line)
+    out = []
+    for kind, tag, label in (("footnotes", "footnote", "脚注"), ("endnotes", "endnote", "尾注")):
+        notes = []
+        for node in (parts[kind].findall(qn("w:" + tag)) if kind in parts else []):
+            if node.get(qn("w:type")) in ("separator", "continuationSeparator", "continuationNotice"):
+                continue
+            text = text_of(node)
+            if text:
+                number = marks.get((tag, node.get(qn("w:id"))))
+                notes.append((number if number is not None else 10 ** 6, text))
+        notes.sort(key=lambda item: item[0])
+        out += ["〔%s%s〕%s" % (label, " %d" % number if number < 10 ** 6 else "", text) for number, text in notes]
+    if "comments" in parts:
+        where = {}
+        try:
+            for para in d.element.body.iter(qn("w:p")):
+                ids = [n.get(qn("w:id")) for n in para.iter(qn("w:commentRangeStart"), qn("w:commentReference"))]
+                if ids:
+                    quote = _docx_text(Paragraph(para, d))
+                    for i in ids:
+                        where.setdefault(i, quote)
+        except Exception:
+            pass
+        for node in parts["comments"].findall(qn("w:comment")):
+            text = text_of(node)
+            if not text:
+                continue
+            who = (node.get(qn("w:author")) or "").strip()
+            quote = where.get(node.get(qn("w:id"))) or ""
+            quote = "（批在这一段：“%s%s”）" % (quote[:40], "……" if len(quote) > 40 else "") if quote else ""
+            out.append("〔批注〕%s%s%s" % (who + "：" if who else "", text, quote))
+    return out
 
 
 def _docx_rows(table, read_picture):
@@ -568,7 +634,7 @@ def read_docx(path, *, recognize=True, blocks=None):
     except Exception as e:
         raise DocError("这份 Word 文件打不开（%s）。如果它其实是旧格式改的后缀，请用 Word 另存为 .docx。" % type(e).__name__)
     pics = _Pictures(path, recognize)
-    out = []
+    out, marks = [], {}
     for prefix, block in docparse._iter_docx_blocks(d):
         cancellation.checkpoint()
         if isinstance(block, Table):
@@ -580,7 +646,7 @@ def read_docx(path, *, recognize=True, blocks=None):
                         blocks.append({"text": prefix})
                     blocks.append({"table": rows})
             continue
-        t = _docx_text(block)
+        t = _docx_text(block, marks)
         if t:
             level = None
             try:
@@ -602,7 +668,19 @@ def read_docx(path, *, recognize=True, blocks=None):
                 out.append(it)
                 if blocks is not None:
                     blocks.append({"text": it})
-    doc = Doc([("", "\n\n".join(out))], pics.notes(), kind="docx")
+    for extra in _docx_extras(d, marks):
+        out.append(extra)
+        if blocks is not None:
+            blocks.append({"text": extra})
+    notes = pics.notes()
+    try:
+        from docx.oxml.ns import qn
+        revised = next(d.element.body.iter(qn("w:ins"), qn("w:del"), qn("w:moveFrom")), None) is not None
+    except Exception:
+        revised = False
+    if revised:
+        notes.append("这份文档里有还没有接受的修订，这里读出来的是接受全部修订以后的样子（被删掉的内容没有列出）")
+    doc = Doc([("", "\n\n".join(out))], notes, kind="docx")
     doc.pictures = pics.blobs
     return doc
 
@@ -622,6 +700,58 @@ def _slide_blobs(shapes):
     return out
 
 
+CHART_ROWS = 60              # 一张图表最多列这么多个类别
+
+
+def _chart_number(v):
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return ("%.4f" % v).rstrip("0").rstrip(".") if v != int(v) else str(int(v))
+    return str(v)
+
+
+def _slide_charts(shapes, depth=0):
+    """这一页上的图表（版本 38）：标题和画图用的数（类别 × 系列）。以前读 PPT 完全不提图表——一页"各地区销售额"的柱状图，
+    模型连这一页有图都不知道。数取自 PPT 里存的那份图表数据，不是从图上认的。组合里的也算。"""
+    out = []
+    for sh in shapes:
+        try:
+            if getattr(sh, "shape_type", None) == 6 and depth < 4:        # 组合
+                out += _slide_charts(sh.shapes, depth + 1)
+                continue
+            if not getattr(sh, "has_chart", False):
+                continue
+            chart = sh.chart
+            title = ""
+            try:
+                if chart.has_title and chart.chart_title.has_text_frame:
+                    title = chart.chart_title.text_frame.text.strip().replace("\n", " ")
+            except Exception:
+                title = ""
+            rows = None
+            for plot in chart.plots:
+                cats = [str(c) for c in plot.categories]
+                series = [(se.name or "系列 %d" % (n + 1), list(se.values)) for n, se in enumerate(plot.series)]
+                if not series:
+                    continue
+                if rows is None:
+                    rows = [["类别"]] + [[c] for c in cats[:CHART_ROWS]]
+                for name, values in series:
+                    rows[0].append(str(name))
+                    for i in range(1, len(rows)):
+                        rows[i].append(_chart_number(values[i - 1]) if i - 1 < len(values) else "")
+            head = "〔图表%s〕" % ("：" + title if title else "")
+            if rows and len(rows) > 1:
+                more = len(cats) - CHART_ROWS if len(cats) > CHART_ROWS else 0
+                out.append(head + "\n" + md_table(rows) + ("\n（还有 %d 个类别没有列出）" % more if more else ""))
+            else:
+                out.append(head + "（图表的数据读不出来，要看图）")
+        except Exception:
+            continue
+    return out
+
+
 def slide_text(sl, pics=None):
     """一页幻灯片 → (标题, 文字)。"""
     from . import docparse
@@ -631,6 +761,7 @@ def slide_text(sl, pics=None):
     body = ([title] if title else []) + lines
     for t in tables:
         body.append(md_table([r.split(" | ") for r in t.split("\n")]))
+    body += _slide_charts(sl.shapes)
     if pics is not None:
         for blob in _slide_blobs(sl.shapes):
             it = pics.mark(blob)
@@ -660,6 +791,8 @@ def read_pptx(path, *, recognize=True):
     for i, sl in enumerate(prs.slides):
         cancellation.checkpoint()
         _, text = slide_text(sl, pics)
+        if sl._element.get("show") in ("0", "false") and text:
+            text = "（这一页在放映时是隐藏的）\n" + text
         segs.append(("第%d张" % (i + 1), text))
     doc = Doc(segs, pics.notes(), kind="pptx")
     doc.pictures = pics.blobs
@@ -1055,10 +1188,352 @@ def read_old(path, *, recognize=True):
     raise DocError(why)
 
 
+# ---------------- 后缀和内容对不上的文件（版本 38） ----------------
+# 业务系统"导出 Excel"给的常常是一张网页表格或者一份 XML，后缀却写 .xls；"导出 Word"给的是网页或 RTF，后缀写 .doc；
+# 也有人直接把 .xls 改名成 .xlsx。以前只看后缀：这些文件一律"打不开（XLRDError）"，还让用户自己去另存。
+# 现在先看文件开头，认出里面实际是什么，按实际内容读，并在结果里说一句。
+
+_FAMILY = {".docx": "zip", ".xlsx": "zip", ".xlsm": "zip", ".pptx": "zip", ".odt": "zip", ".odp": "zip", ".zip": "zip",
+           ".doc": "ole", ".wps": "ole", ".xls": "ole", ".et": "ole", ".ppt": "ole", ".pps": "ole", ".dps": "ole", ".msg": "ole",
+           ".pdf": "pdf", ".rtf": "rtf"}
+_CANON = {"pdf": ".pdf", "docx": ".docx", "xlsx": ".xlsx", "pptx": ".pptx", "doc": ".doc", "xls": ".xls", "ppt": ".ppt",
+          "rtf": ".rtf", "html": ".html", "mht": ".mht", "eml": ".eml", "msg": ".msg", "odt": ".odt", "odp": ".odp", "zip": ".zip"}
+_KIND_NAMES = {"pdf": "一份 PDF", "docx": "新格式的 Word 文档", "xlsx": "新格式的 Excel 表格", "pptx": "新格式的 PPT",
+               "doc": "旧格式的 Word 文档", "xls": "旧格式的 Excel 表格", "ppt": "旧格式的 PPT", "rtf": "一份 RTF 文档",
+               "html": "一张网页（业务系统导出的文件常常是这样）", "mht": "一份网页存档", "eml": "一封邮件", "msg": "一封 Outlook 邮件",
+               "odt": "一份 OpenDocument 文档", "odp": "一份 OpenDocument 演示", "zip": "一个压缩包", "text": "纯文字",
+               "sheetxml": "一份 XML 表格（Excel 2003 XML，业务系统导出的文件常常是这样）", "wordxml": "一份 XML 文档（Word 2003 XML）"}
+_TEXT_INSIDE = {".xls", ".et", ".doc", ".wps", ".rtf"}      # 业务系统把制表符分隔的文字、纯文字直接起名 .xls / .doc 的，确实常见
+EMPTY_FILE = "这个文件是空的（0 字节），可能没有下载完，或者保存的时候出了问题。"
+LOCKED_FILE = "这个文件加了打开密码，读不了。去掉密码以后再给我（在 Office 里：文件 → 信息 → 保护）。"
+
+
+def _family(head):
+    """文件开头这一段属于哪一类外壳：pdf / zip / ole / rtf，都不是返回 ""。"""
+    if head.startswith(b"%PDF") or b"%PDF-" in head[:1024]:
+        return "pdf"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return "zip"
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "ole"
+    if head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"{\\rtf"):
+        return "rtf"
+    return ""
+
+
+def _real_kind(path, family, head):
+    """这个文件里面实际是什么（_KIND_NAMES 的键）。加了密码的返回 "locked"，认不出返回 ""。"""
+    if family in ("pdf", "rtf"):
+        return family
+    if family == "zip":
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = set(z.namelist()[:20000])
+                kind = z.read("mimetype")[:120].decode("ascii", "replace") if "mimetype" in names else ""
+        except Exception:
+            return ""
+        for marker, found in (("word/document.xml", "docx"), ("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx")):
+            if marker in names:
+                return found
+        if "opendocument.text" in kind:
+            return "odt"
+        if "opendocument.presentation" in kind:
+            return "odp"
+        return "" if "xl/workbook.bin" in names or kind else "zip"
+    if family == "ole":
+        from . import oldformats
+        try:
+            streams = oldformats.Ole(path).paths
+        except Exception:
+            return ""
+        if "EncryptedPackage" in streams or "EncryptionInfo" in streams:
+            return "locked"
+        for marker, found in (("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"), ("PowerPoint Document", "ppt"),
+                              ("__properties_version1.0", "msg")):
+            if marker in streams:
+                return found
+        return ""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = head.decode("utf-16", "replace")
+    else:
+        if b"\x00" in head:
+            return ""
+        text = head.decode("utf-8", "replace")
+    low = text.lstrip("\ufeff \t\r\n").lower()
+    if "urn:schemas-microsoft-com:office:spreadsheet" in low or 'progid="excel.sheet"' in low:
+        if low.startswith("<?xml") or low.startswith("<workbook"):
+            return "sheetxml"
+    if 'progid="word.document"' in low or "schemas.microsoft.com/office/word/2003/wordml" in low:
+        return "wordxml"
+    if re.match(r"(mime-version|from|received|return-path|date|subject|to|content-type):", low) and "content-type:" in low:
+        return "eml" if re.search(r"^(subject|to|received):", low, re.M) else "mht"
+    if low.startswith("<") and re.search(r"<(html|!doctype\s+html|table|body|meta|head|div)\b", low):
+        return "html"
+    return "text" if looks_text(path) or head.startswith((b"\xff\xfe", b"\xfe\xff")) else ""
+
+
+def mislabelled(path, ext):
+    """后缀说的和文件里实际的对不上时，返回实际是什么（_KIND_NAMES 的键）；对得上、或者认不出，返回 ""。
+    空文件、加了密码的文件在这里直接说清楚。管三类：Office、PDF 这些有固定外壳的后缀；不认识的后缀；
+    文本后缀和没有后缀的（下载下来没有后缀的 PDF、改名成 .csv 的 Excel——只在里面确实是 Office 或 PDF 时才改读法）。"""
+    want = _FAMILY.get(ext)
+    textlike = want is None and (ext in TEXT_EXT or ext in HTML_EXT or ext == "")
+    if want is None and ext in READABLE and not textlike:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return ""
+    if not head:
+        if want is None:
+            return ""
+        raise DocError(EMPTY_FILE)
+    family = _family(head)
+    if want is not None and family == want:
+        if want == "zip" and ext != ".zip" and not head.startswith(b"PK\x03\x04"):
+            raise DocError(EMPTY_FILE.replace("是空的（0 字节）", "里面什么都没有"))
+        return ""
+    if want is None and (not family or textlike and family == "rtf"):
+        return ""                                       # 不是这几种外壳：照原来的办法（是文字就当文本读）
+    kind = _real_kind(path, family, head)
+    if kind == "locked":
+        raise DocError(LOCKED_FILE)
+    if kind == "zip" and (want is not None or textlike):
+        return ""                                       # 后缀说是 Office 或文本，里面是个普通压缩包：让原来的读法去处理
+    if kind == "text" and ext not in _TEXT_INSIDE:
+        return ""                                       # 新格式、PDF 的后缀下面是一段"文字"：多半是坏文件，不当正文给出去
+    if _CANON.get(kind) == ext:
+        return ""
+    return kind
+
+
+def read_sheet_xml(path):
+    """Excel 2003 XML（SpreadsheetML）：一张表一段，一行一行，格子用制表符隔开——和 read_xls 给出来的样子一样。"""
+    import xml.etree.ElementTree as ET
+    with open(path, "rb") as f:
+        data = f.read(200 * 1024 * 1024)
+    if b"<!DOCTYPE" in data[:8192] or b"<!ENTITY" in data[:8192]:
+        raise DocError("这份 XML 表格里带了自定义的声明，为安全起见没有解析。")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise DocError("这份 XML 表格读不出来（文件可能不完整）。")
+    ns = "{urn:schemas-microsoft-com:office:spreadsheet}"
+    segs, limited = [], []
+    for n, sheet in enumerate(root.iter(ns + "Worksheet"), 1):
+        name = sheet.get(ns + "Name") or "Sheet%d" % n
+        lines, count = [], 0
+        for row in sheet.iter(ns + "Row"):
+            cancellation.checkpoint()
+            count += 1
+            if count > SHEET_MAX_ROWS:
+                lines.append("……（只读取了前 %d 行）" % SHEET_MAX_ROWS)
+                limited.append(name)
+                break
+            cells = []
+            for cell in row.iter(ns + "Cell"):
+                at = cell.get(ns + "Index")
+                if at and at.isdigit():                 # ss:Index="5"：前面空着几格
+                    cells += [""] * (int(at) - 1 - len(cells))
+                value = cell.find(ns + "Data")
+                cells.append(re.sub(r"\s+", " ", "".join(value.itertext())).strip() if value is not None else "")
+            if any(cells):
+                lines.append("\t".join(cells))
+        segs.append(("工作表 %s" % name, "\n".join(lines)))
+    if not segs:
+        raise DocError("这份 XML 表格里没有找到工作表。")
+    doc = Doc(segs, kind="xls")
+    doc.limited_sheets = limited
+    return doc
+
+
+def _read_as(path, ext, kind, need, raw, *, offset, views, recognize, depth):
+    """按实际内容读一个后缀对不上的文件，并在结果里说明。"""
+    if kind == "sheetxml":
+        doc = read_sheet_xml(path)
+    elif kind in ("text", "wordxml"):
+        with open(path, "rb") as f:
+            text = _decode(f.read())
+        if kind == "wordxml":
+            text = re.sub(r"[ \t]*\n\s*", "\n", re.sub(r"<[^>]+>", "", re.sub(r"</w:p>", "\n", text))).strip()
+        doc = Doc([("", text)], kind="text")
+    else:
+        with tempfile.TemporaryDirectory(prefix="ca-read-", ignore_cleanup_errors=True) as tmp:
+            copy = os.path.join(tmp, "file" + _CANON[kind])
+            try:
+                shutil.copyfile(path, copy)
+            except OSError as e:
+                raise DocError("这个文件现在打不开（%s），可能正被别的程序占用，或者没有权限。" % type(e).__name__)
+            doc = read(copy, need, raw, offset=offset, views=0, recognize=recognize, depth=depth + 1)
+        if getattr(doc, "pictures", None):              # 嵌的图指着那份临时副本，副本已经删了
+            doc.pictures = []
+    doc.notes.insert(0, "这个文件的后缀是 %s，里面实际是%s，已经按实际内容读出来" % (ext or "空的", _KIND_NAMES[kind]))
+    if ext in SHEET_EXT | WPS_SHEET_EXT and kind in ("html", "mht", "sheetxml", "text"):
+        doc.notes.insert(1, "它不是真正的 Excel 文件，excel_read、excel_query 打不开它；表格内容以这里读出来的为准")
+    return doc
+
+
+# ---------------- 邮件、网页存档、压缩包（版本 38，解析在 agent/bundles.py） ----------------
+
+BUNDLE_READ = 200            # 一个压缩包、一封邮件里最多读这么多个文件的内容，再多的只列名字
+BUNDLE_DEPTH = 2             # 包里的包、邮件里的邮件，最多往里读这么多层
+
+
+def _names(items, limit=12):
+    return "、".join(items[:limit]) + ("等 %d 个" % len(items) if len(items) > limit else "")
+
+
+def _read_members(members, label, need, recognize, depth, segs, notes, used=0):
+    """把压缩包里的文件、邮件的附件一个个读出来，接在 segs 后面。读够 need 个字就先停（返回 False：后面还有）。"""
+    locked, skipped, pictures, failed, complete = [], [], [], [], True
+    with tempfile.TemporaryDirectory(prefix="ca-read-", ignore_cleanup_errors=True) as tmp:
+        for n, member in enumerate(members):
+            cancellation.checkpoint()
+            ext = os.path.splitext(member.name)[1].lower()
+            if member.locked:
+                locked.append(member.name)
+                continue
+            if need is not None and used >= need or n >= BUNDLE_READ:
+                complete = False
+                break
+            if ext in MAIL_EXT | ZIP_EXT and depth >= BUNDLE_DEPTH:
+                skipped.append(member.name)
+                continue
+            if ext not in READABLE and ext != "" and (member.size is None or member.size > 2 * 1024 * 1024):
+                skipped.append(member.name)
+                continue
+            from . import bundles
+            try:
+                data = member.load()
+            except bundles.BundleError as e:
+                failed.append("%s（%s）" % (member.name, e))
+                continue
+            copy = os.path.join(tmp, "m%d%s" % (n, ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else ""))
+            with open(copy, "wb") as f:
+                f.write(data)
+            del data
+            try:
+                sub = read(copy, None if need is None else max(need - used, 2000), recognize=recognize, depth=depth + 1)
+            except DocError as e:
+                if ext in IMAGE_EXT and not recognize:
+                    pictures.append(member.name)
+                elif str(e).startswith("暂不支持") or ext in UNSUPPORTED_HINTS:
+                    skipped.append(member.name)
+                else:
+                    failed.append("%s（%s）" % (member.name, str(e).rstrip("。")))
+                continue
+            for loc, text in sub.segs:
+                if text.strip():
+                    segs.append(("%s %s%s" % (label, member.name, " · " + loc if loc else ""), text))
+                    used += len(text)
+            for note in sub.notes[:3]:
+                notes.append("%s：%s" % (member.name, note))
+            if getattr(sub, "unread", None):
+                notes.append("%s：第 %s 页是扫描页，这里读不出来" % (member.name, ranges(sub.unread)))
+            if not sub.complete:
+                complete = False
+    if locked:
+        notes.append("这些加了密码，读不了：" + _names(locked))
+    if pictures:
+        notes.append("这些是图片，这里只能列出名字、看不到图（把它单独另存出来就能看）：" + _names(pictures))
+    if skipped:
+        notes.append("这些不是能直接读的类型，只列了名字：" + _names(skipped))
+    if failed:
+        notes.append("这些没读出来：" + _names(failed, 6))
+    return complete
+
+
+def read_mail(path, *, need=None, recognize=True, depth=0):
+    """一封邮件（.eml / .msg）：发件人、收件人、时间、主题、附件名，正文；能读的附件接在后面。"""
+    from . import bundles, webread
+    try:
+        mail = bundles.mail_msg(path) if read_extension(path) == ".msg" else bundles.mail_eml(path)
+    except bundles.BundleError as e:
+        raise DocError(str(e))
+    if not (mail.sender or mail.to or mail.subject or mail.date or mail.attachments):
+        # 一个邮件头都没有解出来：它多半不是邮件（比如别的东西起了这个后缀）。是文字就当文字读，不是就明说
+        if read_extension(path) == ".eml" and looks_text(path):
+            with open(path, "rb") as f:
+                return Doc([("", _decode(f.read()))], ["这个文件的后缀是 .eml，里面没有邮件的格式，当作普通文字读出来"], kind="text")
+        raise DocError("这个文件读不出来（里面没有邮件的内容，可能坏了）。")
+    notes, body = [], mail.body
+    if not body and mail.html:
+        body = webread.extract_html(mail.html)[1].strip()
+    if not body:
+        body = "（这封邮件没有正文）" if not mail.html else "（正文读不出来）"
+    segs = [("", (mail.head() + "\n\n" + body).strip())]
+    complete = _read_members(mail.attachments, "附件", need, recognize, depth, segs, notes, used=len(segs[0][1]))
+    return Doc(segs, notes, complete, kind="text")
+
+
+def read_web_archive(path, raw=False):
+    """另存成单个文件的网页（.mht / .mhtml）：取出里面的网页，和 .html 一样读。"""
+    from . import bundles, webread
+    try:
+        data, charset = bundles.web_archive(path)
+    except bundles.BundleError as e:
+        raise DocError(str(e))
+    page = webread.decode(data, charset)
+    if raw:
+        return Doc([("", page)], kind="text")
+    title, text, js = webread.extract_html(page)
+    if not text.strip():
+        return Doc([("", page)], ["这个网页存档里没读出正文，下面是源码"], kind="text")
+    head = ("# %s\n\n" % title.strip()) if title and title.strip() and title.strip() not in text[:200] else ""
+    return Doc([("", head + text)], ["这是另存下来的网页的正文（去掉了脚本和样式）。要看源码：路径后面加 #源码"], kind="html")
+
+
+def read_zip(path, *, need=None, recognize=True, depth=0):
+    """压缩包：先列出里面有哪些文件，能读的一个个读出来接在后面。不往磁盘上的工作区解压任何东西。"""
+    from . import bundles
+    try:
+        members, total = bundles.zip_members(path)
+    except bundles.BundleError as e:
+        raise DocError(str(e))
+    if not members:
+        return Doc([("", "这个压缩包是空的。")], kind="text")
+    listing = ["压缩包里有 %d 个文件%s：" % (total, "（只列出前 %d 个）" % len(members) if total > len(members) else "")]
+    listing += ["- %s（%s%s）" % (m.name, bundles.human(m.size), "，加了密码" if m.locked else "") for m in members]
+    segs, notes = [("", "\n".join(listing))], []
+    complete = _read_members(members, "压缩包里的", need, recognize, depth, segs, notes, used=len(segs[0][1]))
+    return Doc(segs, notes, complete, kind="text")
+
+
+# 几种常见但读不了的格式：说清楚是什么、怎么变成能读的（版本 38；以前一律"暂不支持 .xxx 类型"）
+_OTHER_ARCHIVE = "这种压缩包（%s）读不了，能直接读的是 .zip。请解压以后把里面的文件给我，或者重新打成 .zip。"
+UNSUPPORTED_HINTS = {
+    ".xlsb": "这是 Excel 的二进制工作簿（.xlsb），读不了。请在 Excel 里另存为 .xlsx 再给我。",
+    ".ods": "这是 OpenDocument 表格（.ods），读不了。请另存为 .xlsx 再给我。",
+    ".numbers": "这是苹果 Numbers 的表格，读不了。请在 Numbers 里导出为 Excel（.xlsx）再给我。",
+    ".pages": "这是苹果 Pages 的文档，读不了。请在 Pages 里导出为 Word（.docx）或 PDF 再给我。",
+    ".key": "这是苹果 Keynote 的演示，读不了。请在 Keynote 里导出为 PowerPoint（.pptx）或 PDF 再给我。",
+    ".heic": "这是苹果手机的照片格式（.heic），读不了。请转成 .jpg 或 .png 再给我（截一张图也行）。",
+    ".heif": "这是 .heif 格式的照片，读不了。请转成 .jpg 或 .png 再给我（截一张图也行）。",
+    ".rar": _OTHER_ARCHIVE % ".rar", ".7z": _OTHER_ARCHIVE % ".7z", ".tar": _OTHER_ARCHIVE % ".tar", ".gz": _OTHER_ARCHIVE % ".gz",
+    ".tgz": _OTHER_ARCHIVE % ".tgz",
+    ".dwg": "这是 CAD 图纸（.dwg），读不了。请导出成 PDF 再给我。",
+    ".vsd": "这是 Visio 图（.vsd），读不了。请导出成 PDF 再给我。", ".vsdx": "这是 Visio 图（.vsdx），读不了。请导出成 PDF 再给我。",
+    ".mp3": "这是录音，读不了（这个助手不听音频）。有文字稿的话把文字稿给我。",
+    ".wav": "这是录音，读不了（这个助手不听音频）。有文字稿的话把文字稿给我。",
+    ".m4a": "这是录音，读不了（这个助手不听音频）。有文字稿的话把文字稿给我。",
+    ".mp4": "这是视频，读不了。有文字稿或者截图的话给我。", ".mov": "这是视频，读不了。有文字稿或者截图的话给我。",
+}
+
+
 # ---------------- 入口 ----------------
 
-def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layout_cache=None):
+def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layout_cache=None, depth=0):
     ext = read_extension(path)
+    real = mislabelled(path, ext)
+    if real:
+        return _read_as(path, ext, real, need, raw, offset=offset, views=views, recognize=recognize, depth=depth)
+    if ext in MAIL_EXT:
+        return read_mail(path, need=need, recognize=recognize, depth=depth)
+    if ext in WEB_ARCHIVE_EXT:
+        return read_web_archive(path, raw)
+    if ext in ZIP_EXT:
+        return read_zip(path, need=need, recognize=recognize, depth=depth)
     if ext in HTML_EXT:
         return read_html(path, raw)
     if ext in TEXT_EXT or ext == "":
@@ -1070,7 +1545,7 @@ def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layou
         return read_pdf(path, need, offset=offset, views=views, recognize=recognize, layout_cache=layout_cache)
     if ext in (".xlsx", ".xlsm"):
         return read_xlsx(path)
-    if ext == ".xls":
+    if ext == ".xls" or ext in WPS_SHEET_EXT:
         return read_xls(path)
     if ext == ".pptx":
         return read_pptx(path, recognize=recognize and not views)
@@ -1083,7 +1558,9 @@ def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layou
     if looks_text(path):                    # 不认识的后缀：里面是文字就当文本读
         with open(path, "rb") as f:
             return Doc([("", _decode(f.read()))], kind="text")
-    raise DocError("暂不支持读取 %s 类型的文件。能读的有：文本、Word、Excel、PPT、PDF、网页、图片" % (ext or "这种"))
+    raise DocError(UNSUPPORTED_HINTS.get(ext) or
+                   "暂不支持读取 %s 类型的文件。能读的有：文本、Word、Excel、PPT、PDF、网页、图片、邮件（.eml .msg）、压缩包（.zip）"
+                   % (ext or "这种"))
 
 
 def looks_text(path, probe=8192):

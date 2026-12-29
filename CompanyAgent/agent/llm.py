@@ -1,7 +1,7 @@
 """模型接入：OpenAI 兼容的 Chat Completions。端点池、失败换台、流式、工具调用。
 服务端不支持原生工具调用时，自动退到"JSON 模式"：让模型每次输出一个 JSON 对象。"""
 from __future__ import annotations
-import http.client, json, time, urllib.request, urllib.error, socket, threading
+import http.client, json, re, time, urllib.request, urllib.error, socket, threading
 from . import toolstream
 
 
@@ -409,7 +409,12 @@ class OpenAIClient:
                 err = LLMError(capability.overflow_text(over["limit"]), "context")
                 err.limit, err.detail = over["limit"], detail[:300]
                 raise err
-            raise LLMError("模型服务返回错误（HTTP %d）：%s" % (e.code, detail[:600]), "http")
+            if e.code == 404:
+                # 版本 38：模型名填错、地址填错是自己部署时最常见的两种错，单独说清楚（以前是一段原样的英文 JSON）
+                if re.search(r"model\b.{0,80}\b(does not exist|not found)|model_not_found", detail, re.I):
+                    raise LLMError("模型服务上没有这个名字的模型（HTTP 404）。请在 设置 → 模型 里核对“模型名”，要和服务上的名字一字不差。", "http")
+                raise LLMError("模型服务的地址不对（HTTP 404）。请在 设置 → 模型 里核对“服务地址”，一般以 /v1 结尾。", "http")
+            raise LLMError("模型服务返回错误（HTTP %d）：%s" % (e.code, (modelprotocol.error_message(detail) or detail)[:600]), "http")
         except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
             raise LLMError("连不上模型服务 %s：%s" % (ep.get("name") or ep["base_url"], e), "unreachable")
         content, reasoning, calls, usage, finish = [], [], toolstream.ToolDeltas(), {}, None

@@ -26,7 +26,9 @@ MAX_STREAM = 400 * 1024 * 1024
 
 
 class Ole:
-    """只读的 OLE 复合文件：streams 是 {流的名字: (起始扇区, 大小)}，read(名字) 取出一个流。"""
+    """只读的 OLE 复合文件：streams 是 {流的名字: (起始扇区, 大小)}，read(名字) 取出一个流。
+    版本 38：paths 是按目录树走出来的 {"存储/子存储/流": (起始扇区, 大小)}，dirs 是所有存储的路径，read_path(路径) 取一个流。
+    Outlook 的 .msg 里，每个收件人、每个附件各占一个存储，里面的流同名——只按名字取就分不清是谁的。"""
 
     def __init__(self, path):
         with open(path, "rb") as f:
@@ -55,19 +57,36 @@ class Ole:
             self.fat += struct.unpack_from("<%dI" % per, d, self._off(s))
         self.streams, root = {}, None
         raw = self._chain(dir_start)
+        entries = []
         for i in range(0, len(raw) - 127, 128):
             n = struct.unpack_from("<H", raw, i + 64)[0]
             kind = raw[i + 66]
             if kind not in (1, 2, 5) or not 2 <= n <= 64:
+                entries.append(None)
                 continue
             name = raw[i: i + n - 2].decode("utf-16-le", "replace")
             start, size = struct.unpack_from("<I", raw, i + 116)[0], struct.unpack_from("<Q", raw, i + 120)[0]
             if self.sec == 512:
                 size &= 0xFFFFFFFF
+            entries.append((name, kind) + struct.unpack_from("<III", raw, i + 68) + (start, size))
             if kind == 5:
                 root = (start, size)
             elif kind == 2:
                 self.streams.setdefault(name, (start, size))
+        self.paths, self.dirs = {}, []
+        todo, seen = [(entries[0][4], "")] if entries and entries[0] and entries[0][1] == 5 else [], set()
+        while todo:                                     # 每个存储的孩子是一棵二叉树：左、右是兄弟，child 是下一层
+            i, prefix = todo.pop()
+            if i >= len(entries) or i in seen or entries[i] is None:
+                continue
+            seen.add(i)
+            name, kind, left, right, child, start, size = entries[i]
+            todo += [(left, prefix), (right, prefix)]
+            if kind == 1:
+                self.dirs.append(prefix + name)
+                todo.append((child, prefix + name + "/"))
+            elif kind == 2:
+                self.paths[prefix + name] = (start, size)
         self.ministream = self._chain(root[0])[: root[1]] if root and root[0] not in (_END, _FREE) else b""
         mf = self._chain(minifat_start) if n_minifat and minifat_start not in (_END, _FREE) else b""
         self.minifat = struct.unpack("<%dI" % (len(mf) // 4), mf[: len(mf) // 4 * 4]) if mf else ()
@@ -90,7 +109,15 @@ class Ole:
     def read(self, name):
         if name not in self.streams:
             return None
-        start, size = self.streams[name]
+        return self._stream(*self.streams[name])
+
+    def read_path(self, path):
+        """按目录树里的完整路径取一个流（"__attach_version1.0_#00000000/__substg1.0_37010102"）。没有返回 None。"""
+        if path not in self.paths:
+            return None
+        return self._stream(*self.paths[path])
+
+    def _stream(self, start, size):
         if size < self.cutoff:                          # 小的流放在"迷你流"里
             out, s, seen = [], start, set()
             while s not in (_END, _FREE) and s < len(self.minifat) and s not in seen:

@@ -32,6 +32,19 @@ WAL_LIMIT = 64 * 1024 * 1024        # 检查点库的预写日志收回到多大
 SHRINK_OVER = 32 * 1024 * 1024      # 库里空出来的地方超过这么多，启动时把文件收小
 
 
+def _uses_delta(graph):
+    """这张图的状态里有没有只存增量的通道（langgraph.channels.DeltaChannel 或它的子类）。看不出来就当有：宁可不清旧检查点。"""
+    try:
+        channels = list((getattr(graph, "channels", None) or {}).values())
+        try:
+            from langgraph.channels import DeltaChannel
+        except Exception:
+            DeltaChannel = ()
+        return any(isinstance(channel, DeltaChannel) or "Delta" in type(channel).__name__ for channel in channels)
+    except Exception:
+        return True
+
+
 def _db_bytes(path):
     return sum(os.path.getsize(path + tail) for tail in ("", "-wal") if os.path.exists(path + tail))
 
@@ -206,11 +219,8 @@ class Host:
         graph = create_agent(model=main, tools=lgtools.to_langchain(kernel), system_prompt=kernel.system,
                              middleware=middleware.build(kernel, main, fallbacks, summary),
                              state_schema=LedgerState, checkpointer=checkpointer, name="sub_agent" if kernel.sub else "agent")
-        try:
-            if any(type(channel).__name__ == "DeltaChannel" for channel in (getattr(graph, "channels", None) or {}).values()):
-                self._delta = True
-        except Exception:
-            self._delta = True          # 看不出来就当有：宁可不清
+        if _uses_delta(graph):
+            self._delta = True
         if checkpointer is not None:
             self.tidy_once()
         return graph

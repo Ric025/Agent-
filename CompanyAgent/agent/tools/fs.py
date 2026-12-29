@@ -33,7 +33,7 @@ def _editable_text(raw):
     raise ToolError("无法无损辨认原文件的文字编码，未改动文件。请另存为纯文本。")
 
 
-READ_DESC = "读 Word/Excel/PPT/PDF/网页/图片/扫描件，直接看原图，别写代码。按 next_offset、next_path、visual_pending 分批续读"
+READ_DESC = "读 Word/Excel/PPT/PDF/网页/图片/扫描件/邮件/压缩包，直接看原图，别写代码。按 next_offset、next_path、visual_pending 续读"
 
 
 def read_doc(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layout_cache=None):
@@ -669,7 +669,7 @@ def _read_content(p, ctx, raw, kind, nums, offset, max_chars):
                 raise ToolError("本次不使用本机文字识别，需用能看图的模型读取嵌图。")
             result = _doc_pictures(ctx, p, nums, sees and not deferred, per, max_chars, offset)
             return _deferred(result, _next_span(_shown(ctx, p), nums, pic=True)) if deferred else result
-        if (ext in doctext.TEXT_EXT or not ext) and os.path.getsize(p) >= 1024 * 1024:
+        if (ext in doctext.TEXT_EXT or not ext) and os.path.getsize(p) >= 1024 * 1024 and not doctext.mislabelled(p, ext):
             body, total = doctext.text_slice(p, offset, max_chars)
             out = {"path": _shown(ctx, p), "offset": offset, "text": body,
                    "total_chars": total, "truncated": total is None}

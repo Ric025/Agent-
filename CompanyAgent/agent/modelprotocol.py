@@ -80,6 +80,22 @@ def template_switch(ep, cfg=None):
         return False
 
 
+def error_message(detail):
+    """服务返回的错误正文里给人看的那一句（OpenAI、vLLM、FastAPI 几种写法）。取不出来返回 ""。"""
+    try:
+        obj = json.loads(str(detail)[:4096])
+    except (ValueError, TypeError):
+        return ""
+    error = obj.get("error", obj) if isinstance(obj, dict) else None
+    if isinstance(error, str):
+        return error.strip()
+    if isinstance(error, dict):
+        for key in ("message", "msg", "detail"):
+            if isinstance(error.get(key), str) and error[key].strip():
+                return error[key].strip()
+    return ""
+
+
 def tools_unsupported(code, detail):
     if code not in (400, 422):
         return False

@@ -328,10 +328,13 @@ class Formats(OcrCase):
         old = doctext.converters
         doctext.converters = lambda ext, target: []          # 这台电脑上也没有能转的程序
         try:
-            for name in ("坏.doc", "假.rtf"):
-                with self.assertRaises(doctext.DocError) as cm:
-                    doctext.read(self.p(name))
-                self.assertTrue(str(cm.exception).strip(), name)
+            with self.assertRaises(doctext.DocError) as cm:
+                doctext.read(self.p("坏.doc"))
+            self.assertTrue(str(cm.exception).strip())
+            # 版本 38：后缀是 .rtf、里面其实是一段普通文字的，按文字读出来并说明（以前报"这不是 RTF 文件"）
+            doc = doctext.read(self.p("假.rtf"))
+            self.assertEqual(doc.text, "hello")
+            self.assertIn("后缀是 .rtf，里面实际是纯文字", doc.notes[0])
         finally:
             doctext.converters = old
 

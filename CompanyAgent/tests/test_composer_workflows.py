@@ -203,6 +203,41 @@ class WindowConsistency(ApiCase):
                 self.assertNotIn("SYNTHETIC_GATEWAY_BODY", message)
         self.assertIn("无法处理的内容", describe_model_error(KeyError("choices")))
 
+    def test_unreachable_and_misnamed_models_are_explained_in_plain_words(self):
+        """版本 38：连不上、超时、模型名或地址填错——以前把英文的异常名直接丢给用户（OpenAIConnectionError: Connection error.）。"""
+        if not HAS_LG:
+            self.skipTest("需要正式内核")
+        import httpx
+        import openai
+        from agent.lg.kernel import describe_model_error
+        request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+        text = describe_model_error(openai.APIConnectionError(message="Connection error.", request=request))
+        self.assertIn("连不上模型服务", text)
+        self.assertIn("公司内网", text)
+        self.assertNotIn("Error", text)
+        text = describe_model_error(openai.APITimeoutError(request))
+        self.assertIn("很久没有回应", text)
+        self.assertNotIn("Error", text)
+        self.assertIn("连不上模型服务", describe_model_error(httpx.ConnectError("refused", request=request)))
+        self.assertIn("连不上模型服务", describe_model_error(ConnectionRefusedError(111, "refused")))
+        self.assertIn("很久没有回应", describe_model_error(TimeoutError("timed out")))
+
+        def not_found(message):
+            response = httpx.Response(404, request=request, json={"object": "error", "message": message, "code": 404})
+            return openai.NotFoundError(message, response=response, body={"message": message})
+        text = describe_model_error(not_found("The model `deepseek-v4.1-flash` does not exist."))
+        self.assertIn("没有这个名字的模型", text)
+        self.assertIn("模型名", text)
+        self.assertNotIn("does not exist", text)
+        text = describe_model_error(not_found("Not Found"))
+        self.assertIn("地址不对", text)
+        self.assertIn("/v1", text)
+        try:
+            from langchain_openai.chat_models.base import OpenAIConnectionError, OpenAIModelNotFoundError
+        except ImportError:
+            return
+        self.assertIn("连不上模型服务", describe_model_error(OpenAIConnectionError(message="Connection error.", request=request)))
+
     def test_model_list_distinguishes_unauthorized_and_offline(self):
         from unittest.mock import patch
         from agent import server
