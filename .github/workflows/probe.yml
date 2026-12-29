@@ -1,4 +1,4 @@
-# 临时分支用：只在 Windows 上跑指定的几个测试文件，几分钟一轮。主线上没有这个文件。
+# 临时分支用：在 Windows 上把主线构建的两步原样走一遍（做安装包并装一遍、跑全部测试），但不发布。主线上没有这个文件。
 name: probe
 on:
   push:
@@ -6,9 +6,35 @@ on:
 permissions:
   contents: read
 jobs:
-  win:
+  package:
+    name: 做安装包，在 Windows 上装一遍（不发布）
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: CompanyAgent
+    env:
+      APP_NAME: CompanyAgent
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 做安装包
+        run: python setup\windows\build.py --name "$env:APP_NAME"
+      - name: 装、点图标、聊一句、升级、卸载
+        run: |
+          python -m pip install --disable-pip-version-check -q pillow
+          python setup\windows\verify.py (Get-ChildItem dist\*.exe).FullName --name "$env:APP_NAME" --embed-screens
+      - name: 安装包的大小和校验
+        run: |
+          Get-ChildItem dist\*.exe | ForEach-Object { "{0}  {1} 字节" -f $_.Name, $_.Length }
+          Get-Content dist\SHA256.txt
+  tests:
+    name: 在 Windows 上跑全部测试
+    runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: CompanyAgent
@@ -27,5 +53,10 @@ jobs:
           python -m pip install --disable-pip-version-check -q -r requirements.txt
           python -m pip install --disable-pip-version-check -q xlrd pypdfium2
           python -m playwright install chromium
-      - name: 只跑这次改到的
-        run: python tests\run_all.py --jobs 2 --only model_protocol,self_hosted,capability,kb_cards,bigmodels,lg_checkpoint,doctext,reading,charts,test_tools,test_office,tool_contract,workspace_ui,lg_loop,test_loop,lg_recovery,appwin,file_progress --details 260
+      - name: 后端测试
+        run: python tests\run_all.py --jobs 2 --skip panel_drag --details 150
+      - name: 界面测试
+        if: always()
+        run: |
+          node tests/ui_test.mjs
+          node tests/theme_test.mjs

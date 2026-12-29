@@ -582,7 +582,7 @@ def api_session(h, qs, sid):
     for a in pending:
         if disp.get(a["id"]):
             a["display"] = disp[a["id"]]
-    h.send_json({"session": s, "events": events,
+    h.send_json({"session": s, "events": [_for_ui(e) for e in events],
                  "compact_progress": progress,
                  "pending": pending,
                  "queue": queued, "artifacts": artifacts})
@@ -834,6 +834,22 @@ def api_decide(h, qs, aid):
 
 # ---------------- 事件流 ----------------
 
+def _for_ui(ev):
+    """发给界面的一条事件：工具结果里带给模型看的原图不发（版本 38）。
+    读扫描件时每个工具结果带着几页原图（一页三四百 KB 的 base64），界面从来不显示它们，以前却照发：
+    读完 40 页的对话，界面一打开就要拉 17 MB；几百页的就是上百 MB，页面会卡住。现在只告诉界面有几张。
+    账本里的记录不动，模型照样看得到图。用户消息里的图是界面要显示的缩略图，不在这里处理。"""
+    if not isinstance(ev, dict) or ev.get("type") != "tool_result":
+        return ev
+    payload = ev.get("payload")
+    if not isinstance(payload, dict) or not (payload.get("images") or payload.get("image")):
+        return ev
+    slim = {k: v for k, v in payload.items() if k not in ("images", "image")}
+    images = payload.get("images")
+    slim["image_count"] = len(images) if isinstance(images, list) and images else 1
+    return {**ev, "payload": slim}
+
+
 @route("GET", "/api/events")
 def api_events(h, qs):
     rt = h.rt
@@ -854,7 +870,7 @@ def api_events(h, qs):
         last = since
 
         def out(ev):
-            data = json.dumps(ev, ensure_ascii=False, default=str)
+            data = json.dumps(_for_ui(ev), ensure_ascii=False, default=str)
             line = ("id: %d\n" % ev["seq"] if ev.get("seq") else "") + "data: " + data + "\n\n"
             h.wfile.write(line.encode("utf-8"))
             h.wfile.flush()
