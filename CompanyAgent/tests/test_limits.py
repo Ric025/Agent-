@@ -58,7 +58,7 @@ class Settings(ApiCase):
             self.assertEqual(self.req("POST", "/api/settings", {"desktop": item})[0], 400)
         for value in (-1, True, None, 2.5, "0", 86401):
             self.assertEqual(self.req("POST", "/api/settings", {"budgets": {"reconnect_seconds": value}})[0], 400)
-        self.assertEqual(self.e.cfg.get("budgets", "reconnect_seconds"), 120)
+        self.assertEqual(self.e.cfg.get("budgets", "reconnect_seconds"), 1800)      # 版本 39：2 分钟 → 30 分钟
         for switch, value in [(False, 0), (True, 86400)]:
             self.assertEqual(self.req("POST", "/api/settings", {"desktop": {"enabled": switch},
                                                                  "budgets": {"reconnect_seconds": value}})[0], 200)

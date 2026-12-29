@@ -5,7 +5,7 @@
 from __future__ import annotations
 import json, threading, time
 from . import context, hooks, policy
-from .llm import Cancelled, LLMError, OpenAIClient, RETRY_HINTS
+from .llm import Cancelled, LLMError, LONGER_REPLY, OpenAIClient, RETRY_HINTS
 from .store import digest_of, new_id
 from .tools import available, to_text
 from . import toolbatch, toolflow
@@ -371,6 +371,12 @@ class Runner:
             delivery = "" if planned or standalone or scan else completion.delivery_report_hint(self.ctx)
             closed = direct
             final_scan = False
+            # 全放行（版本 39）：连续失败到了次数不停下来，这一次请求里提醒模型换办法或者跳过这一项
+            soft, hard = self.failure_limits()
+            tip = ""
+            if soft < hard and self.counters.failures >= soft and not standalone:
+                from . import autonomy
+                tip = autonomy.FAILURE_HINT % self.counters.failures
             try:
                 while True:
                     if planned:
@@ -381,8 +387,9 @@ class Runner:
                         messages = [*messages[:-1], {"role": "user", "content": scan.final_hint}]
                         final_scan, scan = True, None
                     request = messages
-                    if retries or guidance:
-                        prompt = messages[0]["content"] + "\n" + ("\n".join(retries.values()) if retries else guidance)
+                    if retries or guidance or tip:
+                        extra = "\n".join(retries.values()) if retries else guidance
+                        prompt = messages[0]["content"] + "\n" + "\n".join(x for x in (extra, tip) if x)
                         request = [dict(messages[0], content=prompt), *messages[1:]]
                     report_only, no_tools = reading.report_mode(closed, direct, retries, isolated=bool(standalone))
                     if final_scan or delivery:
@@ -440,6 +447,11 @@ class Runner:
                         if e.kind in RETRY_HINTS and e.kind not in retries and not ev.is_set():
                             retries[e.kind] = RETRY_HINTS[e.kind]
                             self.rt.emit(self.sid, "model_retry", {"reason": e.kind}, revision=rev)
+                            continue
+                        if e.kind == "output_limit" and "output_limit_again" not in retries and not ev.is_set():
+                            # 版本 39：按"精简"重试之后还是写不下，再给一次机会，告诉它怎么拆
+                            retries["output_limit_again"] = LONGER_REPLY
+                            self.rt.emit(self.sid, "model_retry", {"reason": e.kind, "again": True}, revision=rev)
                             continue
                         if standalone or resized or e.kind != "context" or getattr(e, "window", None) is None:
                             raise
@@ -516,7 +528,7 @@ class Runner:
                 return None
             if not (res.content or "").strip() and not res.tool_calls:
                 self.counters.failures += 1
-                if self.counters.failures >= (self.budget("max_failures") or 4):
+                if self.counters.failures >= self.failure_limits()[1]:
                     self.rt.emit(self.sid, "error", {"text": "模型连续返回空回复"})
                     return ("paused", "连续失败")
                 return None
@@ -709,11 +721,16 @@ class Runner:
             write_result(rt, sid, call, False, toolflow.Issue(ro, "scope_denied"))
             return self.after(False)
         setting = store.tool_setting(tool.name)
-        mode = self.cfg.get("approval_mode") or "auto"
+        mode = policy.mode_of(self.cfg)
         if self.sub:
             decision = policy.sub_decide(risk, mode, setting)        # 子代理不能问人：主对话要先问的，它不做（版本 31）
         else:
-            decision = policy.decide(risk, mode, setting)
+            decision = policy.decide(risk, mode, setting, wanted=self.wanted(tool, args, risk))
+        if decision == "refuse" and not self.sub:
+            # 全放行不弹卡（版本 39，agent/autonomy.py）：用户没要的删除、改原件、提交、存技能，不做，把原因告诉模型
+            from . import autonomy
+            self.reject(call, toolflow.Issue(autonomy.refuse_text(risk, tool.name), "not_requested"), amsg["revision"])
+            return self.after(False)
         # 钩子（docs/钩子.md）：工具执行之前、批准之前。能拦下，或者要求先问用户；不能放宽
         hk = hooks.pre_tool(self.ctx, tool, args, risk, call.get("id")) if decision not in ("deny", "refuse") else None
         if hk and hk["decision"] == "deny":
@@ -747,7 +764,20 @@ class Runner:
                 rt.emit(sid, "approval_requested", display)
             return self.wait_approval(store.action(a["id"]), call)
         store.set_action(a["id"], "approved")
+        if risk == "original" and not self.sub:
+            # 全放行、用户明说要直接改原件：不弹卡，但和批准卡一样记下这一刻原件的指纹，动手前照样核对
+            from .tools.fs import original_snapshot
+            rt.emit(sid, "auto_grant", {"action_id": a["id"], "call_id": call["id"], "tool": tool.name, "risk": risk,
+                                        "original_snapshot": original_snapshot(self.ctx, tool.name, args)})
         return self.execute(store.action(a["id"]), call, "自动放行")
+
+    def wanted(self, tool, args, risk):
+        """全放行下"用户要了才做"的那几种：用户这一轮要没要。别的方式、别的级别不用算（返回 None）。"""
+        mode = policy.mode_of(self.cfg)
+        if self.sub or risk not in policy.FULL_WANTED or mode != "full" or risk in mode.confirm:
+            return None
+        from . import autonomy
+        return autonomy.wanted(self.ctx, tool.name, args, risk)
 
     def _touch(self, name):
         """不按需加载时只记"用过的组"（之后打开按需加载也照样带着）；子代理不记。"""
@@ -761,9 +791,13 @@ class Runner:
 
     def _blocked(self, call, name, args, n):
         """拦下重复的调用：给模型一条结果，记 loop_guard 事件。被拦之后又发同样的调用：停下来问用户。"""
-        from . import toolsets
+        from . import autonomy, toolsets
         again = self.guard.block(call["id"], name, args)
         self.rt.emit(self.sid, "loop_guard", {"tool": name, "count": n, "call_id": call["id"]})
+        if again and not self.sub and autonomy.is_full(self.cfg):
+            # 全放行不停下来等人点继续（版本 39）：还是不执行，换一句更重的话，算一次失败
+            self.reject(call, toolflow.Issue(autonomy.GUARD_AGAIN, "loop_guard"), self.store.session(self.sid)["revision"])
+            return self.after(False)
         self.reject(call, toolsets.GUARD_TEXT, self.store.session(self.sid)["revision"])
         if again:
             self.notice(toolsets.GUARD_STOP_TEXT)
@@ -837,7 +871,7 @@ class Runner:
                 now = tool.risk_of(self.ctx, args)
             except Exception:
                 now = "overwrite"
-            if policy.drifted(a["risk"], now, self.cfg.get("approval_mode") or "auto", store.tool_setting(tool.name)):
+            if policy.drifted(a["risk"], now, policy.mode_of(self.cfg), store.tool_setting(tool.name)):
                 store.set_action(a["id"], "voided")
                 store.audit(sid, a, decision, "作废：执行前情况有变")
                 write_result(rt, sid, call, False, DRIFT_TEXT, a["id"])
@@ -846,7 +880,7 @@ class Runner:
         with rt.cv:
             if self._check_flags() or store.session(sid)["revision"] != a["revision"]:
                 return None
-            start = rt.start_tool_action(a, sub=self.sub)
+            start = rt.start_tool_action(a, sub=self.sub, wanted=self.wanted(tool, args, a["risk"]))
             if start != "allow":
                 write_result(rt, sid, call, False, DISABLED_TEXT if start == "deny" else DRIFT_TEXT, a["id"])
                 return None
@@ -891,11 +925,20 @@ class Runner:
             self.counters.failures = 0
             return None
         self.counters.failures += 1
-        limit = self.budget("max_failures") or 4
-        if self.counters.failures >= limit:
+        soft, hard = self.failure_limits()
+        if self.counters.failures >= hard:
             self.notice("连续 %d 次操作没有成功，先停下来。看一下错误，需要的话点继续。" % self.counters.failures)
             return ("paused", "连续失败")
+        if self.counters.failures == soft:
+            from . import autonomy
+            self.notice(autonomy.FAILURE_NOTICE % self.counters.failures)
         return None
+
+    def failure_limits(self):
+        """(提醒, 停下)。全放行下到了次数先提醒模型换办法，3 倍才停（版本 39，agent/autonomy.py）；子代理和别的方式照旧。"""
+        from . import autonomy
+        base = self.budget("max_failures") or 4
+        return (base, base) if self.sub else autonomy.failure_limits(self.cfg, base)
 
     # ---- 向用户提问 ----
     def ask(self, question, options):

@@ -59,9 +59,13 @@ class Pairing(unittest.TestCase):
         self.assertTrue(chrome_relay.host_ok("about:blank", sites))
         for u in ("https://example.com/", "file:///etc/passwd", "javascript:alert(1)", "https://oa.example.com.evil.io/"):
             self.assertFalse(chrome_relay.host_ok(u, sites), u)
-        for mode in ("manual", "auto", "full"):
+        for mode in ("manual", "auto", policy.Mode("full", ["own_submit"])):
             self.assertEqual(policy.decide("own_submit", mode), "ask")
-        self.assertEqual(policy.decide("own_submit", "full", "allow"), "ask")      # 设成"总是允许"也照样问
+            self.assertEqual(policy.decide("own_submit", mode, "allow"), "ask")    # 设成"总是允许"也照样问
+        # 全放行（版本 39）不弹卡：用户的话里让提交、发送了才做；没让的不提交（填好、停在提交之前），工具设置不顶用
+        self.assertEqual(policy.decide("own_submit", "full"), "refuse")
+        self.assertEqual(policy.decide("own_submit", "full", "allow"), "refuse")
+        self.assertEqual(policy.decide("own_submit", "full", None, wanted=True), "allow")
         self.assertEqual(policy.decide("own_submit", "full", "deny"), "deny")
         self.assertEqual(policy.decide("submit", "full"), "allow")                  # 程序自己的浏览器照旧
 

@@ -57,6 +57,9 @@ def wait_until(pred, timeout=5.0, step=0.02):
 TEST_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": "", "api_key": "", "internal": True}
 
 
+LEGACY_CONFIRM = ("delete", "original", "own_submit", "native_input", "skill")     # 版本 38 及以前全放行下仍然弹卡的那几种
+
+
 class Env:
     """一套临时环境：数据目录 + 工作区目录 + 运行时。"""
 
@@ -68,7 +71,10 @@ class Env:
         os.makedirs(self.root, exist_ok=True)
         self.cfg = Config(self.home)
         # 旧内核的测试固定用旧内核；新内核的测试（test_lg_*.py）传 kernel="langgraph"
-        patch = {"approval_mode": mode, "kernel": "builtin"}
+        # full_confirm：版本 39 起全放行默认不弹确认卡（tests/test_full_autonomy.py 测的是这个默认）。
+        # 这之前写的几百个测试用全放行跑流程，顺带验证批准卡本身的机制（卡上记的指纹、等批准时暂停、批准后情况变了作废……）。
+        # 这些机制在「自动」「每步都问」下照旧在用，所以老测试保留原来的条件：全放行下这几种仍然弹卡。
+        patch = {"approval_mode": mode, "kernel": "builtin", "full_confirm": list(LEGACY_CONFIRM)}
         if "endpoints" not in cfg_patch:
             # 程序默认一条模型都不预填（版本 34）。测试要有一条，放一条和以前的默认值一样的
             patch["endpoints"] = [dict(TEST_ENDPOINT)]

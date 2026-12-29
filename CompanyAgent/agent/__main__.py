@@ -121,6 +121,13 @@ def run(a, cfg, splash=False):
             except (ValueError, OSError):
                 pass
     srv.start()
+    try:
+        from . import power
+        awake = power.KeepAwake(rt)     # 任务在跑的时候不让电脑自动睡眠（版本 39）
+        awake.start()
+    except Exception as e:
+        awake = None
+        print("提示：没能开启“任务运行时不自动睡眠”：%s" % e, file=sys.stderr)
     print("CompanyAgent 已启动%s。" % ("（演示模式：假模型）" if a.mock else ""))
     # 输出进了日志文件时不把令牌写进去（日志可能会发给管理员看）
     print("在浏览器打开：" + (url.split("?")[0] + "?t=…" if a.quiet else url), flush=True)
@@ -164,6 +171,8 @@ def run(a, cfg, splash=False):
             pass
     finally:
         print("正在退出……", flush=True)
+        if awake is not None:
+            awake.stop.set()
         srv.stop()
         rt.shutdown()
         instance.clear_running(cfg.home)

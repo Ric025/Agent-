@@ -582,7 +582,7 @@ def check_bound(ctx, a):
     if not act or act.get("tool") != "browser_do":
         return
     cfg = _cfg(ctx)
-    mode = (cfg.get("approval_mode") if cfg is not None else None) or "auto"
+    mode = policy.mode_of(cfg) if cfg is not None else "auto"
     now = a["display"].get("title") or ""
     if policy.drifted(act.get("risk"), a["risk"], mode, store.tool_setting("browser_do")):
         raise ToolError(BOUND_TEXT % (policy.RISK_LABEL.get(act.get("risk"), act.get("risk")), now))

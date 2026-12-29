@@ -27,9 +27,14 @@ def tc(*calls, content=""):
 
 class Policy(unittest.TestCase):
     def test_original_always_asks(self):
-        for mode in ("manual", "auto", "full"):
+        for mode in ("manual", "auto", policy.Mode("full", ["original"])):
             for setting in (None, "allow", "ask"):
                 self.assertEqual(policy.decide("original", mode, setting), "ask", (mode, setting))
+        # 全放行（版本 39）不弹卡：用户的话里说了直接改才改，没说的不改（另存一份），都不停下来等人
+        for setting in (None, "allow"):
+            self.assertEqual(policy.decide("original", "full", setting), "refuse")
+            self.assertEqual(policy.decide("original", "full", setting, wanted=True), "allow")
+        self.assertEqual(policy.decide("original", "full", "ask", wanted=True), "ask")
         self.assertEqual(policy.decide("original", "full", "deny"), "deny")
         self.assertTrue(policy.always_asks("original"))
         self.assertEqual(policy.decide("overwrite", "full"), "allow")         # 改助手自己做的：和原来一样

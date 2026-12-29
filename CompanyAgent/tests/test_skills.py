@@ -21,11 +21,17 @@ def save(name="monthly-reconcile", description="每月应收对账：用户说�
 
 class Policy(unittest.TestCase):
     def test_decide(self):
-        for mode in ("manual", "auto", "full"):
+        for mode in ("manual", "auto", policy.Mode("full", ["skill"])):
             self.assertEqual(policy.decide("skill", mode, None), "ask", mode)
             self.assertEqual(policy.decide("skill", mode, "ask"), "ask", mode)
             self.assertEqual(policy.decide("skill", mode, "allow"), "allow", mode)
             self.assertEqual(policy.decide("skill", mode, "deny"), "deny", mode)
+        # 全放行（版本 39）不弹卡：用户的话里提了技能才存；设成"总是允许"的照旧直接存
+        self.assertEqual(policy.decide("skill", "full", None), "refuse")
+        self.assertEqual(policy.decide("skill", "full", None, wanted=True), "allow")
+        self.assertEqual(policy.decide("skill", "full", "allow"), "allow")
+        self.assertEqual(policy.decide("skill", "full", "ask", wanted=True), "ask")
+        self.assertEqual(policy.decide("skill", "full", "deny"), "deny")
         self.assertEqual(policy.RISK_LABEL["skill"], "技能")
         from agent.tools import load_all
         load_all()

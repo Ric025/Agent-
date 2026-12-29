@@ -259,9 +259,10 @@ class JsonToolBackend:
         return self.client._call(self.ep, messages, tools, on_delta, cancel, self.max_tokens, None, use_json=True)
 
 
-def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None, full=None, for_summary=False):
+def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None, full=None, for_summary=False, boost=1):
     """按一个端点的配置建 ChatOpenAI。参数名见 reference.langchain.com 的 ChatOpenAI 页面。
-    window：这个端点实际的上下文窗口（版本 22）；给了就让最大输出不超过它的四分之一。"""
+    window：这个端点实际的上下文窗口（版本 22）；给了就让最大输出不超过它的四分之一。
+    boost：上一次回复写到一半被长度上限截断，这一次把输出上限放大几倍（版本 39），仍然不超过窗口的四分之一。"""
     from langchain_openai import ChatOpenAI
     from .. import context, egress, modelprotocol
     ep = dict(ep)                          # 地址、模型和凭据固定在建客户端的这一刻。
@@ -272,6 +273,8 @@ def chat_openai(cfg, ep, callbacks=None, streaming=True, window=None, full=None,
               temperature=mc.get("temperature", 0.3), timeout=mc.get("timeout", 180),
               max_tokens=context.max_output(cfg, window, None, ep, full), max_retries=0,    # 重试交给 ModelRetryMiddleware
               streaming=bool(streaming), use_responses_api=False)        # vLLM 只有 Chat Completions
+    if boost and boost > 1:
+        kw["max_tokens"] = min(kw["max_tokens"] * int(boost), max(kw["max_tokens"], int(window) // 4) if window else kw["max_tokens"] * int(boost))
     if streaming:
         kw["stream_usage"] = True
     if for_summary:

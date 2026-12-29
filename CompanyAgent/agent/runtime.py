@@ -1348,14 +1348,16 @@ class Runtime:
             self.store.audit(a["session_id"], a, "已禁用", "未执行")
             return True
 
-    def start_tool_action(self, a, *, sub=False):
-        """与暂停、禁用和批准方式变更共用临界区。自动放行不能冒充用户对这个动作的批准。"""
+    def start_tool_action(self, a, *, sub=False, wanted=None):
+        """与暂停、禁用和批准方式变更共用临界区。自动放行不能冒充用户对这个动作的批准。
+        wanted：全放行下"用户要了才做"的那几种，调用方按用户的话算好的结果（agent/autonomy.py）。"""
         from . import policy
         with self.cv, self.cfg.sync_lock:
             if self.action_disabled(a):
                 return "deny"
-            decide = policy.sub_decide if sub else policy.decide
-            current = decide(a["risk"], self.cfg.get("approval_mode") or "auto", self.store.tool_setting(a["tool"]))
+            mode, setting = policy.mode_of(self.cfg), self.store.tool_setting(a["tool"])
+            current = (policy.sub_decide(a["risk"], mode, setting) if sub
+                       else policy.decide(a["risk"], mode, setting, wanted=wanted))
             if current != "allow" and not self.store.one(
                     "SELECT 1 FROM events WHERE session_id=? AND type='approval_decided' "
                     "AND json_extract(payload,'$.action_id')=? AND json_extract(payload,'$.allow')=1 LIMIT 1",

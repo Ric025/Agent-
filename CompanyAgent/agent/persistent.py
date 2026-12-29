@@ -100,9 +100,22 @@ def _seconds(ctx):
     return max(0, seconds)
 
 
+MAX_BACKOFF = 30
+
+
+def _call_cap(ctx):
+    """一次模型请求从发出到报错，最多算这么久。超出的部分是电脑睡着了，不算进重连窗口。"""
+    timeout = ctx.cfg.get("model", "timeout", default=180)
+    return (timeout if type(timeout) in (int, float) and 0 < timeout <= 3600 else 180) + 30
+
+
 def infer(ctx, fn, cancel):
-    """对一次未提交的请求退避重连。重试前由原客户端重新核对端点和资料外传策略。"""
-    deadline, attempt = None, 0
+    """对一次未提交的请求退避重连。重试前由原客户端重新核对端点和资料外传策略。
+
+    版本 39：窗口从 2 分钟加到 30 分钟（budgets.reconnect_seconds）。公司 GPU 服务器重启、换模型要十几分钟，
+    长任务跑到一半碰上，以前 2 分钟就停下来等人点继续。窗口只算真正花在等待和重试上的时间：
+    电脑合盖睡了几个小时再醒，时钟一下跳过去，以前会被当成"已经连不上几个小时"直接放弃。"""
+    budget, spent, mark, waited, attempt = None, 0.0, None, 0.0, 0
     while True:
         try:
             answer = fn()
@@ -112,15 +125,19 @@ def infer(ctx, fn, cancel):
             if cancel.is_set() or ctx.rt.closing:
                 raise Cancelled() from None
             floor = server_wait(exc)
-            if deadline is None:
+            now = time.monotonic()
+            if budget is None:
                 seconds = _seconds(ctx)
                 # 明确给出重试时间的服务仍在线。新任务也能等候，不把普通的首轮失联当成长任务重放。
                 if not seconds or not (floor or progressed(ctx.store, ctx.sid) or _active_plan(ctx)):
                     raise
-                deadline = time.monotonic() + seconds
-            remaining = deadline - time.monotonic()
-            delay = backoff(min(15, 2 ** min(attempt, 4)), floor)
-            if remaining < delay:
+                budget = seconds
+            else:
+                spent += min(max(0.0, now - mark), waited + _call_cap(ctx))
+                budget = min(budget, _seconds(ctx))
+            mark = now
+            delay = backoff(min(MAX_BACKOFF, 2 ** min(attempt, 5)), floor)
+            if budget - spent < delay:
                 raise
             attempt += 1
             event = {"reason": "reconnect", "attempt": attempt, "delay": delay}
@@ -133,7 +150,8 @@ def infer(ctx, fn, cancel):
                                     % max(1, round(delay))})
             if cancel.wait(delay) or ctx.rt.closing:
                 raise Cancelled() from None
-            if time.monotonic() >= deadline or not _seconds(ctx):
+            waited = delay
+            if not _seconds(ctx):
                 raise
             continue
         if attempt:

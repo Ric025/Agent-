@@ -49,6 +49,13 @@ _CLAIM = re.compile(r"已(?:经|成功)?(?:为你|帮你|为您|按要求|按需
 _PARTIAL = re.compile(r"无法|失败|尚未|未能|未完成|未核实|未生成|未写入|未保存|没有生成|缺少|读不到|打不开|拒绝|不支持|尚缺|未读完|"
                       r"\b(?:unable|could not|failed|denied|incomplete)\b", re.I)
 MAX_RETRIES = 2
+FULL_RETRIES = 30      # 全放行下一轮里最多催这么多次（见 review）
+
+
+def _full(ctx):
+    from . import autonomy
+    rt = getattr(ctx, "rt", None)
+    return rt is not None and autonomy.is_full(rt.cfg)
 
 
 _SLIDE_REQUEST = re.compile(
@@ -803,11 +810,19 @@ def review(ctx, answer, retries, *, draft=None):
             or (not claim and _confirmed_no_overwrite(ctx, user["seq"], issues, answer))):
         # 已如实交代不能完成的原因，保留明细和队列的正常处理，不重新下发有歧义的工作。
         return display, None, {"goal_warning": "仍有未核实项。" + detail}
-    history = ctx.store.one(
-        "SELECT COUNT(*) AS n FROM events WHERE session_id=? AND seq>MAX(?,COALESCE(("
-        "SELECT MAX(seq) FROM events WHERE session_id=? AND type='status' AND json_extract(payload,'$.status')='paused'"
-        "),0)) AND type='model_retry' AND json_extract(payload,'$.reason')='completion'",
-        (ctx.sid, user["seq"], ctx.sid))
+    counted = ("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND seq>MAX(?,COALESCE(("
+               "SELECT MAX(seq) FROM events WHERE session_id=? AND type='status' AND json_extract(payload,'$.status')='paused'"
+               "),0)) AND type='model_retry' AND json_extract(payload,'$.reason')='completion'")
+    history = ctx.store.one(counted, (ctx.sid, user["seq"], ctx.sid))
+    if 0 < history["n"] < FULL_RETRIES and _full(ctx):
+        # 全放行（版本 39）：长任务里模型每做几项就收一次尾。以前一轮只催两次，第三次就停下来等人点继续。
+        # 现在看上一次催完有没有真动手：动了手再收尾的，重新计数；光说不做的，还是两次就停。一轮总共最多催 FULL_RETRIES 次。
+        worked = ctx.store.one(
+            "SELECT MAX(seq) AS seq FROM events WHERE session_id=? AND seq>? AND type='tool_result' "
+            "AND json_extract(payload,'$.ok')=1 AND json_extract(payload,'$.tool') NOT IN ('todo_write','write_todos','ask_user')",
+            (ctx.sid, user["seq"]))
+        if worked and worked["seq"]:
+            history = ctx.store.one(counted, (ctx.sid, worked["seq"], ctx.sid))
     interrupted = ctx.store.one(
         "SELECT 1 FROM actions WHERE session_id=? AND state IN ('denied','unknown','voided') AND "
         "call_id IN (SELECT json_extract(payload,'$.call_id') FROM events WHERE session_id=? AND seq>? "

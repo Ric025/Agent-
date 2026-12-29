@@ -19,7 +19,7 @@ from ..loop import OVERFLOW_NOTE
 from ..loop import (UNKNOWN_TEXT, VOID_TEXT, DISABLED_TEXT, DENIED_TEXT, denied_text, MISMATCH_TEXT, TERMINAL, Counters,
                     action_for, result_fields, Shutdown, with_display, write_result)
 from .. import capability, pageview, scanread
-from ..llm import ARGUMENT_ERROR, LLMError, RETRY_HINTS, check_finish
+from ..llm import ARGUMENT_ERROR, LLMError, LONGER_REPLY, RETRY_HINTS, check_finish
 from ..store import digest_of, new_id
 from ..tools import ToolError, available, to_text
 from .. import toolbatch, toolflow
@@ -147,6 +147,8 @@ class TaskKernel:
             self.tools[toolsets.TOOL_LOAD] = self.toolset.load_tool()
         self.guard = toolsets.LoopGuard(toolsets.guard_limit(self.cfg))
         self.guard_stop = False          # 被拦下的调用又发了一次：下一次调模型前停下来
+        self.output_boost = 1            # 回复被长度上限截断后，这一次请求把输出上限放大几倍（版本 39）
+        self.boost_off = False           # 放大之后服务不收：这次运行里不再放大
         if not sub and hasattr(self.counters, "toolset"):
             self.counters.toolset = self.toolset      # /状态 读运行中的那一份
         system = context.system_prompt(self.rt, self.ws, sub, mode=self.ctx.mode)
@@ -211,7 +213,7 @@ class TaskKernel:
         if self.sub and self.parent_changed():
             raise Abort("stale")
         c = self.counters
-        if c.failures >= (self.budget("max_failures") or 4):
+        if c.failures >= self.failure_limits()[1]:
             raise Abort("stop", "paused", "连续失败")
         if model and not self.sub:
             minutes = context.limit_of(self.budget("max_minutes"))          # 0 = 不限（版本 33 起的默认）
@@ -282,15 +284,24 @@ class TaskKernel:
         return ToolMessage(content=text, tool_call_id=call.get("id"), name=call.get("name") or name,
                            status="success" if ok else "error")
 
+    def failure_limits(self):
+        """(提醒, 停下)。全放行下到了次数先提醒模型换办法，3 倍才停（版本 39，agent/autonomy.py）；子代理和别的方式照旧。"""
+        from .. import autonomy
+        base = self.budget("max_failures") or 4
+        return (base, base) if self.sub else autonomy.failure_limits(self.cfg, base)
+
     def after(self, ok):
         """记连续失败次数，到上限发提示；真正停下在下一次 check_flags。"""
         if ok:
             self.counters.failures = 0
             return
         self.counters.failures += 1
-        limit = self.budget("max_failures") or 4
-        if self.counters.failures == limit:
+        soft, hard = self.failure_limits()
+        if self.counters.failures == hard:
             self.notice("连续 %d 次操作没有成功，先停下来。看一下错误，需要的话点继续。" % self.counters.failures)
+        elif self.counters.failures == soft:
+            from .. import autonomy
+            self.notice(autonomy.FAILURE_NOTICE % self.counters.failures)
 
     # ================= 批准判定 =================
     def validate_call(self, tool, call, info):
@@ -312,10 +323,44 @@ class TaskKernel:
         # 子代理不能问人（版本 31）：主对话做要先问的事、钩子要求先问的事，它不做，把原因告诉模型
         if self.sub:
             risk = self.risk(tool, args)
-            d = policy.sub_decide(risk, self.cfg.get("approval_mode") or "auto", self.store.tool_setting(tool.name))
+            d = policy.sub_decide(risk, policy.mode_of(self.cfg), self.store.tool_setting(tool.name))
             if d == "refuse" or (d == "allow" and hk and hk["decision"] == "ask"):
                 return toolflow.Issue(policy.sub_refuse_text(risk), "scope_denied")
-        return None
+            return None
+        # 全放行不弹卡（版本 39，agent/autonomy.py）：删除、改原件、在用户的 Chrome 里提交、存技能，
+        # 用户自己的话里要了才做；没要的不做，把原因和替代办法告诉模型，任务接着往下走。
+        return self.unrequested(tool, args)
+
+    def wanted(self, tool, args, risk):
+        """全放行下"用户要了才做"的那几种：用户这一轮要没要。别的方式、别的级别不用算（返回 None）。"""
+        mode = policy.mode_of(self.cfg)
+        if self.sub or risk not in policy.FULL_WANTED or mode != "full" or risk in mode.confirm:
+            return None
+        from .. import autonomy
+        return autonomy.wanted(self.ctx, tool.name, args, risk)
+
+    def unrequested(self, tool, args):
+        """全放行下这一步系统不做（用户没要）→ 给模型看的说明；否则 None。"""
+        if self.sub or policy.mode_of(self.cfg) != "full":
+            return None
+        risk = self.risk(tool, args)
+        if risk not in policy.FULL_WANTED:
+            return None
+        d = policy.decide(risk, policy.mode_of(self.cfg), self.store.tool_setting(tool.name), wanted=self.wanted(tool, args, risk))
+        if d != "refuse":
+            return None
+        from .. import autonomy
+        return toolflow.Issue(autonomy.refuse_text(risk, tool.name), "not_requested")
+
+    def grant(self, a, tool, args):
+        """全放行、用户明说了要直接改原件：不弹卡，但和批准卡一样把这一刻原件的指纹记下来，
+        动手前照样核对（tools/fs.py 的 _check_change），中途被别人改过就不覆盖。"""
+        if a.get("risk") != "original" or self.sub or self.asked(a.get("call_id")):
+            return
+        from ..tools.fs import original_snapshot
+        self.rt.emit(self.sid, "auto_grant", {
+            "action_id": a["id"], "call_id": a.get("call_id"), "tool": a["tool"], "risk": a["risk"],
+            "original_snapshot": original_snapshot(self.ctx, a["tool"], args)})
 
     def hook_gate(self, tool, args, cid):
         """钩子（docs/钩子.md）：工具执行之前、批准之前。能拦下，或者要求先问用户；不能放宽。
@@ -334,9 +379,10 @@ class TaskKernel:
         setting = self.store.tool_setting(tool.name)
         if self.sub:
             # 子代理不能问人：要问的在 validate_call 里就拒了；这里兜底，万一走到也按"要问"处理（不会执行）
-            d = policy.sub_decide(self.risk(tool, args), self.cfg.get("approval_mode") or "auto", setting)
+            d = policy.sub_decide(self.risk(tool, args), policy.mode_of(self.cfg), setting)
             return "ask" if d == "refuse" else d
-        d = policy.decide(self.risk(tool, args), self.cfg.get("approval_mode") or "auto", setting)
+        risk = self.risk(tool, args)
+        d = policy.decide(risk, policy.mode_of(self.cfg), setting, wanted=self.wanted(tool, args, risk))
         if d == "allow" and cid:
             hk = self.hook_gate(tool, args, cid)
             if hk and hk["decision"] == "ask":
@@ -364,6 +410,8 @@ class TaskKernel:
             return False                      # 重复的调用会被拦下（run_tool 里），不问人
         risk = self.risk(tool, args)
         d = self.decision(tool, args, cid)
+        if d == "refuse":
+            return False                      # 全放行下用户没要的：不问人，执行那一步把原因告诉模型
         with self.rt.cv:
             if self.asked(cid):
                 return True
@@ -383,6 +431,7 @@ class TaskKernel:
                 self.rt.emit(self.sid, "approval_requested", with_display(req, tool, self.ctx, args))
                 return True
             self.store.set_action(a["id"], "approved")
+            self.grant(a, tool, args)
             return False
 
     # ================= 执行工具 =================
@@ -501,6 +550,13 @@ class TaskKernel:
                 return self.blocked(call, tool.name, args, n)
             # 4. 判定（主任务正常情况下已在批准中间件的 when 里判过，这里是兜底）
             d = self.decision(tool, args, cid)
+            if d == "refuse":
+                if a is not None:
+                    store.set_action(a["id"], "voided")
+                    store.audit(sid, a, "未执行", "全放行：用户没有要求")
+                from .. import autonomy
+                return self.finish(call, False, toolflow.Issue(
+                    autonomy.refuse_text(self.risk(tool, args), tool.name), "not_requested"), a, count=True)
             if a is None:
                 a = store.add_action(sid, info["revision"], cid, tool.name, args, self.risk(tool, args))
             if d == "deny":
@@ -512,18 +568,24 @@ class TaskKernel:
                 store.audit(sid, a, "作废", "没有经过批准流程")
                 return self.finish(call, False, STALE_TEXT, a)
             store.set_action(a["id"], "approved")
+            self.grant(a, tool, args)
             return self.execute(store.action(a["id"]), call, request, handler, "自动放行")
 
     def blocked(self, call, name, args, n):
         """拦下重复的调用：给模型一条结果，记 loop_guard 事件。被拦之后又发同样的调用：下一次调模型前停下来问用户。"""
-        from .. import toolsets
-        if self.guard.block(call.get("id"), name, args):
+        from .. import autonomy, toolsets
+        text, again = toolsets.GUARD_TEXT, self.guard.block(call.get("id"), name, args)
+        keep = again and not self.sub and autonomy.is_full(self.cfg)
+        if keep:
+            # 全放行不停下来等人点继续（版本 39）：还是不执行，换一句更重的话，算一次失败——一直这样会撞上连续失败的上限
+            text = toolflow.Issue(autonomy.GUARD_AGAIN, "loop_guard")
+        elif again:
             self.guard_stop = True
         self.rt.emit(self.sid, "loop_guard", {"tool": name, "count": n, "call_id": call.get("id")})
         from ..readledger import reject_read
         info = self.call_info(call["id"])
-        denied = reject_read(self.store, self.sid, info["revision"], info["entry"], toolsets.GUARD_TEXT)
-        return self.finish(call, False, toolsets.GUARD_TEXT, denied)
+        denied = reject_read(self.store, self.sid, info["revision"], info["entry"], text)
+        return self.finish(call, False, text, denied, count=keep)
 
     def execute(self, a, call, request, handler, decision):
         store, sid, cid = self.store, self.sid, call.get("id")
@@ -550,11 +612,17 @@ class TaskKernel:
                 store.set_action(a["id"], "denied", {"by": "setting"})
                 store.audit(sid, a, "已禁用", "未执行")
                 return self.finish(call, False, DISABLED_TEXT, a)
+            if d == "refuse":
+                from .. import autonomy
+                store.set_action(a["id"], "voided")
+                store.audit(sid, a, decision, "未执行：全放行下用户没有要求")
+                return self.finish(call, False, toolflow.Issue(
+                    autonomy.refuse_text(self.risk(tool, a["args"]), tool.name), "not_requested"), a, count=True)
             if d == "ask":
                 store.set_action(a["id"], "voided")
                 store.audit(sid, a, decision, "作废：执行前情况有变")
                 return self.finish(call, False, STALE_TEXT, a)
-        elif policy.drifted(a["risk"], self.risk(tool, a["args"]), self.cfg.get("approval_mode") or "auto",
+        elif policy.drifted(a["risk"], self.risk(tool, a["args"]), policy.mode_of(self.cfg),
                             store.tool_setting(tool.name)):
             # 用户批准过的调用（版本 31）：批准的是当时那一级；动手前变成了另一级、而且那一级也要先问 → 不做，重新走批准
             store.set_action(a["id"], "voided")
@@ -565,7 +633,7 @@ class TaskKernel:
             self.check_flags()
             if self.session()["revision"] != a["revision"]:
                 raise Abort("restart")
-            start = self.rt.start_tool_action(a, sub=self.sub)
+            start = self.rt.start_tool_action(a, sub=self.sub, wanted=self.wanted(tool, a["args"], a["risk"]))
             if start != "allow":
                 return self.finish(call, False, DISABLED_TEXT if start == "deny" else STALE_TEXT, a)
         self.rt.emit(sid, "tool_started", with_display({"action_id": a["id"], "call_id": cid, "tool": a["tool"],
@@ -675,7 +743,16 @@ class TaskKernel:
             return told
         req = self.read_for_blind(req)
         req = self.choose_model(req)
+        soft, hard = self.failure_limits()
+        if soft < hard and self.counters.failures >= soft:
+            # 全放行（版本 39）：连续失败到了次数不停下来，这一次请求里提醒模型换办法或者跳过这一项
+            from .. import autonomy
+            system = req.system_message or SystemMessage(content=self.system)
+            prompt, tip = system.content, autonomy.FAILURE_HINT % self.counters.failures
+            req = req.override(system_message=system.model_copy(update={
+                "content": prompt + "\n" + tip if isinstance(prompt, str) else [*prompt, {"type": "text", "text": tip}]}))
         retries, auto, replacement, meta = set(), None, None, None
+        self.output_boost = 1
         planned = None if standalone else delegation.propose(self.ctx, self.tools, "args")
         scan = None
         if (not standalone and not planned and len(req.messages) >= 3 and isinstance(req.messages[-2], ToolMessage)
@@ -748,6 +825,13 @@ class TaskKernel:
                 scan.shrink(smaller.args[0])
                 self.rt.emit(self.sid, "model_retry", {"reason": "page_rebatch"}, revision=rev)
                 continue
+            except ModelUnavailable:
+                if self.output_boost > 1:
+                    # 放大输出上限之后这次请求没成（有的服务对 max_tokens 有硬上限）：按原来的上限再试，这次运行里不再放大
+                    self.output_boost, self.boost_off = 1, True
+                    self.rt.emit(self.sid, "model_retry", {"reason": "output_boost_refused"}, revision=rev)
+                    continue
+                raise
             finally:
                 self.reading_batch = False
                 self.hold_draft = False
@@ -762,22 +846,27 @@ class TaskKernel:
                     self.check_flags(model=True)
                     if self.session()["revision"] != rev or self.unfed():
                         raise Abort("restart")
-                    if exc.kind not in RETRY_HINTS or exc.kind in retries:
+                    again = exc.kind == "output_limit" and exc.kind in retries and "output_limit_again" not in retries
+                    if exc.kind not in RETRY_HINTS or (exc.kind in retries and not again):
                         raise ModelUnavailable(str(exc)) from exc
                     if exc.kind == "output_limit":
+                        # 版本 39：写到一半被截断，以前只提示"精简"重试一次，再截断就停下来等人。长文档、大表格精简不了。
+                        # 现在重试时把这一次的输出上限放大（2 倍、4 倍，不超过窗口的四分之一），并且多给一次机会、告诉它怎么拆。
+                        if not self.boost_off:
+                            self.output_boost = min(4, self.output_boost * 2)
                         ep = self.current_ep()
                         if ep and context.output_cut_at_window(
                                 self.cfg, ep, self.rt.caps.context_plan(ep), getattr(ai, "usage_metadata", None)):
                             compact_for_retry()
-                    retries.add(exc.kind)
-                    self.rt.emit(self.sid, "model_retry", {"reason": exc.kind}, revision=rev)
+                    retries.add("output_limit_again" if again else exc.kind)
+                    self.rt.emit(self.sid, "model_retry", {"reason": exc.kind, **({"again": True} if again else {})}, revision=rev)
                     if scan:
                         scan = None
                         guidance, direct = delegation.guidance(self.ctx)
                         closed = direct
                     system = req.system_message or SystemMessage(content=self.system)
                     prompt = system.content
-                    retry = RETRY_HINTS[exc.kind]
+                    retry = LONGER_REPLY if again else RETRY_HINTS[exc.kind]
                     hint = "\n" + retry if isinstance(prompt, str) else [{"type": "text", "text": retry}]
                     req = req.override(system_message=system.model_copy(update={"content": prompt + hint}))
                     continue
@@ -840,10 +929,11 @@ class TaskKernel:
                 continue
             # 空回复不写账本，算一次失败再问一次
             self.counters.failures += 1
-            if self.counters.failures >= (self.budget("max_failures") or 4):
+            if self.counters.failures >= self.failure_limits()[1]:
                 self.rt.emit(self.sid, "error", {"text": "模型连续返回空回复"})
                 raise Abort("stop", "paused", "连续失败")
             self.check_flags(model=True)
+        self.output_boost = 1
         proposal = (ai.model_copy(update={"content": "", "tool_calls": [auto], "additional_kwargs": {}})
                     if auto else replacement or ai)
         ai2, entries = self.normalize(proposal)
@@ -1368,10 +1458,11 @@ class TaskKernel:
         if not egress.current_endpoint(ep, self.cfg):
             raise NoModel("模型设置或资料外传权限已变化，已停止向原端点发送请求。")
         plan = capability.get(self.rt).context_plan(ep)
-        key = (ep, plan["window"], plan["full"], self.cfg.get("model"))
+        key = (ep, plan["window"], plan["full"], self.cfg.get("model"), self.output_boost)
         cached = self.endpoint_models.get(i)
         if cached is None or cached[0] != key:
-            model = chat_openai(self.cfg, ep, self.endpoint_callbacks, window=plan["window"], full=plan["full"])
+            model = chat_openai(self.cfg, ep, self.endpoint_callbacks, window=plan["window"], full=plan["full"],
+                                boost=self.output_boost)
             self.endpoint_models[i] = cached = (key, model)
         return cached[1]
 

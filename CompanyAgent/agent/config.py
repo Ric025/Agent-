@@ -4,7 +4,7 @@ import json, os, sys, copy, threading
 
 APP_NAME = "CompanyAgent"
 
-SETTINGS_VERSION = 35         # 设置文件是照哪一版的默认值存的（见 carry_over）
+SETTINGS_VERSION = 39         # 设置文件是照哪一版的默认值存的（见 carry_over）
 
 DEFAULTS = {
     "settings_version": SETTINGS_VERSION,
@@ -31,12 +31,19 @@ DEFAULTS = {
         # 手写的模型能力（只能写在配置文件里），形如 {"vision": false, "tools": true}；端点自己也可以写 caps 和 context_window
         "caps": {},
     },
-    "approval_mode": "auto",       # 全放行仍由 policy.ALWAYS_ASK 和技能设置约束
+    # 全放行（版本 39）：不弹确认卡。删除、改原件、在你的 Chrome 里提交、存技能，用户的话里要了才做（agent/autonomy.py）；
+    # 密码框、验证码、存密码的目录、资料外传照样拦。
+    "approval_mode": "auto",
+    # 全放行下仍然弹卡确认的动作级别，默认空（不弹）。可填 delete、original、own_submit、native_input、skill。
+    # 公司想保守一点的写在 site.json 里，例如 ["own_submit"]：全放行下在个人 Chrome 里提交仍然先问。
+    "full_confirm": [],
     # max_steps、max_minutes：连续做多少步、跑多久之后停下来问要不要继续。0 = 不限（版本 33 起的默认；
     # 以前是 40 步、30 分钟，读一份长文件就会撞上。Hermes、OpenClaw、Codex 默认都不按步数停）。
     # 卡在同一个动作上转圈（工具分组里的 loop_guard）和连续失败（max_failures）照样会停。
+    # 全放行下（版本 39）：连续失败到了 max_failures 先提醒模型换办法，3 倍才停；重复调用再发也不停，算失败。
     "budgets": {"max_steps": 0, "max_failures": 4, "max_minutes": 0,
-                "reconnect_seconds": 120,  # 已有操作进度时只重连未完成的模型请求，0 = 关闭额外重连
+                # 已有操作进度时只重连未完成的模型请求，0 = 关闭额外重连。版本 39：120 → 1800（服务器重启、换模型要十几分钟）
+                "reconnect_seconds": 1800,
                 # tool_result_chars：一个工具结果最多留多少字。0 = 自动，跟着模型的上下文大小走（版本 34；以前固定 6000）
                 # 子任务按进度持续工作，0 = 不限。显式指定正数时仍是硬上限。
                 "tool_result_chars": 0, "sub_agent_steps": 0},
@@ -99,6 +106,8 @@ DEFAULTS = {
                 "own": {"port": 18799, "sites": []}},
     # 操作桌面程序（第 3、7 节）：require_vision 要求模型能看图、能指位置
     "desktop": {"enabled": True, "require_vision": True},
+    # 任务在跑（或资料库在整理）的时候不让电脑自动睡眠（版本 39，agent/power.py）。等人批准、等人回答时不拦。
+    "power": {"keep_awake": True},
     # 资料库的语义检索（docs/两种模式.md 2.4）：向量模型由内网提供（OpenAI 兼容的 /v1/embeddings），off 时只用关键词检索。
     # query_prefix 只加在问题前面（Qwen3-Embedding 的要求）；dims 为 0 表示用模型给的长度
     "embedding": {"engine": "off", "base_url": "", "model": "", "api_key": "", "dims": 0, "batch": 16,       # 模型名不预填（版本 34）
@@ -198,6 +207,7 @@ OLD_DEFAULTS = (
     (34, ("budgets", "tool_result_chars"), 6000, 0),
     (34, ("model", "max_output"), 4096, 0),
     (35, ("budgets", "sub_agent_steps"), 10, 0),
+    (39, ("budgets", "reconnect_seconds"), 120, 1800),
 )
 OLD_ENDPOINT = {"name": "模型服务", "base_url": "http://127.0.0.1:8000/v1", "model": ""}     # 以前预先放着的那一条占位
 OLD_MODELS = (("asr", "Qwen/Qwen3-ASR-1.7B"), ("embedding", "Qwen/Qwen3-Embedding-0.6B"), ("rerank", "Qwen/Qwen3-Reranker-0.6B"))

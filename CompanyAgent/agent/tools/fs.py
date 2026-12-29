@@ -117,7 +117,8 @@ def _check_change(ctx, path):
     a = ctx.store.action(aid) if aid else None
     if a and a["risk"] == "original":
         if a["state"] in ("approved", "running") and a["session_id"] == ctx.sid:
-            for event in reversed(ctx.store.events(ctx.sid, types=("approval_requested",))):
+            # auto_grant：全放行下用户明说要直接改，没有弹卡，指纹记在这条事件里（版本 39）
+            for event in reversed(ctx.store.events(ctx.sid, types=("approval_requested", "auto_grant"))):
                 request = event["payload"]
                 if request.get("action_id") != aid:
                     continue
@@ -1029,7 +1030,7 @@ def restore_file(ctx, path, version=None):
             "note": "恢复之前的那份也留着，想撤回这次恢复，再恢复一次就行。"}
 
 
-@tool("delete_file", "删除工作区内的一个文件（会先移入回收目录，仍然必须得到用户同意）", {"path": S("文件路径")}, risk="delete",
+@tool("delete_file", "删除工作区内的一个文件（移入回收目录，可恢复）。用户原有的文件，用户让删才删", {"path": S("文件路径")}, risk="delete",
       output=O({"deleted": S(""), "recoverable_from": S("")}))
 def delete_file(ctx, path):
     p = policy.resolve(ctx.root, path, write=True)

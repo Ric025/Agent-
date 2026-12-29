@@ -229,7 +229,9 @@ class Guard(unittest.TestCase):
         self.assertEqual(decide("submit", "manual"), "ask")
         self.assertEqual(decide("submit", "auto"), "ask")
         self.assertEqual(decide("submit", "full"), "allow")
-        self.assertEqual(decide("delete", "full"), "ask")
+        self.assertEqual(decide("delete", "auto"), "ask")
+        self.assertEqual(decide("delete", "full"), "refuse")               # 全放行（版本 39）不弹卡：用户让删才点"删除"
+        self.assertEqual(decide("delete", "full", None, wanted=True), "allow")
 
 
 def pw_procs(home):

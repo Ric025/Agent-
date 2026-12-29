@@ -774,10 +774,12 @@
         if (p.ok) it.state = 'done';
         else if (p.code === 'unknown_result' || p.code === 'committed_unverified') it.state = 'unknown';
         else if (p.code === 'approval_rejected') it.state = 'denied';
-        else if (p.code === 'stale' || p.code === 'approval_changed' || p.code === 'approval_mismatch' || /^未执行/.test(text)) it.state = 'voided';
+        // not_requested（版本 39）：全放行下用户没要的删除、改原件、提交，系统没做——不是出错，按"没执行"显示
+        else if (p.code === 'stale' || p.code === 'approval_changed' || p.code === 'approval_mismatch' || p.code === 'not_requested' || /^未执行/.test(text)) it.state = 'voided';
         else if (/^用户拒绝/.test(text)) it.state = 'denied';
         else if (p.state === 'unknown' || /^此动作在执行中途程序中断/.test(text)) it.state = 'unknown';
         else it.state = 'failed';
+        it.unasked = p.code === 'not_requested';
         it.result = text;
         it.truncated = !!p.truncated;
         if (p.action_id) it.actionId = p.action_id;
@@ -3938,8 +3940,8 @@
   var MODES = [
     { id: 'manual', label: '每步都问', desc: '主任务默认逐步确认，包括读取文件。已授权的工具和无风险操作可直接执行。' },
     { id: 'auto', label: '自动', desc: '默认可在工作区读取、新建和做普通网页操作。读写工作区外文件、覆盖、执行代码或对外提交前先询问。' },
-    { id: 'full', label: '全放行', desc: '可直接读取工作区外普通文件、另存到允许的目录、执行代码和对外提交。'
-      + '删除、改原件、个人 Chrome 提交和 Windows 控件操作仍需确认。凭据目录仍受保护。' }
+    { id: 'full', label: '全放行', desc: '不弹确认，一直做完。可直接读工作区外的文件、另存到允许的目录、执行代码和对外提交。'
+      + '删你的文件、改原件、个人 Chrome 提交：你说了才做。凭据仍受保护。' }
   ];
 
   var PAGES = {
@@ -6911,6 +6913,7 @@
       // 第 3.8 节：重复的调用被程序拦下了
       it.looped ? h('span', { class: 'step-state step-loop', title: '同样的调用连续 ' + it.looped + ' 次结果都一样，这一次没有执行，让它换个做法',
         text: '重复的调用，已拦下' })
+        : it.unasked ? h('span', { class: 'step-state', title: '全放行下不弹确认：删你的文件、直接改原件、提交这几种，你的话里说了才做', text: '没做：你没让做' })
         : STEP_STATE[it.state] ? h('span', { class: 'step-state', text: STEP_STATE[it.state] }) : null,
       it.looped ? null : timeSpan('step-time', stepTiming(it), false),
       h('span', { class: 'step-chev', 'aria-hidden': 'true' }));
@@ -6990,7 +6993,7 @@
     var note = {
       'delete': '这一步会在网页上删除或付款，做了可能撤不回来。',
       submit: '提交以后可能撤不回来。先在网页面板里看一眼填的内容。',
-      // 版本 30：用你自己的 Chrome 时，提交用的是你登录着的账号；任何批准方式下都问，没有"以后都允许"
+      // 版本 30：用你自己的 Chrome 时，提交用的是你登录着的账号；每步都问、自动下都问，没有"以后都允许"（全放行不弹卡，见版本 39）
       own_submit: '会用你在 Chrome 里登录着的账号提交，提交以后可能撤不回来。先到 Chrome 里「助手」那组标签页看一眼填的内容。',
       external: it.tool === 'browser_open' ? '这个网站不在允许的名单里。' : '会访问公司外部的网络或系统。',
       native_input: '将操作当前桌面窗口。请确认程序、控件和内容，尤其是提交、删除和保存。',
@@ -14850,7 +14853,7 @@ var model = section('模型', '用哪个模型。可以添加多个：排在最�
     durations[0].text = '关闭';
     sec.appendChild(pick('模型掉线后自动重连多久', reconnect, durations,
       function (v) { return api('POST', '/api/settings', { budgets: { reconnect_seconds: v } }); },
-      '已有操作进度或服务明确指定重试时间时，默认额外尝试 120 秒。只重试未完成的模型回复，已执行的桌面动作不会重做。'));
+      '已有操作进度或服务明确指定重试时间时，默认额外尝试 30 分钟。只重试未完成的模型回复，已执行的桌面动作不会重做。'));
     if (browser && typeof browser === 'object') {
       var acts = limitValue(browser.max_actions);
       sec.appendChild(pick('一次最多在网页上点、填多少下', acts, limitChoices([40, 100], acts, '下'),

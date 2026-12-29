@@ -236,6 +236,11 @@ def check_reply(ctx, content, calls, tools, retries, key, *, report_only=False, 
         if "local_ocr" in retries:
             return content, attached_read(ctx, key), None, None
         return content, None, RETRY_NOTE, {"reason": "local_ocr"}
+    if calls and not report_only:
+        # 全放行（版本 39）：模型用 ask_user 只是讨一句"可以继续吗"，不去打扰用户，让它直接做
+        from . import autonomy
+        if asked := autonomy.needless_question(ctx, calls, key, retries):
+            return content, None, *asked
     if not report_only and tools and "read_file" in tools:
         ordered = _ordered_text_step(ctx, calls, key)
         if ordered:
@@ -285,6 +290,12 @@ def check_reply(ctx, content, calls, tools, retries, key, *, report_only=False, 
             result = completion.review(ctx, body, retries, draft=content if body != content else None)
             if result:
                 body, note, extra = result
+                meta = {**(meta or {}), **extra}
+        if not note and not report_only:
+            # 全放行（版本 39）：做到一半停下来问"是否继续"，或者只预告了下一步就收尾——不发出去，催它接着做
+            from . import autonomy
+            if nudge := autonomy.keep_going(ctx, body, retries):
+                note, extra = nudge
                 meta = {**(meta or {}), **extra}
         return body, None, note, meta
     return content, None, None, None

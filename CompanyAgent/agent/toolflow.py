@@ -11,6 +11,7 @@ from .tools import REGISTRY, ToolError, unknown_args_text, validate
 ERROR_CODES = frozenset((
     "tool_not_found", "disabled", "invalid_input", "invalid_output", "committed_unverified", "invalid_program", "incomplete_input",
     "scope_denied", "path_denied", "hook_denied", "approval_rejected", "approval_mismatch", "approval_changed",
+    "not_requested",        # 全放行不弹卡：用户没要的删除、改原件、提交，系统不做（版本 39，agent/autonomy.py）
     "cancelled", "stale", "timeout", "unknown_result", "loop_guard", "internal_error", "tool_error",
     "destination_exists", "vision_required", "image_budget", "office_unavailable", "office_source_changed",
     "office_unsupported_format", "office_input_too_large", "office_output_too_large", "office_invalid_output",

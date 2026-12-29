@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 
 # none 无风险 · read 只读 · create 新建 · overwrite 覆盖 · delete 删除 · exec 执行 · external 对外 · memory 记忆
-# · skill 技能（存成技能会影响以后所有同类任务：任何批准模式下都问，只有用户把工具设成"总是允许"才放行）
+# · skill 技能（存成技能会影响以后所有同类任务：每步都问、自动都问，只有用户把工具设成"总是允许"才放行；
+#   全放行不弹卡，用户的话里提了技能才存，见 FULL_WANTED）
 # · web 网页操作（每步都问时问，自动、全放行直接做）· submit 提交（每步都问、自动都问，全放行直接做）
 # · read_outside 读当前文件夹以外的文件（每步都问、自动都问，全放行直接读；存密码、密钥的地方任何方式都不读，见 is_secret）
-# · own_submit 在你自己的 Chrome 里提交（版本 30）：任何批准方式下都问，也不给"以后都允许"
+# · own_submit 在你自己的 Chrome 里提交（版本 30）：每步都问、自动都问，也不给"以后都允许"；
+#   全放行不弹卡，用户的话里让提交、发送了才做（版本 39）
 RISK_LABEL = {"none": "无", "read": "只读", "create": "新建", "overwrite": "覆盖", "delete": "删除",
               "exec": "执行代码", "external": "对外", "memory": "记忆", "skill": "技能",
               "web": "网页操作", "submit": "提交", "read_outside": "读文件夹外的文件",
@@ -103,10 +105,39 @@ def too_long_text(path):
     return LONG_PATH_TEXT % len(strip_long_prefix(str(path))) if too_long(path) else ""
 
 
-# 这几种任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
+# 这几种在「每步都问」「自动」下任何时候都问，"以后都允许"也不放宽它们（新内核批量放行同一工具的其他待批准时也要跳过它们）
 # original（版本 33）：直接改用户原有的文件（不是助手做出来的）。用户说过"还动过我的原本文档里的内容，这个不应该"——
-# 默认做法是原文件不动、改好的另存一份；非要直接改原文件，任何批准方式下都先问。
+# 默认做法是原文件不动、改好的另存一份；非要直接改原文件，先问。
 ALWAYS_ASK = ("delete", "own_submit", "original", "native_input")
+# 全放行（版本 39）不弹确认卡。用户原话："给了 full access，最终还是要人来手点确定。"
+# 上面四种加上技能，全放行下改成：
+#   FULL_FREE   直接做（操作桌面控件：桌面控制本身是用户打开的开关）
+#   FULL_WANTED 用户自己的话里要了才做；没要的不做，把原因和替代办法告诉模型（decide 返回 "refuse"），不停下来等人。
+#               "要没要"由 agent/autonomy.py 的 wanted() 只按用户说的话判断，调用方算好了传进来。
+# 用户把某个工具单独设成"每次都问"、钩子要求先问的，全放行下照旧问——那是用户自己另外定的。
+FULL_FREE = ("native_input",)
+FULL_WANTED = ("delete", "original", "own_submit", "skill")
+
+
+class Mode(str):
+    """批准方式，外加一份"全放行下仍然弹卡确认"的级别（设置里的 full_confirm，默认空）。当普通字符串用就行。
+    公司想保守一点（比如全放行下在个人 Chrome 里提交仍然先问），在 site.json 里写 "full_confirm": ["own_submit"]。"""
+    confirm = ()
+
+    def __new__(cls, name, confirm=()):
+        obj = super().__new__(cls, name or "auto")
+        obj.confirm = tuple(c for c in (confirm or ()) if c in FULL_FREE + FULL_WANTED) if obj == "full" else ()
+        return obj
+
+
+def mode_of(cfg):
+    """从设置里取批准方式（带上 full_confirm）。判定用它，不要只取 approval_mode。"""
+    try:
+        name = cfg.get("approval_mode") or "auto"
+        confirm = cfg.get("full_confirm")
+    except Exception:
+        return Mode("auto")
+    return Mode(name, confirm if isinstance(confirm, (list, tuple)) else ())
 
 
 def always_asks(risk):
@@ -145,10 +176,17 @@ def setting_allows(setting, risk):
     return setting == "allow" or (setting == "allow_inside" and risk == "read")
 
 
-def decide(risk, mode="auto", setting=None):
-    """返回 allow | ask | deny。删除永远要问；技能除非设成总是允许，否则也要问。"""
+def decide(risk, mode="auto", setting=None, wanted=None):
+    """返回 allow | ask | deny | refuse。
+    每步都问、自动：删除、改原件等四种永远要问；技能除非设成总是允许，否则也要问。
+    全放行：不弹卡。那几种"用户要了才做"的，wanted 为真直接做，否则 refuse（不做，告诉模型原因）。wanted 不传按没要算。"""
     if setting == "deny":
         return "deny"
+    if mode == "full" and setting != "ask" and risk not in getattr(mode, "confirm", ()):
+        if risk in FULL_FREE:
+            return "allow"
+        if risk in FULL_WANTED:
+            return "allow" if wanted or (risk == "skill" and setting == "allow") else "refuse"
     if risk == "skill":
         return "allow" if setting == "allow" else "ask"
     if risk in ALWAYS_ASK:

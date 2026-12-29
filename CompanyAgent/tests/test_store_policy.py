@@ -143,8 +143,12 @@ class Decide(unittest.TestCase):
         self.assertEqual(decide("read", "manual"), "ask")
         self.assertEqual(decide("none", "manual"), "allow")
         self.assertEqual(decide("overwrite", "full"), "allow")
-        self.assertEqual(decide("delete", "full"), "ask")
-        self.assertEqual(decide("delete", "full", "allow"), "ask")    # 删除永远要问
+        self.assertEqual(decide("delete", "auto"), "ask")
+        self.assertEqual(decide("delete", "auto", "allow"), "ask")    # 自动、每步都问：删除永远要问
+        self.assertEqual(decide("delete", "manual", "allow"), "ask")
+        self.assertEqual(decide("delete", "full"), "refuse")          # 全放行（版本 39）不弹卡：用户的话里要了才删
+        self.assertEqual(decide("delete", "full", "allow"), "refuse")
+        self.assertEqual(decide("delete", "full", None, wanted=True), "allow")
         self.assertEqual(decide("read", "auto", "deny"), "deny")
         self.assertEqual(decide("read", "auto", "ask"), "ask")
         self.assertEqual(decide("exec", "manual", "allow"), "allow")

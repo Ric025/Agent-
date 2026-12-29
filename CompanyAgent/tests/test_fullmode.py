@@ -45,9 +45,16 @@ class FullModeTable(unittest.TestCase):
             self.assertEqual(policy.decide(risk, "full"), "allow", risk)
 
     def test_the_things_that_still_ask(self):
+        """版本 39：全放行不弹确认卡。以前"仍然要问"的这几种，现在是用户的话里要了才做（没要的系统不做，不停下来等人）；
+        操作桌面控件直接做。公司在 full_confirm 里点了名的，照旧弹卡。别的方式一直是问。"""
         for risk in self.STILL_ASK:
-            self.assertEqual(policy.decide(risk, "full"), "ask", risk)
+            want = "allow" if risk in policy.FULL_FREE else "refuse"
+            self.assertEqual(policy.decide(risk, "full"), want, risk)
+            self.assertEqual(policy.decide(risk, "full", None, wanted=True), "allow", risk)
+            self.assertEqual(policy.decide(risk, policy.Mode("full", self.STILL_ASK), None, wanted=True), "ask", risk)
+            self.assertEqual(policy.decide(risk, "auto", None, wanted=True), "ask", risk)
         self.assertEqual(set(policy.ALWAYS_ASK) | {"skill"}, set(self.STILL_ASK))
+        self.assertEqual(set(policy.FULL_FREE) | set(policy.FULL_WANTED), set(self.STILL_ASK))
 
     def test_the_table_covers_every_level(self):
         self.assertEqual(set(self.FREE) | set(self.STILL_ASK), set(policy.RISK_LABEL))
@@ -56,7 +63,9 @@ class FullModeTable(unittest.TestCase):
         self.assertEqual(policy.decide("create", "full", "ask"), "ask")          # 你把某个工具设成"每次都问"
         self.assertEqual(policy.decide("create", "full", "deny"), "deny")
         self.assertEqual(policy.decide("skill", "full", "allow"), "allow")       # 技能设成"总是允许"才不问
-        self.assertEqual(policy.decide("delete", "full", "allow"), "ask")        # 删除没有"总是允许"
+        self.assertEqual(policy.decide("delete", "auto", "allow"), "ask")        # 删除没有"总是允许"
+        self.assertEqual(policy.decide("delete", "full", "allow"), "refuse")     # 全放行：看用户的话里要没要，工具设置不顶用
+        self.assertEqual(policy.decide("delete", "full", "ask", wanted=True), "ask")      # 单独设成"每次都问"的，全放行也问
 
     def test_other_modes_ask_before_saving_outside(self):
         self.assertEqual(policy.decide("write_outside", "auto"), "ask")

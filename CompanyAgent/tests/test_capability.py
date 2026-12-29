@@ -55,7 +55,8 @@ class RealEnv:
         self.root = os.path.join(self.tmp, "ws")
         os.makedirs(self.root)
         self.cfg = Config(self.home)
-        conf = {"endpoints": endpoints, "kernel": "builtin", "approval_mode": "full",
+        from helpers import LEGACY_CONFIRM       # 老测试保留"全放行下这几种仍然弹卡"的条件，见 helpers.Env
+        conf = {"endpoints": endpoints, "kernel": "builtin", "approval_mode": "full", "full_confirm": list(LEGACY_CONFIRM),
                 "memory": {"enabled": False, "auto": False}, "model": {"timeout": 10}}
         conf.update(patch)
         self.cfg.update(conf)

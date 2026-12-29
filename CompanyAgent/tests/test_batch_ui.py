@@ -45,7 +45,7 @@ class BatchUI(OcrCase):
                 desktop = page.get_by_role("checkbox", name="允许 Windows 桌面操作和本机 Word、Excel 自动化")
                 reconnect = page.get_by_role("combobox", name="模型掉线后自动重连多久")
                 expect(desktop).to_be_checked()
-                expect(reconnect).to_have_value("120")
+                expect(reconnect).to_have_value("1800")          # 版本 39：默认 30 分钟
                 with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
                     desktop.uncheck()
                 with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):

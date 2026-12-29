@@ -143,7 +143,56 @@ class StreamIntegrity(unittest.TestCase):
         self.assertEqual(self.store.session(self.sid)["status"], "paused")
         self.assertFalse(self.store.actions(self.sid))
         self.assertFalse((Path(self.e.root) / "truncated.txt").exists())
-        self.assertLessEqual(len(self.service.chats()), 2)
+        # 版本 39：写不下先提示"精简"重试一次，还写不下再提示"拆开"重试一次，第三次才停
+        self.assertLessEqual(len(self.service.chats()), 3)
+        self.assertEqual([(r["payload"]["reason"], r["payload"].get("again", False))
+                          for r in self.store.events(self.sid, types=("model_retry",))],
+                         [("output_limit", False), ("output_limit", True)])
+        self.assertIn("把它拆开", str(self.service.chats()[-1]["messages"][0]))
+
+    def test_second_truncation_gets_splitting_advice_and_the_work_goes_on(self):
+        """版本 39：长文档"精简"不了。第二次截断告诉它怎么拆，新内核重试时还把这一次的输出上限放大。"""
+        seen = []
+
+        def reply(req):
+            seen.append(req.get("max_tokens") or req.get("max_completion_tokens"))
+            if "把它拆开" in str(req["messages"]):
+                return {"content": "分成上、下两份写完了。"}
+            return {"content": "写到一半", "_finish": "length"}
+        self.answer(reply)
+        self.e.say(self.sid, "写一份很长的报告")
+        self.assertEqual(self.store.session(self.sid)["status"], "done")
+        self.assertEqual(self.replies(), ["分成上、下两份写完了。"])
+        self.assertNotIn("写到一半", str(self.store.events(self.sid)))
+        want = [8192, 16384, 32768] if self.kernel == "langgraph" else [8192, 8192, 8192]
+        self.assertEqual(seen, want)
+
+    def test_a_service_that_refuses_the_larger_output_limit_falls_back(self):
+        if self.kernel != "langgraph":
+            self.skipTest("只有新内核在重试时放大输出上限")
+        seen = []
+        original = self.service.answer
+
+        def answer(req):
+            if not req.get("stream"):
+                return original(req)
+            limit = req.get("max_tokens") or req.get("max_completion_tokens")
+            seen.append(limit)
+            if limit > 8192:
+                return 400, {"error": {"message": "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]",
+                                       "type": "invalid_request_error"}}
+            if "上一条输出达到长度上限" in str(req["messages"]):
+                return 200, {"content": "精简以后写完了。"}
+            return 200, {"content": "写到一半", "_finish": "length"}
+        self.service.answer = answer
+        self.e.say(self.sid, "写一份很长的报告")
+        self.assertEqual(self.store.session(self.sid)["status"], "done")
+        self.assertEqual(self.replies(), ["精简以后写完了。"])
+        self.assertEqual(seen, [8192, 16384, 8192])
+        reasons = [r["payload"]["reason"] for r in self.store.events(self.sid, types=("model_retry",))]
+        self.assertEqual(reasons, ["output_limit", "output_boost_refused"])
+        # 这台模型的上下文大小没有因为这次拒绝被改小
+        self.assertEqual(self.rt.caps.context_plan(self.service.endpoint())["full"], 1048576)
 
     def test_model_aborted_is_not_a_complete_answer(self):
         self.answer(lambda req: {"content": "已核对", "_finish": "aborted"})
