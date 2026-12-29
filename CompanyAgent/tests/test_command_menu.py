@@ -701,6 +701,9 @@ class CommandMenu(ApiCase):
         self.assertEqual(e.events(sid, ("user_message",))[-1]["payload"]["depth"], "deep")
         self.assertIn(context.DEEP_NOTE, e.mock.calls[0][-1]["content"])
         self.assertFalse(e.events(other, ("user_message",)))
+        # 回答的字出来了，任务不一定已经收尾（Windows 构建机上慢，有一次下一条指令发出去 18 秒没等到改范围的请求）。等它做完再发下一条
+        self.assertTrue(e.wait_status(sid, "done", timeout=30))
+        self.assertTrue(e.rt.wait_idle(sid, 10))
         field.fill("/范围 全部")
         with page.expect_response(lambda r: r.url.endswith("/api/sessions/" + sid) and r.request.method == "PATCH"):
             field.press("Enter")

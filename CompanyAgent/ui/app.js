@@ -6200,6 +6200,7 @@
     if (!sid) return Promise.resolve();
     // 同一会话也会并发加载。停止确认触发的刷新完成后，早先的长历史不能重新显示“运行中”。
     var ticket = S.taskLoad = {};
+    var scopeEdits = S.scopeEdits || 0;      // 这次加载发出去以后，用户有没有又改过“查哪些资料库”（见下面 keepScope）
     S.loading = true;
     S.buffer = [];
     return api('GET', '/api/sessions/' + encodeURIComponent(sid)).then(function (d) {
@@ -6236,6 +6237,11 @@
         v.compactSince = S.view.compactSince;
         v.compactQueued = S.view.compactQueued;
         if (v.status === 'running') v.autoCompactSince = S.view.autoCompactSince;
+      }
+      // 版本 38：加载发出去以后用户改过范围的，以用户改的为准。这份回来的数据是改之前取的——
+      // 不这样的话，刚打开对话就改范围，慢一步回来的这次加载会把界面上的范围盖回旧的，界面和后端就对不上了。
+      if ((S.scopeEdits || 0) !== scopeEdits && S.view && S.view.sid === sid) {
+        v.libraries = S.view.libraries; v.docs = S.view.docs; v.tags = S.view.tags;
       }
       var buf = S.buffer;
       S.buffer = [];
@@ -9086,6 +9092,7 @@
         // 老后端：只发 libraries（和原来一样）；新后端走 setScope（标签、文件保留）
         if (!scopeV2()) {
           return api('PATCH', '/api/sessions/' + encodeURIComponent(sid), { libraries: ids }).then(function () {
+            S.scopeEdits = (S.scopeEdits || 0) + 1;
             if (S.view && S.view.sid === sid) S.view.libraries = ids;
             toast('这个对话接下来查：' + scopeText(libs, ids) + '。', 'info');
           });
@@ -10322,6 +10329,7 @@
       ['libraries', 'docs', 'tags'].forEach(function (k) { if (old[k].join('\n') !== next[k].join('\n')) body[k] = next[k]; });
       if (!Object.keys(body).length) return Promise.resolve();
       v.libraries = next.libraries; v.docs = next.docs; v.tags = next.tags;
+      S.scopeEdits = (S.scopeEdits || 0) + 1;
       renderScopeChips('composer');
       return api('PATCH', '/api/sessions/' + encodeURIComponent(sid), body).then(function () {
         if (!quiet) toast('这个对话接下来查：' + scopeLabel(S.libs || [], next, S.docNames) + '。', 'info');
