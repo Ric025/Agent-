@@ -595,6 +595,23 @@ class MislabelledTest(Case):
         self.assertNotIn("暂不支持", str(c.exception))
 
 
+class Encodings(Case):
+    TRAD = "關於第三季度經營情況的通報\n各部門：營業收入增長百分之十二，請於十月二十日前提交整改計劃。\n總經理辦公室\n"
+
+    def test_traditional_chinese_big5_text(self):
+        doc = self.read(self.put("通報.txt", self.TRAD.encode("big5")))
+        self.assertEqual(doc.text, self.TRAD)                         # 以前按 GB18030 解，出来是一串不认识的字
+
+    def test_simplified_text_is_not_mistaken_for_big5(self):
+        for text in (NOTICE * 3, "镕基路 3 号仓库盘点表\n" + "张伟,李娜,王强,赵敏,刘洋,陈静,杨帆,黄磊,周杰,吴倩\n" * 5,
+                     "地区,销售额(万元),同比\n华东,12800,12.4%\n华南,9600,-3.1%\n华北,7400,5.0%\n" * 4):
+            for enc in ("gbk", "gb18030", "utf-8", "utf-16"):
+                self.assertEqual(self.read(self.put("简体.txt", text.encode(enc))).text, text, enc)
+        self.assertFalse(doctext._looks_big5(NOTICE.encode("gbk") * 5))
+        self.assertTrue(doctext._looks_big5(self.TRAD.encode("big5")))
+        self.assertFalse(doctext._looks_big5("短".encode("big5")))      # 太短的不猜
+
+
 class ThroughTheReadTool(unittest.TestCase):
     """模型实际拿到的样子：经过 read_file 这个工具。"""
 

@@ -51,4 +51,4 @@ jobs:
       - name: 关掉系统的长路径开关（公司电脑的默认状态）
         run: reg add "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 0 /f
       - name: 长路径开关关着的时候
-        run: python probe\long_path.py
+        run: python probe\long_path.py --strict

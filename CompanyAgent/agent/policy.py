@@ -33,19 +33,31 @@ def realpath(path):
     创建或删除（20 个附件同时上传，都去建 .agent\tmp），核对失败，带前缀的写法就原样返回了，
     后面一比"在不在工作区里"就成了不在。版本 37 在 Windows 构建机上遇到：个别附件报"路径在工作区之外：.agent/tmp"。"""
     real = os.path.realpath(path)
-    return strip_long_prefix(real) if WINDOWS else real
+    if not WINDOWS:
+        return real
+    real = strip_long_prefix(real)
+    if too_long(real):
+        # 版本 38：超过 260 个字符、系统又没开长路径时，上面那一步打不开这个路径，里面有没有链接它看不出来（只做了字面上的整理）。
+        # 加上前缀再解析一遍，拿到真正指向的位置——"在不在工作区里"要按这个比，否则很深的地方放一个链接就能指到外面去。
+        try:
+            real = strip_long_prefix(os.path.realpath(_prefixed(real)))
+        except (OSError, ValueError):
+            pass
+    return real
 
 
 # ---------------- Windows 的 260 个字符上限（版本 38） ----------------
 # Windows 默认不让程序打开完整路径超过 260 个字符的文件，除非系统打开了"长路径"开关（注册表 LongPathsEnabled=1，默认是关的）。
 # OneDrive、共享盘同步下来的文件夹层数多、名字长，很容易超。在构建机上把开关关掉实测（构建机默认是开的，所以以前的测试从没碰到）：
 # 读 →"找不到文件"（文件明明在），列目录 →"不是目录"，搜索 → 什么都搜不到也不说，写 →"工具内部错误：FileNotFoundError"。
-# 现在碰到这种路径直接说清楚原因和办法。真正去打开它要给路径加 \\?\ 前缀，而这个模块里判断"在不在工作区里""是不是存密码的地方"
-# 都是按不带前缀的写法比的（见 realpath），要改得一处处核对，这一版没有做。
+# 现在：只读的工具（读文件、列目录、读表格）能打开这种路径——resolve(long_ok=True) 在所有检查做完以后，返回带 \\?\ 前缀的写法
+# （加了前缀系统就不卡 260 个字符）；"在不在工作区里""是不是存密码的地方"仍然按不带前缀的真实路径比（见 realpath、is_secret）。
+# 写、改、移动和界面上的操作碰到这种路径，直接说清楚原因和办法：写文件牵涉留旧版本、登记成品，那些地方没有逐处核对过带前缀的路径。
 
 MAX_WINDOWS_PATH = 260
-LONG_PATH_TEXT = ("这个位置的完整路径有 %d 个字符，超过了 Windows 的 260 个字符上限，这台电脑又没有打开“长路径”开关，程序打不开它"
-                  "（文件本身没有问题）。办法：把它上面某一层文件夹的名字改短，或者把它挪到浅一点的位置再试；"
+LONG_PATH_TEXT = ("这个位置的完整路径有 %d 个字符，超过了 Windows 的 260 个字符上限，这台电脑又没有打开“长路径”开关。"
+                  "这样的位置，程序能读里面的文件，但不能在里面新建、修改文件，界面上也预览不了。"
+                  "办法：要写的文件放到浅一点的位置；或者把上面某一层文件夹的名字改短；"
                   "也可以请 IT 打开 Windows 的“启用 Win32 长路径”（组策略：计算机配置 → 管理模板 → 系统 → 文件系统），打开以后重启本程序。")
 _LONG_PATHS = None
 
@@ -68,6 +80,22 @@ def long_paths_enabled():
 
 def too_long(path):
     return bool(WINDOWS and len(strip_long_prefix(str(path))) >= MAX_WINDOWS_PATH and not long_paths_enabled())
+
+
+def _prefixed(path):
+    r"""C:\… → \\?\C:\…，\\服务器\共享\… → \\?\UNC\服务器\共享\…。带上这个前缀，Windows 就不卡 260 个字符。
+    只能用在已经整理好的绝对路径上：带前缀以后系统不再替你处理 ..、正斜杠和结尾的空格。"""
+    path = str(path)
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def io_path(real):
+    """真正去打开文件时用的写法：太长的（too_long）加上前缀，别的原样返回。real 必须是 realpath 过的。"""
+    return _prefixed(real) if WINDOWS and too_long(real) else real
 
 
 def too_long_text(path):
@@ -174,6 +202,7 @@ def secret_roots(extra=()):
 
 def is_secret(real, extra=()):
     """real（已经 realpath）在存密码、密钥的地方里，或者本身就是这类文件。extra：再加几个目录（本程序的数据目录）。"""
+    real = strip_long_prefix(real) if WINDOWS else real      # 带 \\\\?\\ 前缀的写法（io_path）和不带的按同一个位置比
     if os.path.basename(real).lower() in SECRET_NAMES:
         return True
     r = os.path.normcase(real)
@@ -234,8 +263,11 @@ def new_folder_path(parent, name, home):
     return dest
 
 
-def resolve(root, rel, write=False):
-    """把模型给的路径解析成工作区内的绝对路径。符号链接和 .. 逃逸会被拒绝。"""
+def resolve(root, rel, write=False, long_ok=False):
+    """把模型给的路径解析成工作区内的绝对路径。符号链接和 .. 逃逸会被拒绝。
+    long_ok（版本 38）：只读的工具传 True——Windows 上路径超过 260 个字符、系统没开长路径时，返回带 \\\\?\\ 前缀的写法，
+    能直接拿去打开、列目录。别的调用（写、改、移动、界面上的操作）碰到这种路径仍然报 LONG_PATH_TEXT：写文件牵涉留旧版本、
+    登记成品，那些地方按不带前缀的路径记账，没有逐处核对过。"""
     if not isinstance(rel, str) or not rel.strip():
         raise PathError("路径不能为空")
     if WINDOWS:
@@ -254,7 +286,9 @@ def resolve(root, rel, write=False):
     if write and parts and parts[0].casefold() == INTERNAL_DIR:
         raise PathError("不能改动 %s 目录" % INTERNAL_DIR)
     if too_long(real):
-        raise PathError(too_long_text(real))
+        if write or not long_ok:
+            raise PathError(too_long_text(real))
+        return io_path(real)
     return real
 
 

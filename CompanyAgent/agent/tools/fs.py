@@ -318,7 +318,7 @@ def local_read_key(ctx, args):
     if not isinstance(raw, str):
         return None
     path = doctext.split_view(doctext.split_raw(raw)[0])[0]
-    p = policy.resolve(ctx.root, path)
+    p = policy.resolve(ctx.root, path, long_ok=True)
     if os.path.splitext(p)[1].lower() in doctext.OLD_EXT:
         return None
     st = os.stat(p)
@@ -837,7 +837,7 @@ def search_files(ctx, query, glob=None, path=None):
         check()
         if any(policy.too_long(os.path.join(d, x)) for x in dirs + files):
             # 版本 38：Windows 上路径超过 260 个字符的进不去、打不开，以前是悄悄跳过，搜不到也不说
-            limited.add("有的文件、文件夹的完整路径超过 Windows 的 260 个字符上限，没有搜到里面（把上层文件夹的名字改短再搜）")
+            limited.add("有的文件、文件夹的完整路径超过 Windows 的 260 个字符上限，没有搜到里面（可以用 list_dir 一层层进去看）")
         dirs[:] = [x for x in dirs if x != policy.INTERNAL_DIR and not x.startswith(".")
                    and _search_entry(os.path.join(d, x), directory=True)
                    and not (outside and policy.is_secret(os.path.join(d, x), own))]

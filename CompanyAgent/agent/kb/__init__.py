@@ -384,7 +384,7 @@ def resolve_read(ctx, path):
     raw = policy.expand(path)
     ws_err, ws_path = None, None
     try:
-        ws_path = policy.resolve(ctx.root, raw)
+        ws_path = policy.resolve(ctx.root, raw, long_ok=True)       # 只读：Windows 上超过 260 个字符的路径也能打开（版本 38）
         if os.path.exists(ws_path):
             return ws_path
     except policy.PathError as e:

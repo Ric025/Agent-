@@ -376,8 +376,29 @@ def _encodings(start):
     return ("utf-8-sig", "gb18030")
 
 
+def _looks_big5(raw):
+    """这段不是 UTF-8 的中文，像不像繁体的 Big5（版本 38）。GB18030 几乎什么字节都解得开，Big5 的文件按它解不报错，
+    出来的是一串不认识的字（"關於第三季度"读成"闽材材…"）。区别在第二个字节：Big5 的常用字有三四成落在 0x40–0x7E，
+    简体常用字（GB2312）的第二个字节一律不小于 0xA1。"""
+    sample = raw[:200000]
+    pairs = low = i = 0
+    while i < len(sample) - 1:
+        if sample[i] < 0x81:
+            i += 1
+            continue
+        pairs += 1
+        low += sample[i + 1] < 0x80
+        i += 2
+    return pairs >= 20 and low > pairs * 0.15
+
+
 def _decode(raw):
     for enc in _encodings(raw):
+        if enc == "gb18030" and _looks_big5(raw):
+            try:
+                return raw.decode("cp950")
+            except UnicodeDecodeError:
+                pass
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
