@@ -104,7 +104,8 @@ class Contents(unittest.TestCase):
                 "pywin32": "win32gui", "uiautomation": "uiautomation", "pillow": "PIL",
                 "langgraph-checkpoint-sqlite": "langgraph.checkpoint.sqlite", "langchain-openai": "langchain_openai",
                 "langchain-mcp-adapters": "langchain_mcp_adapters", "httpx": "httpx", "openpyxl": "openpyxl", "python-docx": "docx",
-                "python-pptx": "pptx", "pypdf": "pypdf", "numpy": "numpy", "playwright": "playwright.sync_api", "chromadb": "chromadb",
+                "python-pptx": "pptx", "pypdf": "pypdf", "cryptography": "cryptography", "numpy": "numpy", "playwright": "playwright.sync_api",
+                "chromadb": "chromadb",
                 "langchain-chroma": "langchain_chroma", "langchain-classic": "langchain_classic", "websockets": "websockets",
                 "pandas": "pandas", "rapidocr-onnxruntime": "rapidocr_onnxruntime", "pypdfium2": "pypdfium2", "xlrd": "xlrd"}
         names = []

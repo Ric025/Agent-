@@ -173,6 +173,101 @@ class SlideDetails(unittest.TestCase):
         self.assertIn("| 华南 | 9600 |", back)
 
 
+def raw_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def retype(path, new_path, old_type, new_type):
+    """把 Office 文件包里登记的主文档类型换掉，另存成 new_path（做一个带宏的、模板或放映文件的样子）。"""
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    types = files["[Content_Types].xml"].decode("utf-8")
+    assert old_type in types
+    files["[Content_Types].xml"] = types.replace(old_type, new_type).encode("utf-8")
+    with zipfile.ZipFile(new_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, data in files.items():
+            z.writestr(n, data)
+
+
+@unittest.skipUnless(HAS_OFFICE, "没有 python-docx / python-pptx")
+class Siblings(unittest.TestCase):
+    """带宏的（.docm .pptm）、模板（.dotx .potx .xltx）、放映文件（.ppsx）：和 .docx / .pptx / .xlsx 是同一种东西。"""
+    WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    SLIDES = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def test_word_with_macros_and_templates(self):
+        base = os.path.join(self.dir, "底稿.docx")
+        d = docx.Document()
+        d.add_paragraph("董事会决议：同意第三季度分红方案。")
+        d.save(base)
+        for name, kind in (("带宏的.docm", "application/vnd.ms-word.document.macroEnabled.main+xml"),
+                           ("模板.dotx", "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"),
+                           ("带宏的模板.dotm", "application/vnd.ms-word.template.macroEnabledTemplate.main+xml")):
+            path = os.path.join(self.dir, name)
+            retype(base, path, self.WORD, kind)
+            with self.assertRaises(Exception):                         # 读的库因为登记的类型不认它
+                docx.Document(path)
+            before = raw_bytes(path)
+            doc = doctext.read(path, recognize=False)
+            self.assertEqual(doc.text, "董事会决议：同意第三季度分红方案。", name)
+            self.assertFalse(any("后缀" in n for n in doc.notes), doc.notes)      # 它本来就是这一种，不说"后缀对不上"
+            self.assertEqual(raw_bytes(path), before)                           # 原文件一个字节都没动
+
+    def test_slide_shows_and_macro_decks(self):
+        from pptx.util import Inches
+        base = os.path.join(self.dir, "底稿.pptx")
+        prs = pptx.Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = "第三季度经营汇报"
+        prs.save(base)
+        for name, kind in (("放映.ppsx", "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"),
+                           ("带宏的.pptm", "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"),
+                           ("模板.potx", "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml")):
+            path = os.path.join(self.dir, name)
+            retype(base, path, self.SLIDES, kind)                      # （python-pptx 的版本不同，有的类型它自己也认；这里不管它）
+            doc = doctext.read(path, recognize=False)
+            self.assertEqual(doc.segs, [("第1张", "- 第三季度经营汇报")], name)
+
+    def test_sheet_templates(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("没有 openpyxl")
+        base = os.path.join(self.dir, "底稿.xlsx")
+        wb = openpyxl.Workbook()
+        wb.active.title = "分红"
+        wb.active.append(["股东", "金额"])
+        wb.active.append(["甲公司", 1280])
+        wb.save(base)
+        wb.close()
+        path = os.path.join(self.dir, "模板.xltx")
+        retype(base, path, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+               "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml")
+        doc = doctext.read(path, recognize=False)
+        self.assertIn("甲公司\t1280", doc.text)
+
+    def test_old_excel_with_a_password_says_so(self):
+        try:
+            import xlrd
+        except ImportError:
+            self.skipTest("没有 xlrd")
+        real = xlrd.open_workbook
+
+        def locked(path, *a, **kw):
+            raise xlrd.XLRDError("Workbook is encrypted")
+        xlrd.open_workbook = locked
+        self.addCleanup(setattr, xlrd, "open_workbook", real)
+        with self.assertRaises(doctext.DocError) as c:
+            doctext.read_xls(os.path.join(self.dir, "随便.xls"))
+        self.assertEqual(str(c.exception), doctext.LOCKED_FILE)
+
+
 DGM = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
        '<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
        '<dgm:ptLst><dgm:pt modelId="{0}" type="doc"><dgm:prSet/></dgm:pt>'
@@ -329,6 +424,50 @@ class PdfDetails(unittest.TestCase):
         first = doctext.read(self.path, recognize=False).segs[0][1]
         self.assertIn("〔批注〕李娜：付款期限太短， 建议改成 60 天。\n〔批注〕责任上限需法务确认", first)
         self.assertEqual(first.count("〔批注〕"), 2)                       # 没写字的高亮、链接、弹出框不算
+
+    def protect(self, user, algorithm):
+        from pypdf import PdfWriter
+        writer = PdfWriter(clone_from=self.path)
+        writer.encrypt(user_password=user, owner_password="owner-secret", algorithm=algorithm)
+        writer.write(self.path)
+
+    def test_copy_restricted_pdf_is_still_read(self):
+        """只限制复制、打印的 PDF（打开不用密码）照常读。AES 加密的要 cryptography——以前是靠别的包顺带装上的，现在写进了依赖清单。"""
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest("没有 cryptography")
+        for algorithm in ("AES-256", "AES-128", "RC4-128"):
+            plain_pdf(self.path, [LINES])
+            self.protect("", algorithm)
+            self.assertIn(b"/Encrypt", raw_bytes(self.path))
+            doc = doctext.read(self.path, recognize=False)
+            self.assertEqual(doc.segs[0], ("第1页", "\n".join(LINES)), algorithm)
+
+    def test_pdf_that_needs_a_password_says_so(self):
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest("没有 cryptography")
+        self.protect("open-secret", "AES-256")
+        with self.assertRaises(doctext.DocError) as c:
+            doctext.read(self.path, recognize=False)
+        self.assertIn("加了密码", str(c.exception))
+
+    def test_missing_crypto_component_is_named(self):
+        import pypdf
+
+        class DependencyError(Exception):
+            pass
+        real = pypdf.PdfReader
+
+        def broken(path):
+            raise DependencyError("cryptography>=3.1 is required for AES algorithm")
+        pypdf.PdfReader = broken
+        self.addCleanup(setattr, pypdf, "PdfReader", real)
+        with self.assertRaises(doctext.DocError) as c:
+            doctext.read(self.path, recognize=False)
+        self.assertIn("缺少解开它要用的组件（cryptography）", str(c.exception))
 
     def test_plain_pdf_is_unchanged_and_offsets_still_add_up(self):
         doc = doctext.read(self.path, recognize=False)

@@ -39,8 +39,13 @@ MAIL_EXT = {".eml", ".msg"}                  # 版本 38：邮件、另存的网
 WEB_ARCHIVE_EXT = {".mht", ".mhtml"}
 ZIP_EXT = {".zip"}
 WPS_SHEET_EXT = {".et"}                      # WPS 表格，和 .xls 是同一种文件
+# 新格式的几个"兄弟"后缀（版本 38）：带宏的、模板、放映文件。里面和 .docx / .pptx / .xlsx 是同一种东西，只是包里登记的类型不同
+# ——python-docx、python-pptx 因为这个登记不认它们（"is not a Word file, content type is …macroEnabled…"）。读的时候不运行宏。
+SIBLING_EXT = {".docm": "docx", ".dotx": "docx", ".dotm": "docx",
+               ".pptm": "pptx", ".ppsx": "pptx", ".ppsm": "pptx", ".potx": "pptx", ".potm": "pptx",
+               ".xltx": "xlsx", ".xltm": "xlsx"}
 READABLE = (TEXT_EXT | HTML_EXT | IMAGE_EXT | SHEET_EXT | set(OLD_EXT) | {".docx", ".pdf", ".pptx"}
-            | MAIL_EXT | WEB_ARCHIVE_EXT | ZIP_EXT | WPS_SHEET_EXT)
+            | MAIL_EXT | WEB_ARCHIVE_EXT | ZIP_EXT | WPS_SHEET_EXT | set(SIBLING_EXT))
 RAW_MARKS = ("#源码", "#raw")
 
 SHEET_MAX_ROWS = 2000
@@ -198,6 +203,8 @@ def _pdf_reader(path):
     except DocError:
         raise
     except Exception as e:
+        if type(e).__name__ == "DependencyError":       # 加了保护（AES）的 PDF 要 cryptography 才解得开
+            raise DocError("这份 PDF 加了保护，这台电脑上缺少解开它要用的组件（cryptography），读不了。")
         raise DocError("这份 PDF 打不开（%s）。" % type(e).__name__)
 
 
@@ -1025,6 +1032,8 @@ def read_xls(path):
     try:
         wb = xlrd.open_workbook(path)
     except Exception as e:
+        if "encrypt" in str(e).lower() or "password" in str(e).lower():
+            raise DocError(LOCKED_FILE)
         raise DocError("这份 Excel 打不开（%s）。" % type(e).__name__)
     segs = []
     for sh in wb.sheets():
@@ -1456,7 +1465,7 @@ def mislabelled(path, ext):
     """后缀说的和文件里实际的对不上时，返回实际是什么（_KIND_NAMES 的键）；对得上、或者认不出，返回 ""。
     空文件、加了密码的文件在这里直接说清楚。管三类：Office、PDF 这些有固定外壳的后缀；不认识的后缀；
     文本后缀和没有后缀的（下载下来没有后缀的 PDF、改名成 .csv 的 Excel——只在里面确实是 Office 或 PDF 时才改读法）。"""
-    want = _FAMILY.get(ext)
+    want = "zip" if ext in SIBLING_EXT else _FAMILY.get(ext)
     textlike = want is None and (ext in TEXT_EXT or ext in HTML_EXT or ext == "")
     if want is None and ext in READABLE and not textlike:
         return ""
@@ -1537,6 +1546,43 @@ def read_sheet_xml(path):
     return doc
 
 
+_MAIN_TYPES = {
+    "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+             ("application/vnd.ms-word.document.macroEnabled.main+xml",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+              "application/vnd.ms-word.template.macroEnabledTemplate.main+xml")),
+    "pptx": ("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+             ("application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+              "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+              "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml",
+              "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+              "application/vnd.ms-powerpoint.template.macroEnabled.main+xml")),
+    "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+             ("application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+              "application/vnd.ms-excel.template.macroEnabled.main+xml")),
+}
+
+
+def _plain_main_type(copy, kind):
+    """带宏的、模板、放映文件：把包里登记的"主文档类型"改成普通的那种（只改临时副本），读的库才肯打开。没有要改的就不动。"""
+    usual, others = _MAIN_TYPES.get(kind, ("", ()))
+    try:
+        with zipfile.ZipFile(copy) as z:
+            types = z.read("[Content_Types].xml").decode("utf-8")
+            if not any(other in types for other in others):
+                return
+            for other in others:
+                types = types.replace(other, usual)
+            items = [(info, z.read(info.filename)) for info in z.infolist() if info.filename != "[Content_Types].xml"]
+        with zipfile.ZipFile(copy, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", types)
+            for info, data in items:
+                z.writestr(info.filename, data, compress_type=info.compress_type)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return
+
+
 def _read_as(path, ext, kind, need, raw, *, offset, views, recognize, depth):
     """按实际内容读一个后缀对不上的文件，并在结果里说明。"""
     if kind == "sheetxml":
@@ -1557,9 +1603,12 @@ def _read_as(path, ext, kind, need, raw, *, offset, views, recognize, depth):
                 shutil.copyfile(path, copy)
             except OSError as e:
                 raise DocError("这个文件现在打不开（%s），可能正被别的程序占用，或者没有权限。" % type(e).__name__)
+            _plain_main_type(copy, kind)
             doc = read(copy, need, raw, offset=offset, views=0, recognize=recognize, depth=depth + 1)
         if getattr(doc, "pictures", None):              # 嵌的图指着那份临时副本，副本已经删了
             doc.pictures = []
+    if SIBLING_EXT.get(ext) == kind:                    # .docm、.ppsx 这些本来就是这一种，不用说"后缀对不上"
+        return doc
     doc.notes.insert(0, "这个文件的后缀是 %s，里面实际是%s，已经按实际内容读出来" % (ext or "空的", _KIND_NAMES[kind]))
     if ext in SHEET_EXT | WPS_SHEET_EXT and kind in ("html", "mht", "sheetxml", "text"):
         doc.notes.insert(1, "它不是真正的 Excel 文件，excel_read、excel_query 打不开它；表格内容以这里读出来的为准")
@@ -1720,6 +1769,8 @@ def read(path, need=None, raw=False, *, offset=0, views=0, recognize=True, layou
     real = mislabelled(path, ext)
     if real:
         return _read_as(path, ext, real, need, raw, offset=offset, views=views, recognize=recognize, depth=depth)
+    if ext in SIBLING_EXT:
+        return _read_as(path, ext, SIBLING_EXT[ext], need, raw, offset=offset, views=views, recognize=recognize, depth=depth)
     if ext in MAIL_EXT:
         return read_mail(path, need=need, recognize=recognize, depth=depth)
     if ext in WEB_ARCHIVE_EXT:

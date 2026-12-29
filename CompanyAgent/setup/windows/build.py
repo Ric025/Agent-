@@ -37,7 +37,8 @@ EMBED_URL = "https://www.python.org/ftp/python/{v}/python-{v}-embed-amd64.zip"
 SIGNER = "Python Software Foundation"
 # 自检时逐个导入：缺了哪个，对应的功能在用户电脑上就用不了
 MODULES = ("langchain", "langchain_core", "langgraph", "langgraph.checkpoint.sqlite", "langchain_openai", "langchain_mcp_adapters",
-           "httpx", "openpyxl", "docx", "pptx", "pypdf", "numpy", "playwright.sync_api", "chromadb", "langchain_chroma",
+           "httpx", "openpyxl", "docx", "pptx", "pypdf", "cryptography", "cryptography.hazmat.primitives.ciphers",
+           "numpy", "playwright.sync_api", "chromadb", "langchain_chroma",
            "langchain_classic", "websockets", "pandas", "rapidocr_onnxruntime", "onnxruntime", "cv2", "pypdfium2", "xlrd",
            "sqlite3", "ssl", "ctypes", "win32gui", "win32com.client", "pythoncom", "comtypes",
            "win32api", "win32process", "win32job",

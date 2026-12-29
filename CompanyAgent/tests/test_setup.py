@@ -17,6 +17,7 @@ FAKE = {"langchain": ["langchain"], "langchain-core": ["langchain_core"], "langg
         "langgraph-checkpoint-sqlite": ["langgraph/checkpoint", "langgraph/checkpoint/sqlite"],
         "langchain-openai": ["langchain_openai"], "langchain-mcp-adapters": ["langchain_mcp_adapters"], "httpx": ["httpx"],
         "openpyxl": ["openpyxl"], "python-docx": ["docx"], "python-pptx": ["pptx"], "pypdf": ["pypdf"], "numpy": ["numpy"],
+        "cryptography": ["cryptography"],  # 版本 38：读加了保护的 PDF（AES）
         "playwright": ["playwright"], "langchain-chroma": ["langchain_chroma"], "langchain-classic": ["langchain_classic"],
         "websockets": ["websockets"],      # websockets：多端接入里钉钉、飞书的长连接（版本 28）
         "pandas": ["pandas"],              # pandas：数据分析（版本 32）

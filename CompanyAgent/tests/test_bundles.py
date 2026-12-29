@@ -40,6 +40,10 @@ class Case(unittest.TestCase):
         kw.setdefault("recognize", False)
         return doctext.read(path, **kw)
 
+    def data(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
 
 class EmlTest(Case):
     def mail(self, **kw):
@@ -248,9 +252,9 @@ class ZipTest(Case):
 
     def test_nested_bundles_stop_at_a_depth(self):
         level3 = self.pack("第三层.zip", [("最里面.txt", "最里面的内容")])
-        level2 = self.pack("第二层.zip", [("第三层.zip", open(level3, "rb").read()), ("第二层.txt", "第二层的内容")])
-        level1 = self.pack("第一层.zip", [("第二层.zip", open(level2, "rb").read()), ("第一层.txt", "第一层的内容")])
-        top = self.pack("最外层.zip", [("第一层.zip", open(level1, "rb").read())])
+        level2 = self.pack("第二层.zip", [("第三层.zip", self.data(level3)), ("第二层.txt", "第二层的内容")])
+        level1 = self.pack("第一层.zip", [("第二层.zip", self.data(level2)), ("第一层.txt", "第一层的内容")])
+        top = self.pack("最外层.zip", [("第一层.zip", self.data(level1))])
         doc = self.read(top)
         self.assertIn("第一层的内容", doc.text)
         self.assertIn("第二层的内容", doc.text)

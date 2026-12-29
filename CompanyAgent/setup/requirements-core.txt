@@ -11,4 +11,5 @@ openpyxl>=3.0                       # Excel
 python-docx>=0.8.11                 # Word
 python-pptx>=0.6.21                 # PPT
 pypdf>=3.0                          # PDF
+cryptography>=3.4                   # 读加了“限制复制、限制打印”的 PDF 要它（AES 加密；pypdf 自己不带）。以前是靠别的包顺带装上的
 numpy                               # 资料库的向量（kb.engine=builtin）、语音的本机识别
