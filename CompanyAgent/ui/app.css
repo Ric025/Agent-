@@ -3936,3 +3936,6 @@ body.has-bg .sidebar { background: color-mix(in srgb, var(--bg-side) 84%, transp
 .keys-list kbd + kbd { margin-left: 4px; }
 .key-hint { margin-left: var(--sp-2); opacity: .75; font-weight: var(--fw-normal, 400); }
 .key-hint kbd { background: color-mix(in srgb, var(--on-accent) 18%, transparent); box-shadow: none; color: inherit; }
+/* 窄窗口、触屏：按键提示没有用，收起来；成品卡片变窄时让路径去省略，版本号留全 */
+@media (max-width: 720px), (pointer: coarse) { .key-hint { display: none; } }
+.fc-meta .ver { flex: none; }
